@@ -2,6 +2,12 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.6：消费只读与补录写前取消（2026-12-03，UTC+08:00）
+
+- 冻结源码 `7b2eb8bc08b4b63a48dae3d1036c6b299485ced7`。在精确 DSH `0.2.3-alpha.3`、Node `24.22.3`、pnpm `11.8.0` 下，源码 **1544/1544**、封包 Host／Client／Plugin Manager 选定回归 **512/512**，无失败、取消或跳过。严格类型、上游、vendor 和生成字节一致性门禁通过；既有 1 秒预算、真实提交顺序及脱敏诊断不变。
+- `main` 和 annotated tag 无强制原子推送。[GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.6) 未替换 stable latest `v0.23.0`。唯一归档 **630689 B**、183 个常规文件，SHA-256 `7aa19ff6548ea6fe2077de002724cd1337ff833b9cef879089063947bda29360`；下载归档及四个边车与上传字节及 GitHub 摘要一致。下载件重跑严格和双渠道隔离 Headless；checkout／tarball 两渠道的 registry 各自逐字节相同，每渠道 27 个技能。
+- 从回验过的 GitHub 归档原位安装现有 Web Profile：Plugin Manager 返回 `application: applied`，版本／来源／启用状态相符；183 个归档文件与磁盘安装逐字节一致，已装 Host／Client 的隔离回归 **124/124**。原 Web 进程未重启；未迁移数据、未改原生历史或启动真实模型请求，未验证登录态浏览器。本记录在发布后追加，不改标签或制品。
+
 ## 0.24.0-alpha.5：扩大审计的协作修复（2026-12-03，UTC+08:00）
 
 - [本批规格](<ALPHA5_AUDIT_FIXES.md>)覆盖原生观察、衍生历史、持久解析、Web 读取、监督、模型输出和自动快照。冻结源码 `a2362ee7011d98781179235dcdf39057721b0a1d`；DSH `0.2.3-alpha.3`、Node `24.22.3`、pnpm `11.8.0`。固定上游、vendor、Host／Client 严格编译、生成字节和精确封包验证通过。源码全量 **1525/1525**、正式包 Host／Client／Plugin Manager 合集 **493/493**（源码专用测试仍使用源码），均无失败、取消或跳过。
