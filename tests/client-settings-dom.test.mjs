@@ -75,6 +75,45 @@ function normalText(container) {
 async function click(element) { await React.act(async () => element.click()) }
 async function select(element, value) { await React.act(async () => { element.value = value; element.dispatchEvent(new element.ownerDocument.defaultView.Event('change', { bubbles: true })) }) }
 
+test('settings switches the committed supervision body and cancels an obsolete read', async t => {
+  const next = Promise.withResolvers()
+  const calls = [], commits = []
+  const seen = 'Only the first owner observed this'
+  const a = { schemaVersion: 1, revision: 1, ownerSessionId: 'owner-A', workspaceId: 'work-one', createdAt: 123,
+    lastScheduledAt: 123, lastSuspicionAt: null, consecutiveOnTrack: 0, backoffUntil: null, hourKey: '', hourCalls: 0, dailyKey: '', dailyCalls: 0, dailyTokens: 0,
+    episodes: [{ episodeId: 'episode-A', ownerSessionId: 'owner-A', ticketId: null, research: false, at: 123, trigger: 'suspicion', verdict: 'suspicion',
+      severity: 'alert', observed: seen, possibleIssue: 'Synthetic issue', confidence: 0.4, delivery: 'none',
+      evidence: { events: 0, productWrites: 0, supportWrites: 0, productFiles: [], supportFiles: [], noProductHours: null, rootsConfigured: false } }] }
+  const f = fixture({
+    listWorkspaces: async () => ok([{ id: 'work-one', title: 'Synthetic workspace', status: 'ok', sessionIds: ['owner-A', 'owner-B'] }]),
+    readSupervision(id, signal) { calls.push({ id, signal }); return id === 'owner-A' ? Promise.resolve(ok(a)) : next.promise },
+  })
+  const full = new client.SessionObserverCache(async () => { throw new Error('Controlled full read unavailable') }, 0)
+  t.after(() => full.dispose())
+  function SettingsWithCommitProbe(props) {
+    const ref = React.useRef(null)
+    return React.createElement('div', { ref }, React.createElement(React.Profiler, { id: 'settings', onRender() {
+      const selected = ref.current?.querySelector('[aria-label="选择查看会话"]')?.value
+      const history = ref.current?.querySelector('[aria-label="交付监督记录"]')?.textContent ?? ''
+      if (selected) commits.push({ selected, history })
+    } }, React.createElement(client.SettingsPage, props)))
+  }
+  const { container } = await mount(t, SettingsWithCommitProbe, { ...f.props, observe: id => full.observe(id) })
+  const panel = named(container, '会话状态查看'); panel.open = true
+  const chooser = named(panel, '选择查看会话')
+  await select(chooser, 'owner-A')
+  assert.match(named(panel, '交付监督记录').textContent, /Only the first owner/)
+  await select(chooser, 'owner-B')
+  const b = commits.filter(row => row.selected === 'owner-B')
+  assert(b.length > 0, 'observe committed DOM before passive effects')
+  assert(!b.some(({ history }) => history.includes(seen)), 'owner A must not commit under owner B selection')
+  await select(chooser, 'owner-A')
+  assert.deepEqual(calls.map(({ id }) => id), ['owner-A', 'owner-B', 'owner-A'])
+  assert(calls[1].signal instanceof AbortSignal && calls[1].signal.aborted, 'pending B read is cancelled on switch')
+  await React.act(async () => next.resolve(ok(null)))
+  assert.match(named(panel, '交付监督记录').textContent, /Only the first owner/, 'late B cannot replace A')
+})
+
 async function closeoutFixture(t, apply = async () => ok({}), configure = value => value) {
   const instance = { instrumentInstanceId: 'closeout-i', ownerSessionId: 'closeout-owner', controlWorkspaceId: 'work-one' }
   const author = { kind: 'agent', principalId: 'agent:original', sessionId: 'original-session' }

@@ -32,6 +32,7 @@ import type { TicketWindowCommand } from './controls/windows.js'
 import type { EffectivePolicy, PolicyIntent } from './controls/policy.js'
 import { array, ControlsError, freeze, id, increment, isPreCommitRejection, record, revision , memoized } from './controls/validation.js'
 import { RefreshGate } from './controls/refresh-gate.js'
+import { waitForAbort } from './controls/read-wait.js'
 import { resolvePolicy } from './controls/policy.js'
 import { createWorktreeBindings, parseWorktreeBindingsDocument } from './controls/worktree-bindings.js'
 import type { WorktreeBindingsDocument, WorktreeBindingBusinessUpdate, WorktreeBindingRow, WorktreeBindingsCompact, WorktreeBindingsPurgeHistory, WorktreeBindingCurrentRow } from './controls/worktree-bindings.js'
@@ -98,6 +99,13 @@ class OrderedEffects {
   run<T>(effect:()=>Promise<T>):Promise<T> {
     const result=this.#tail.then(effect);this.#tail=result.catch(()=>undefined);return result
   }
+  read<T>(signal:AbortSignal,effect:()=>Promise<T>):Promise<T>{
+    // The caller can leave the wait, but the FIFO tail stays bound to the actual
+    // operation. Only proven pure waits inside effect may cooperatively unwind it.
+    signal.throwIfAborted()
+    const actual=this.run(async()=>{signal.throwIfAborted();return effect()})
+    return waitForAbort(signal,()=>actual)
+  }
   async drain():Promise<void>{await this.#tail}
 }
 /** Rendered text block of a durable tool result, parsed back to JSON; null when it is not one. */
@@ -156,7 +164,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const runtimeId=id(options.runtimeId??randomUUID(),'runtimeId'), queue=new OrderedEffects(), now=options.now??Date.now
   // Only model read methods may re-enter an active read permit. Mutation/capture queues stay unchanged.
   const modelReadContext=new AsyncLocalStorage<{open:boolean}>()
-  const modelReadOrder=<T>(effect:()=>Promise<T>):Promise<T>=>modelReadContext.getStore()?.open===true?effect():queue.run(effect)
+  const modelReadOrder=<T>(signal:AbortSignal,effect:()=>Promise<T>):Promise<T>=>modelReadContext.getStore()?.open===true?effect():queue.read(signal,effect)
   const refresh=new RefreshGate(2_000), project=new RefreshGate(2_000)
   // The polling path (client readSession) rebuilds the whole projection and appends another
   // history observation per call — measured 68 readSession/s and 40-50 captures/s on an
@@ -715,7 +723,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     for(const selected of request.sessions){
       let result:SessionSummaryResult
       try{
-        result=await queue.run(async():Promise<SessionSummaryResult>=>{
+        result=await queue.read(signal,async():Promise<SessionSummaryResult>=>{
           await check(caller,selected.sessionId,signal,false)
           // List navigation authenticates an existing association without registering it.
           const view=policyView(await controls.readSession(caller.principalId,selected.sessionId,signal))
@@ -729,7 +737,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const health:SessionSummary['health'][number][]=[]
           if(collaborationEnabled){
             try{
-              const current=await instruments.readSummary(caller.principalId,selected.sessionId,signal)
+              // Reuse only this member's checked initial identity, policy and scope.
+              const initialScope=await scope(caller.principalId,selected.sessionId,view,signal)
+              const author:InstrumentAuthor=caller.kind==='user'?{kind:'user',principalId:caller.principalId,sessionId:null}:{kind:'agent',principalId:caller.principalId,sessionId:selected.sessionId}
+              const current=await instruments.readSummaryAtCut(view.instance,{author,scope:initialScope},signal)
               sourceRevision=current.revision;permission=current.scope
               records={businessRevision:current.businessRevision,viewerRevision:current.viewerRevision,summary:current.summary}
             }catch(error){
@@ -737,16 +748,24 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
               if(error instanceof ControlsError&&['access-denied','unknown-session','unknown-workspace','association-conflict'].includes(error.code))throw error
               health.push({scope:'records',status:'unknown',reason:'records-unavailable'})
             }
+          }
+          await check(caller,selected.sessionId,signal,false)
+          // Never stamp the old body's owner/scope onto a changed source, including when a
+          // known version was supplied. Retained lineage is checked again, not cached as access.
+          const after=policyView(await controls.readSession(caller.principalId,selected.sessionId,signal))
+          if(canonical([view.instance,view.association])!==canonical([after.instance,after.association]))throw new ControlsError('association-conflict','summary owner changed during read')
+          if(permission!==null&&canonical(permission)!==canonical(await scope(caller.principalId,selected.sessionId,after,signal)))throw new ControlsError('revision-conflict','summary scope changed during read')
+          if(collaborationEnabled){
             latest=await currentPolicy();collaborationEnabled=latest!==undefined&&isCollaborating(latest)
             if(!collaborationEnabled){records=null;sourceRevision=null;permission=null;health.length=0}
           }
-          await check(caller,selected.sessionId,signal,false)
-          const p=latest??view.policy
+          signal.throwIfAborted()
+          const p=latest??after.policy
           const policy={configurationRevision:p.configurationRevision,controlWorkspaceId:p.controlWorkspaceId,workspaceVerified:p.workspaceVerified,extensionEnabled:p.extensionEnabled,workspaceEnabled:p.workspaceEnabled,collaborationEnabled,display:p.display}
           const summary:SessionSummary=freeze({sessionId:selected.sessionId,caller:{kind:caller.kind,principalId:caller.principalId,sessionId:caller.sessionId},instance:view.instance,policy,records,health})
           // A hint is never an authorization shortcut. This cut includes the actual scope and
           // mount/source/viewer identity even when its visible numeric count happens not to change.
-          const version=createHash('sha256').update(canonical([runtimeId,view.documentRevision,sourceRevision,permission,summary])).digest('hex')
+          const version=createHash('sha256').update(canonical([runtimeId,after.documentRevision,sourceRevision,permission,summary])).digest('hex')
           return selected.version===version?{sessionId:selected.sessionId,status:'unchanged',version}:{sessionId:selected.sessionId,status:'current',version,summary}
         })
       }catch(error){
@@ -788,7 +807,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const value={observationId:row.observationId,revision:row.revision,value:row.value,source:observed.source,author:observed.author,recordedAt:observed.recordedAt,provenance:{source:last.source,author:last.author,recordedAt:last.recordedAt}}
     return {...modelSource('observation',[row.observationId],row.revision,value),recordId:row.observationId,durable:true,preview:{observationId:row.observationId,revision:row.revision,source:observed.source,creatorSessionId:row.value.creatorSessionId,path:row.value.path,branch:row.value.branch,businessState:row.value.business.state,businessSource:'authored',checkState:row.value.check.state}}
   }
-  const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<ModelCurrent>=>modelReadOrder(async()=>{
+  const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<ModelCurrent>=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal)
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const collections:Record<string,ModelCollection>={}
@@ -845,7 +864,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(sourceVersion(ownerDecisionPolicy)!==sourceVersion(await readOwnerPolicy((await modelIdentity(caller,sessionId,signal)).view,signal)))throw new ControlsError('revision-conflict','owner policy source changed during model projection')
     return {...who,ownerDecisionPolicy,policy:view.policy,revisions:{configuration:view.policy.configurationRevision,records:records?.revision??null,business:records?.businessRevision??null,viewer:records?.viewerRevision??null,windows:windowView?.revision??null},records:records===null?null:{capabilities:records.capabilities,localCoverage:'local-current',sourceObservation:'authored-unverified',revision:records.revision,businessRevision:records.businessRevision,viewerRevision:records.viewerRevision,summary:{...records.summary,statusCounts:undefined}},windows:windowView===null?null:{revision:windowView.revision,configurationRevision:windowView.configurationRevision,status:windowView.status,reason:windowView.reason,runtimeKnowledge:windowView.runtimeKnowledge,T:windowView.T,S:windowView.S},nativeCount:windowView?.nativeBaseline??null,collections}
   }).catch(error=>{signal.throwIfAborted();throw error})
-  const modelReadSource=async(caller:HostCaller,sessionId:string,selector:{domain:string;key:string},signal:AbortSignal)=>modelReadOrder(async()=>{
+  const modelReadSource=async(caller:HostCaller,sessionId:string,selector:{domain:string;key:string},signal:AbortSignal)=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal),domain=selector.domain,key=selector.key
     let source:ModelSource|null=null,ownerPolicyToken:string|null=null
     if(domain==='records'){
@@ -1604,17 +1623,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     },
     setDelegateRegistered(registered){if(delegateRegistered===registered)return;delegateRegistered=registered;touchState()},
     modelMutationOutcome(result){return result!==null&&typeof result==='object'?modelMutationOutcomes.get(result)??null:null},
-    async withModelRead(caller,sessionId,signal,effect){return queue.run(async()=>{
+    async withModelRead(caller,sessionId,signal,effect){return queue.read(signal,async()=>{
       const permit={open:true}
       try{return await modelReadContext.run(permit,async()=>{
         const before=(await modelIdentity(caller,id(sessionId,'sessionId'),signal)).identity
+        signal.throwIfAborted()
         const result=await effect()
+        signal.throwIfAborted()
         const after=(await modelIdentity(caller,sessionId,signal)).identity
         if(canonical(before)!==canonical(after))throw new ControlsError('revision-conflict','current-view-changed: current source identity or scope changed')
         signal.throwIfAborted();return result
       })}finally{permit.open=false}
     })},
-    async readModelIdentity(caller,sessionId,signal){return modelReadOrder(async()=>(await modelIdentity(caller,id(sessionId,'sessionId'),signal)).identity)},
+    async readModelIdentity(caller,sessionId,signal){return modelReadOrder(signal,async()=>(await modelIdentity(caller,id(sessionId,'sessionId'),signal)).identity)},
     async readModelCurrent(caller,sessionId,signal){return modelCurrent(caller,id(sessionId,'sessionId'),signal)},
     async readModelSource(caller,sessionId,selector,signal){return modelReadSource(caller,id(sessionId,'sessionId'),selector,signal)},
     async readOwnerDecisionPolicy(caller,sessionId,signal){return queue.run(async()=>{
@@ -1632,6 +1653,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     },
     async readSession(caller,sessionId,signal){return snapshot(caller,id(sessionId,'sessionId'),signal)},
     async readSummaries(caller,request,signal){return summaries(caller,request,signal)},
+    async withSupervisionOwner(caller,sessionId,signal,read){return queue.read(signal,async()=>{
+      if(caller.kind!=='user'||caller.principalId!==ports.operatorPrincipal||caller.sessionId!==null)denied('supervision history requires the authenticated operator')
+      const resolve=async()=>{
+        await check(caller,sessionId,signal,false)
+        const view=policyView(await controls.readSession(caller.principalId,sessionId,signal))
+        if(ports.readSessionPolicy!==undefined&&(!isCollaborating(view.policy)||!await allowsView(view,sessionId,signal)))throw new ControlsError('feature-disabled','collaboration is unavailable for this session')
+        signal.throwIfAborted();return view
+      }
+      const before=await resolve(),result=await read(before.instance.ownerSessionId),after=await resolve()
+      if(canonical([before.instance,before.association])!==canonical([after.instance,after.association]))throw new ControlsError('association-conflict','supervision owner changed during read')
+      signal.throwIfAborted();return result
+    })},
     async applyInstrument(caller,sessionId,command:InstrumentCommand,signal){
       const view=await identity(caller,sessionId,signal)
       const result=await track(view.instance.instrumentInstanceId,async()=>{

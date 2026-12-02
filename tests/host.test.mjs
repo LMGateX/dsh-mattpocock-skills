@@ -155,6 +155,11 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
     async readPolicy(caller) { calls.push(caller); return units.get('mattpocock_controls')?.get('state')?.policy ?? { revision: 0, extensionEnabled: false, defaults: {}, workspaceOverrides: {} } },
     async savePolicy(caller, intent, expectedRevision) { calls.push(caller); return { ...intent, revision: expectedRevision + 1 } },
     async readSession(caller, sessionId) { calls.push(caller); return { sessionId, capabilities: api.HOST_CAPABILITIES } },
+    async withSupervisionOwner(caller, sessionId, control, read) {
+      control.throwIfAborted()
+      assert.equal(caller.kind, 'user'); assert.equal(sessionId, f.owner.id)
+      return read(f.owner.id)
+    },
     // Explicit current-only Host facade fixture. Production has its own actual-runtime seam tests.
     async readModelIdentity(caller, sessionId) { return { caller, sessionId, instance: { instrumentInstanceId: 'I', ownerSessionId: 'owner', controlWorkspaceId: 'W' }, scope: { kind: 'coordinator' } } },
     async readModelCurrent(caller, sessionId) { return { ...await this.readModelIdentity(caller, sessionId), policy: { configurationRevision: 0 }, revisions: {}, records: null, windows: null, nativeCount: null, collections: {} } },

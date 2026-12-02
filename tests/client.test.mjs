@@ -153,6 +153,54 @@ test('refresh supersession retains the newest committed result only', async () =
   end(); row.dispose()
 })
 
+test('full observer bounds reply time and rejects a late result after a suspended clock', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let wall = Date.now()
+  t.mock.method(Date, 'now', () => wall)
+  const pending = [], signals = []
+  const obs = new client.SessionObserver('A', (_id, signal) => {
+    signals.push(signal); const task = Promise.withResolvers(); pending.push(task); return task.promise
+  }, 0)
+  const release = obs.retain()
+  t.after(() => { release(); obs.dispose() })
+  pending[0].resolve(ok(snapshot('A', { resources: ['old'] }))); await settle()
+  assert.equal(obs.getSnapshot().status, 'ready')
+  const late = obs.refresh()
+  wall += 10_001 // simulated device/browser suspension: no timer callbacks ran
+  assert.equal(obs.getSnapshot().status, 'unknown', 'expired previous data is not current after wake')
+  pending[1].resolve(ok(snapshot('A', { resources: ['late'] }))); await late
+  assert.match(obs.getSnapshot().error, /timed out/i)
+  const hung = obs.refresh()
+  wall += 10_001; t.mock.timers.tick(10_001); await settle()
+  assert.equal(signals[2].aborted, true, 'deadline actually cancels transport even if it ignores the signal')
+  await hung
+  assert.equal(obs.getSnapshot().value, null)
+})
+
+test('full observer bounds unsettled physical flights across the same session cache lifetime', async t => {
+  const pending = [], cache = new client.SessionObserverCache((id, signal) => {
+    const task = Promise.withResolvers(); pending.push({ id, signal, task }); return task.promise
+  }, 0, 0, 0)
+  t.after(() => cache.dispose())
+  for (let i = 0; i < 6; i++) {
+    const handle = cache.observe('A'), release = handle.retain(); release()
+  }
+  assert.equal(pending.length, 2, 'idle eviction and repeated mounts may not create more physical A flights')
+  assert.ok(pending.every(flight => flight.signal.aborted))
+  const b = cache.observe('B'), endB = b.retain()
+  pending[2].task.resolve(ok(snapshot('B'))); await settle()
+  assert.equal(b.getSnapshot().value.sessionId, 'B', 'noncooperative A does not block B')
+  endB()
+  const a = cache.observe('A'), endA = a.retain()
+  assert.equal(pending.length, 3)
+  pending[0].task.resolve(ok(snapshot('A', { resources: ['stale'] }))); await settle()
+  assert.equal(a.getSnapshot().status, 'unknown', 'old lifetime reply cannot publish')
+  const current = a.refresh()
+  pending[3].task.resolve(ok(snapshot('A', { resources: ['current'] }))); await current
+  assert.deepEqual(clone(a.getSnapshot().value.resources), ['current'])
+  endA()
+})
+
 test('header unknown does not counterfeit a pending count and details opens only on click', async () => {
   const unknown = new client.SessionObserver('A', async () => ok(snapshot('A')), 0)
   const rendered = client.ObservedHeaderEntry({ sessionId: 'A', observer: unknown, openDetails: () => { throw new Error('automatic open') } })
@@ -293,7 +341,7 @@ test('timeline registration claims exactly this package tools and retains histor
 
 test('snapshot summary and history descriptors support genuine caller cancellation without identity wire claims', async () => {
   const fixture = contextFixture(); await client.apply(fixture.ctx)
-  for (const [method, wires] of [['readSession', ['sessionId']], ['readSummaries', ['request']], ['historyAction', ['sessionId', 'request']]]) {
+  for (const [method, wires] of [['readSession', ['sessionId']], ['readSummaries', ['request']], ['readSupervision', ['sessionId']], ['historyAction', ['sessionId', 'request']]]) {
     const descriptor = fixture.mounts[0].descriptors.find(row => row.method === method)
     assert.equal(descriptor.cancellation?.parameter, 'signal')
     assert.deepEqual(descriptor.parameters.map(row => row.wire), wires)

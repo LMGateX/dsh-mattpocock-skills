@@ -1,6 +1,7 @@
 import { symbols } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
+import { waitForAbort } from './controls/read-wait.js'
 import { lstat, readlink } from 'node:fs/promises'
 import { isAbsolute, normalize } from 'node:path'
 import type { ConsumptionTiming } from './controls/consumption.js'
@@ -1374,6 +1375,8 @@ export interface RuntimeFacade {
   saveOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, request: OwnerDecisionPolicySaveRequest, signal: AbortSignal): Promise<OwnerDecisionPolicySaveResult>
   readSession(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<unknown>
   readSummaries(caller: HostCaller, request: SessionSummaryRequest, signal: AbortSignal): Promise<SessionSummaryBatch>
+  /** Operator-only audited owner read; callback must only read the audit source. */
+  withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>
   applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>
   applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>
   resourceAction(caller: HostCaller, sessionId: string, request: ResourceAction, signal: AbortSignal): Promise<unknown>
@@ -1743,15 +1746,19 @@ export class MattPocockControlsService extends TypertRemoteService {
       return next
     })
   }
-  readSupervision(sessionId: unknown): Promise<HostJson> {
+  readSupervision(sessionId: unknown, suppliedSignal?: AbortSignal): Promise<HostJson> {
     return this.run(async (caller, signal) => {
       const sid = id(sessionId, 'sessionId')
-      await this.ports.authorizeCaller(caller, sid); signal.throwIfAborted()
-      const view = await this.runtime.readSession(caller, sid, signal) as RuntimeSnapshot
-      const store = await this.ports.openUnitStorage('supervision_state_' + createHash('sha256').update(view.instance.ownerSessionId).digest('hex').slice(0, 32), parseSupervisionDocument)
-      const raw = await store.read()
-      return raw === undefined ? null : parseHostJson(raw)
-    })
+      if (!this.runtime.withSupervisionOwner) throw new ControlsError('feature-disabled', 'supervision owner read is unavailable')
+      return this.runtime.withSupervisionOwner(caller, sid, signal, async ownerSessionId => {
+        const store = await this.ports.openUnitStorage('supervision_state_' + createHash('sha256').update(ownerSessionId).digest('hex').slice(0, 32), parseSupervisionDocument)
+        const raw = await waitForAbort(signal, () => store.read())
+        if (raw === undefined) return null
+        const document = memoized(raw, parseSupervisionDocument)
+        if (document.ownerSessionId !== ownerSessionId) throw new ControlsError('association-conflict', 'audit state belongs to another owner')
+        return parseHostJson(document)
+      })
+    }, suppliedSignal)
   }
   savePolicy(intent: unknown, expectedRevision: unknown): Promise<PolicySnapshot> {
     return this.run(async (caller, signal) => {
@@ -2021,9 +2028,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // not needed to mount: the first session read opens them, so startup pays only the
     // documents every mount actually needs (controls and supervision configuration).
     let instrumentOpening: Promise<InstrumentStorage> | undefined
+    const openInstruments = () => instrumentOpening ??= open('instruments', parseInstrumentDocument).then(createDomainInstrumentStorage)
     const instrumentStorage: InstrumentStorage = {
-      read: async id => (await (instrumentOpening ??= open('instruments', parseInstrumentDocument).then(createDomainInstrumentStorage))).read(id),
-      compareAndSwap: async (id, expectedRevision, next) => (await (instrumentOpening ??= open('instruments', parseInstrumentDocument).then(createDomainInstrumentStorage))).compareAndSwap(id, expectedRevision, next),
+      async prepareRead() { await openInstruments() },
+      read: async id => (await openInstruments()).read(id),
+      compareAndSwap: async (id, expectedRevision, next) => (await openInstruments()).compareAndSwap(id, expectedRevision, next),
     }
     let windowOpening: Promise<WindowStorage> | undefined
     const windowStorage: WindowStorage = {

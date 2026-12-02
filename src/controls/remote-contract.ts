@@ -173,7 +173,7 @@ export interface ControlsRemote {
   savePolicy(intent: PolicyIntent, expectedRevision: number): Promise<PolicySnapshot>
   readSupervisionConfig(): Promise<SupervisionConfigSnapshot>
   saveSupervisionConfig(intent: SupervisionConfigIntent, expectedRevision: number): Promise<SupervisionConfigSnapshot>
-  readSupervision(sessionId: string): Promise<HostJson>
+  readSupervision(sessionId: string, signal?: AbortSignal): Promise<HostJson>
   listWorkspaces(): Promise<readonly WorkspaceRow[]>
   readSession(sessionId: string, signal?: AbortSignal): Promise<HostJson>
   readSummaries(request: SessionSummaryRequest, signal?: AbortSignal): Promise<SessionSummaryBatch>
@@ -283,7 +283,7 @@ const revisionCodec = strict('Revision', value => revision(value, 'expectedRevis
 function descriptor(method: RemoteMethod, parameters: readonly [string, TypertCodec][], result: TypertCodec): InvocationDescriptor {
   return { id: '@lmgatex/dsh-mattpocock-skills#' + REMOTE_NAMESPACE + '/' + method, service: REMOTE_NAMESPACE, namespace: REMOTE_NAMESPACE, method,
     invocation: { kind: 'direct' }, parameters: parameters.map(([name, codec]) => ({ name, wire: name, source: 'json', codec })), result,
-    ...((method === 'readSession' || method === 'readSummaries' || method === 'historyAction') ? { cancellation: { parameter: 'signal' as const } } : {}) }
+    ...((method === 'readSession' || method === 'readSummaries' || method === 'readSupervision' || method === 'historyAction') ? { cancellation: { parameter: 'signal' as const } } : {}) }
 }
 /** The same strict contract is registered on Host and selected by Client $mount. */
 export const REMOTE_CONTRIBUTION: TypertRemoteContribution = Object.freeze({

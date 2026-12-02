@@ -21,6 +21,7 @@ import type { EffectivePolicy, PolicyField, PolicyIntent, PolicySnapshot } from 
 import { ownSupervisionLeaf, parseSupervisionConfigSnapshot, resolveSupervisionSettings, setSupervisionLeaf, supervisionIntentOf } from './controls/supervision-config.js'
 import type { SupervisionConfigIntent, SupervisionConfigSnapshot, SupervisionField, SupervisionSettings } from './controls/supervision-config.js'
 import { parseSupervisionDocument } from './controls/supervision-audit.js'
+import { waitForAbort } from './controls/read-wait.js'
 import type { SupervisionEpisode } from './controls/supervision-audit.js'
 import type { InstrumentCurrentTaskReference, InstrumentDecisionTime, InstrumentSnapshot } from './controls/instruments.js'
 import type { DecisionRecord, InstrumentCommand } from './controls/instrument-state.js'
@@ -88,6 +89,10 @@ export type Observation<T> =
 
 /** Document visibility is a polling hint, not a claim about row viewport visibility. */
 function documentHidden(): boolean { return typeof document !== 'undefined' && document.visibilityState === 'hidden' }
+const FULL_READ_DEADLINE_MS = 10_000
+const FULL_READ_TIMEOUT: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read timed out' })
+const FULL_READ_PENDING: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read transport is still pending' })
+const MAX_FULL_FLIGHTS = 64
 /** Per-Session, mounted-only observation. It never creates an instance or wakes a model. */
 export class SessionObserver {
   private state: Observation<ClientSessionSnapshot> = { status: 'unknown', value: null, error: null }
@@ -98,41 +103,77 @@ export class SessionObserver {
   private closed = false
   private controller: AbortController | undefined
   private lastPolicy: EffectivePolicy | null = null
+  private deadline: number | undefined
+  private inFlight = 0
+  private cancelSlotRetry: (() => void) | undefined
+  get pending(): number { return this.inFlight }
   getDisplay = (): EffectivePolicy['display'] | undefined => this.lastPolicy?.display
-  constructor(readonly sessionId: string, private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000) {}
-  getSnapshot = (): Observation<ClientSessionSnapshot> => this.state
+  constructor(readonly sessionId: string, private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
+    private readonly takeReadSlot: () => (() => void) | undefined = () => () => {},
+    private readonly waitForReadSlot?: (retry: () => void) => () => void) {}
+  // Wall time also catches suspension, before the browser has delivered delayed timer callbacks.
+  getSnapshot = (): Observation<ClientSessionSnapshot> => this.deadline !== undefined && Date.now() >= this.deadline ? FULL_READ_TIMEOUT : this.state
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   retain = (): (() => void) => {
     if (this.closed) throw new Error('Session observer has been disposed')
     if (this.holds++ === 0) { this.publish({ status: 'unknown', value: null, error: null }); void this.refresh() }
     let released = false
-    return () => { if (released || this.closed) return; released = true; if (--this.holds === 0) { this.generation++; this.controller?.abort(); this.clearTimer(); this.state = { status: 'unknown', value: null, error: null } } }
+    return () => { if (released || this.closed) return; released = true; if (--this.holds === 0) { this.generation++; this.controller?.abort(); this.deadline = undefined; this.clearTimer(); this.clearSlotRetry(); this.state = SESSION_UNKNOWN } }
   }
   refresh = async (invalidate = false): Promise<void> => {
     if (this.closed || this.holds === 0) return
     if (invalidate) this.publish(SESSION_UNKNOWN)
-    this.clearTimer()
+    else if (this.deadline !== undefined && Date.now() >= this.deadline) this.publish(FULL_READ_TIMEOUT)
+    this.clearTimer(); this.clearSlotRetry()
     const generation = ++this.generation
     this.controller?.abort()
+    this.deadline = undefined
+    // A superseding read can recover from one parked call, but abort/deadline is not
+    // physical settlement. Retain that slot until the underlying transport finishes.
+    const localSlot = this.inFlight < 2
+    const releaseSlot = localSlot ? this.takeReadSlot() : undefined
+    if (releaseSlot === undefined) {
+      if (localSlot) this.cancelSlotRetry = this.waitForReadSlot?.(() => { void this.refresh() })
+      this.publish(FULL_READ_PENDING)
+      if (this.cancelSlotRetry === undefined) this.arm()
+      return
+    }
+    this.inFlight++
+    const complete = () => { this.inFlight--; releaseSlot() }
     const request = new AbortController(); this.controller = request
+    const deadline = Date.now() + FULL_READ_DEADLINE_MS, timeout = new Error('Session read timed out')
+    this.deadline = deadline
+    const timer = setTimeout(() => request.abort(timeout), FULL_READ_DEADLINE_MS)
+    const current = () => generation === this.generation && !this.closed && this.holds > 0
     try {
-      const value = decodeSession(remoteValue(await this.read(this.sessionId, request.signal)), this.sessionId)
-      if (generation !== this.generation || this.closed || this.holds === 0) return
+      let flight: Promise<RemoteResult<unknown>>
+      try { flight = Promise.resolve(this.read(this.sessionId, request.signal)) } catch (error) { complete(); throw error }
+      void flight.then(complete, complete)
+      const result = await waitForAbort(request.signal, () => flight)
+      if (!current()) return
+      if (Date.now() >= deadline) throw timeout
+      const value = decodeSession(remoteValue(result), this.sessionId)
+      if (Date.now() >= deadline) throw timeout
+      this.deadline = undefined
       this.lastPolicy = value.policy
       this.publish({ status: 'ready', value, error: null })
     } catch (error) {
-      if (generation !== this.generation || this.closed || this.holds === 0) return
-      this.publish({ status: 'unknown', value: null, error: errorText(error) })
+      if (!current()) return
+      this.deadline = undefined
+      this.publish(error === timeout || Date.now() >= deadline ? FULL_READ_TIMEOUT : { status: 'unknown', value: null, error: errorText(error) })
     } finally {
-      if (generation === this.generation && !this.closed && this.holds > 0 && this.intervalMs > 0) {
-        // A hidden tab has no visible badge to keep current; backing off avoids N full snapshot
-        // reads per interval for every row while the user is elsewhere.
-        const delay = documentHidden() ? Math.max(this.intervalMs * 4, 30_000) : this.intervalMs
-        this.timer = setTimeout(() => { void this.refresh() }, delay)
-      }
+      clearTimeout(timer)
+      if (current()) { this.controller = undefined; this.arm() }
     }
   }
-  dispose(): void { this.closed = true; this.generation++; this.controller?.abort(); this.holds = 0; this.clearTimer(); this.state = { status: 'unknown', value: null, error: 'Observer disposed' }; this.listeners.clear() }
+  dispose(): void { this.closed = true; this.generation++; this.controller?.abort(); this.deadline = undefined; this.holds = 0; this.clearTimer(); this.clearSlotRetry(); this.state = { status: 'unknown', value: null, error: 'Observer disposed' }; this.listeners.clear() }
+  private clearSlotRetry(): void { this.cancelSlotRetry?.(); this.cancelSlotRetry = undefined }
+  private arm(): void {
+    if (this.closed || this.holds === 0 || this.intervalMs <= 0) return
+    // Tab visibility is a polling hint, never a claim about viewport visibility.
+    const delay = documentHidden() ? Math.max(this.intervalMs * 4, 30_000) : this.intervalMs
+    this.timer = setTimeout(() => { void this.refresh() }, delay)
+  }
   private clearTimer(): void { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined }
   private publish(state: Observation<ClientSessionSnapshot>): void { this.state = state; for (const listener of this.listeners) listener() }
 }
@@ -150,6 +191,21 @@ interface FullCacheEntry { readonly observer: SessionObserver; active: number; i
 export class SessionObserverCache {
   private readonly entries = new Map<string, FullCacheEntry>()
   private closed = false
+  private pending = 0
+  private readonly waiting = new Set<() => void>()
+  private takeReadSlot = (): (() => void) | undefined => {
+    if (this.pending >= MAX_FULL_FLIGHTS) return undefined
+    this.pending++
+    return () => {
+      this.pending--
+      const next = this.waiting.values().next().value
+      if (next !== undefined) { this.waiting.delete(next); next() }
+    }
+  }
+  private waitForReadSlot = (retry: () => void): (() => void) => {
+    this.waiting.add(retry)
+    return () => { this.waiting.delete(retry) }
+  }
   constructor(private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
     private readonly idleTtlMs = 60_000, private readonly maxIdle = 64) {}
   get size(): number { return this.entries.size }
@@ -159,7 +215,7 @@ export class SessionObserverCache {
       if (this.closed) throw new Error('Session observer cache has been disposed')
       this.prune()
       let entry = this.entries.get(sessionId)
-      if (entry === undefined) { entry = { observer: new SessionObserver(sessionId, this.read, this.intervalMs), active: 0, idleSince: Date.now() }; this.entries.set(sessionId, entry) }
+      if (entry === undefined) { entry = { observer: new SessionObserver(sessionId, this.read, this.intervalMs, this.takeReadSlot, this.waitForReadSlot), active: 0, idleSince: Date.now() }; this.entries.set(sessionId, entry) }
       entry.active++
       const cleanup = action(entry.observer), held = entry
       let released = false
@@ -175,9 +231,10 @@ export class SessionObserverCache {
     return handle
   }
   refreshAll(invalidate = false): void { for (const entry of this.entries.values()) if (entry.active > 0) void entry.observer.refresh(invalidate) }
-  dispose(): void { this.closed = true; for (const entry of this.entries.values()) entry.observer.dispose(); this.entries.clear() }
+  dispose(): void { this.closed = true; this.waiting.clear(); for (const entry of this.entries.values()) entry.observer.dispose(); this.entries.clear() }
   private prune(): void {
-    const idle = [...this.entries].filter(([, entry]) => entry.active === 0).sort((a, b) => a[1].idleSince - b[1].idleSince)
+    // A noncooperative transport keeps the entry pinned within the mount-wide budget.
+    const idle = [...this.entries].filter(([, entry]) => entry.active === 0 && entry.observer.pending === 0).sort((a, b) => a[1].idleSince - b[1].idleSince)
     for (let i = 0; i < idle.length; i++) { const [id, entry] = idle[i]!; if (Date.now() - entry.idleSince >= this.idleTtlMs || idle.length - i > this.maxIdle) { entry.observer.dispose(); this.entries.delete(id) } }
   }
 }
@@ -1864,25 +1921,32 @@ export function SupervisionSettingsPanel(props: { readonly remote: ControlsRemot
 }
 
 export function SupervisionHistory(props: { readonly remote: ControlsRemote; readonly sessionId: string | null }): ReactElement {
-  const [document, setDocument] = useState<{ readonly episodes: readonly SupervisionEpisode[] } | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const { remote, sessionId } = props
+  const [read, setRead] = useState<{ readonly remote: ControlsRemote; readonly sessionId: string; readonly reload: number; readonly result: Observation<readonly SupervisionEpisode[]> } | null>(null)
   const [reload, setReload] = useState(0)
+  // Fence visible data during render, before the previous effect's cleanup or this effect's reset.
+  const current = read?.sessionId === sessionId && read.remote === remote && read.reload === reload ? read.result : null
   useEffect(() => {
-    let active = true
-    setMessage(null); setDocument(null)
-    if (props.sessionId === null) return () => { active = false }
-    void Promise.resolve().then(() => props.remote.readSupervision(props.sessionId!)).then(result => {
+    setRead(null)
+    if (sessionId === null) return
+    const request = new AbortController(), { signal } = request
+    void Promise.resolve().then(() => {
+      signal.throwIfAborted()
+      return remote.readSupervision(sessionId, signal)
+    }).then(result => {
+      if (signal.aborted) return
       const value = remoteValue(result)
-      if (!active) return
-      setDocument(value === null ? { episodes: [] } : parseSupervisionDocument(value))
-    }).catch(error => { if (active) setMessage('监督记录不可用：' + errorText(error)) })
-    return () => { active = false }
-  }, [props.remote, props.sessionId, reload])
+      setRead({ remote, sessionId, reload, result: { status: 'ready', value: value === null ? [] : parseSupervisionDocument(value).episodes, error: null } })
+    }).catch(error => {
+      if (!signal.aborted) setRead({ remote, sessionId, reload, result: { status: 'unknown', value: null, error: '监督记录不可用：' + errorText(error) } })
+    })
+    return () => request.abort()
+  }, [remote, sessionId, reload])
   return h('section', { 'aria-label': '交付监督记录', style: settingsCard },
     h('h3', { style: { marginTop: 0 } }, '交付监督记录'),
     h('p', null, '只读当前会话 owner 的持久化审计 episode；没有推送卡片，也不修改任何票、T/S 或工作树。'),
-    props.sessionId === null ? diagnostic('先选择一个会话查看监督记录。') : message !== null ? diagnostic(message) : document === null ? diagnostic('读取监督记录…') : document.episodes.length === 0 ? diagnostic('当前没有已记录的审计 episode（可能未启用、仍是 dry-run 或尚未到点）。') :
-      h('ul', { style: { display: 'grid', gap: '8px', paddingLeft: '18px' } }, document.episodes.slice().reverse().map(episode => h('li', { key: episode.episodeId },
+    sessionId === null ? diagnostic('先选择一个会话查看监督记录。') : current === null ? diagnostic('读取监督记录…') : current.status === 'unknown' ? diagnostic(current.error ?? '监督记录不可用') : current.value.length === 0 ? diagnostic('当前没有已记录的审计 episode（可能未启用、仍是 dry-run 或尚未到点）。') :
+      h('ul', { style: { display: 'grid', gap: '8px', paddingLeft: '18px' } }, current.value.slice().reverse().map(episode => h('li', { key: episode.episodeId },
         h('strong', null, episode.trigger + ' · ' + episode.severity + ' · ' + episode.verdict + ' · ' + episode.delivery + ' · ' + new Date(episode.at).toISOString() + (episode.ticketId === null ? '' : ' · ' + episode.ticketId) + (episode.research ? ' · 研究/评审标记' : '')),
         h('div', null, '观察：' + episode.observed),
         h('div', null, '可能的问题：' + episode.possibleIssue)))),

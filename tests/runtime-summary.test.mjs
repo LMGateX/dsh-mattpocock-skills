@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fixture, mountedFixture, caller, policy, signal, operator, actualAgent, loadSDK } from './fixtures/runtime-host.mjs'
+import { fixture, mountedFixture, caller, policy, signal, operator, actualAgent, loadSDK, core } from './fixtures/runtime-host.mjs'
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
@@ -136,6 +136,137 @@ test('summary abort propagates instead of turning cancelled source work into a s
   controller.abort(); permit.resolve()
   await assert.rejects(pending, { name: 'AbortError' })
   await assert.rejects(f.runtime.readSummaries(caller('root'), request('root'), controller.signal), { name: 'AbortError' })
+})
+
+test('cancelled pure summary read returns without blocking an independent queued summary and model read', { timeout: 3500 }, async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const root = (await read(f)).rows[0].summary.instance.instrumentInstanceId
+  const source = f.instrumentStorage.read.bind(f.instrumentStorage), entered = deferred(), permit = deferred()
+  const control = new AbortController(), reason = new Error('exact summary cancellation')
+  let completed = false, otherSummary = false, otherModel = false, rootFinished = false
+  f.instrumentStorage.read = async (instanceId, ...args) => {
+    if (instanceId === root) { entered.resolve(); await permit.promise; rootFinished = true; throw new Error('late pure source fault') }
+    return source(instanceId, ...args)
+  }
+  const aborted = assert.rejects(f.runtime.readSummaries(caller('root'), request('root'), control.signal), error => error === reason)
+    .then(() => { completed = true })
+  await entered.promise
+  const summary = read(f, 'other').then(batch => { assert.equal(batch.rows[0].status, 'current'); otherSummary = true })
+  const model = f.runtime.withModelRead(caller('other'), 'other', signal(), async () => { otherModel = true })
+  try {
+    await settle()
+    assert.deepEqual({ completed, otherSummary, otherModel }, { completed: false, otherSummary: false, otherModel: false }, 'ordinary read ordering is preserved')
+    control.abort(reason)
+    await settle()
+    assert.deepEqual({ completed, otherSummary, otherModel, rootFinished }, { completed: true, otherSummary: true, otherModel: true, rootFinished: false })
+  } finally { permit.resolve(); await Promise.all([aborted, summary, model]) }
+})
+
+test('queued summary cancellation returns promptly without letting others pass a pending permission effect', async t => {
+  const f = await fixture(t, { initialPolicy: policy() }), entered = deferred(), permit = deferred()
+  const control = new AbortController(), reason = new Error('queued summary cancellation')
+  let completed = false, otherComplete = false, sourceCalls = 0
+  const source = f.instrumentStorage.read.bind(f.instrumentStorage)
+  f.instrumentStorage.read = (...args) => { sourceCalls++; return source(...args) }
+  const writer = f.runtime.serializePolicyPermission(async () => { entered.resolve(); await permit.promise })
+  await entered.promise
+  const aborted = assert.rejects(f.runtime.readSummaries(caller('root'), request('root'), control.signal), error => error === reason)
+    .then(() => { completed = true })
+  const other = read(f, 'other').then(batch => { assert.equal(batch.rows[0].status, 'current'); otherComplete = true })
+  try {
+    await settle(); control.abort(reason); await settle()
+    assert.deepEqual({ completed, otherComplete, sourceCalls }, { completed: true, otherComplete: false, sourceCalls: 0 })
+  } finally { permit.resolve(); await Promise.all([writer, aborted, other]) }
+  assert.equal(sourceCalls, 1, 'aborted item cannot start a source after the writer settles')
+})
+
+test('cancellation does not skip in-flight storage preparation or start its source after abort', async t => {
+  const f = await fixture(t, { initialPolicy: policy() }), entered = deferred(), permit = deferred()
+  const control = new AbortController(), reason = new Error('cancel during handle preparation')
+  let prepares = 0, sourceCalls = 0, cancelled = false, independent = false
+  f.instrumentStorage.prepareRead = async () => { if (++prepares === 1) { entered.resolve(); await permit.promise } }
+  const source = f.instrumentStorage.read.bind(f.instrumentStorage)
+  f.instrumentStorage.read = (...args) => { sourceCalls++; return source(...args) }
+  const a = assert.rejects(f.runtime.readSummaries(caller('root'), request('root'), control.signal), error => error === reason)
+    .then(() => { cancelled = true })
+  await entered.promise
+  const b = read(f, 'other').then(batch => { assert.equal(batch.rows[0].status, 'current'); independent = true })
+  try {
+    control.abort(reason); await settle()
+    assert.deepEqual({ cancelled, independent, sourceCalls, prepares }, { cancelled: true, independent: false, sourceCalls: 0, prepares: 1 })
+  } finally { permit.resolve(); await Promise.all([a, b]) }
+  assert.equal(sourceCalls, 1, 'only the independent read enters its source')
+})
+
+test('mounted Remote reads only authorized supervision owner and audit state, never a full projection', async t => {
+  let fullReads = 0
+  const f = await mountedFixture(t, { enabledNativeCounter: true, runtimeCreated(runtime) {
+    const full = runtime.readSession.bind(runtime)
+    runtime.readSession = (...args) => { fullReads++; return full(...args) }
+  } })
+  const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
+  const gateway = new TypertGatewayService(f.ctx, {})
+  const read = sessionId => gateway.dispatchRpc('mattpocockControls/readSupervision', { args: { sessionId } }, signal(), f.peer)
+  const ports = f.mounted.ports, visits = []
+  const open = ports.openUnitStorage.bind(ports)
+  ports.openUnitStorage = async (...args) => { visits.push(args[0]); return open(...args) }
+  const root = await read('root'), child = await read('child')
+  assert.equal(root.ok, true); assert.equal(root.value, null)
+  assert.deepEqual(child, root, 'an authorized managed session sees its owner audit state')
+  assert.equal(fullReads, 0, 'empty supervision never invokes the full session facade')
+  const { createHash } = await import('node:crypto')
+  const rootAudit = 'supervision_state_' + createHash('sha256').update('root').digest('hex').slice(0, 32)
+  assert.deepEqual(visits, [rootAudit, rootAudit], 'no business or history source is opened')
+  assert.equal((await read('not-registered')).ok, false)
+  await f.runtime.savePolicy(operator, { ...policy(), extensionEnabled: false }, 1, signal())
+  assert.equal((await read('child')).ok, false, 'a current collaboration denial prevents the audit read')
+  assert.deepEqual(visits, [rootAudit, rootAudit])
+})
+
+test('32 cold owner summary rows recheck current sources with bounded identity fanout', async t => {
+  const sources = new Map(Array.from({ length: 32 }, (_, i) => {
+    const agent = actualAgent('cold-owner-' + i); return [agent.id, agent]
+  }))
+  let stats = new Map(), records = 0, denyId = null
+  const f = await mountedFixture(t, { enabledNativeCounter: true, configureBeforeMount({ ctx, agents }) {
+    for (const [id, agent] of sources) agents.set(id, agent)
+    ctx.provide('sessionPersistence', { identity: Symbol('cold fixture'), async stat(id, opts) {
+      const source = sources.get(id)
+      if (!source) return undefined
+      assert(opts?.signal instanceof AbortSignal)
+      stats.set(id, (stats.get(id) ?? 0) + 1)
+      if (id === denyId) throw new core.ControlsError('access-denied', 'synthetic source denied')
+      return { header: source.session.header, revision: 'fixture-revision' }
+    } })
+  } })
+  const ports = f.mounted.ports, controls = new core.WorkspaceControls(ports.controlsStorage, ports.authority)
+  for (const id of sources.keys()) { await controls.ensureSession(operator.principalId, id); f.agents.delete(id) }
+  await f.runtime.serializePolicyPermission(async () => {})
+  const source = ports.instrumentStorage.read.bind(ports.instrumentStorage)
+  ports.instrumentStorage.read = (...args) => { records++; return source(...args) }
+  const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
+  const gateway = new TypertGatewayService(f.ctx, {}), beforeLogs = f.sessionReads.length
+  const read = async sessions => {
+    stats = new Map(); records = 0
+    const response = await gateway.dispatchRpc('mattpocockControls/readSummaries', { args: { request: { sessions } } }, signal(), f.peer)
+    assert.equal(response.ok, true)
+    assert.equal(f.sessionReads.length, beforeLogs, 'cold owner does not require a session log')
+    return response.value.rows
+  }
+  const first = await read([...sources.keys()].map(sessionId => ({ sessionId })))
+  assert.equal(records, 32); assert(first.every(row => row.status === 'current'))
+  const initialCalls = [...stats.values()].reduce((sum, n) => sum + n, 0)
+  const hints = first.map(({ sessionId, version }) => ({ sessionId, version }))
+  const unchanged = await read(hints)
+  assert(unchanged.every(row => row.status === 'unchanged')); assert.equal(records, 32)
+  const unchangedCalls = [...stats.values()].reduce((sum, n) => sum + n, 0)
+  assert.equal(stats.size, 32, 'every unchanged owner still crosses current identity barriers')
+  t.diagnostic(`cold owner header stat calls: current=${initialCalls}, unchanged=${unchangedCalls}, business read calls per batch=32`)
+  assert(initialCalls <= 256 && [...stats.values()].every(n => n >= 2 && n <= 8), `redundant cold authority fanout: current=${initialCalls}, unchanged=${unchangedCalls}`)
+  denyId = hints[0].sessionId
+  const denied = await read(hints)
+  assert.deepEqual(denied[0], { sessionId: denyId, status: 'unavailable', reason: 'access-denied' })
+  assert(denied.slice(1).every(row => row.status === 'unchanged')); assert.equal(records, 31)
 })
 
 test('operator Remote summaries are silent while collaboration is OFF and recover retained obligations on re-enable', async t => {

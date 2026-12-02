@@ -7,6 +7,7 @@ import type { InstrumentStorage } from './instrument-storage.js'
 import { initialInstrumentDocument, parseAuthor, parseInstrumentCommand, parseInstrumentDocument, projectInstrumentDocument, upgradeInstrumentDocument, parseInstrumentHistoryTarget, instrumentCommandMetadata } from './instrument-state.js'
 import type { InstrumentAuthor, InstrumentCommand, InstrumentDocument, InstrumentEvent, InstrumentState, WorkflowRecord, TicketRecord, TicketValue, TaskReferenceRecord, DecisionRecord, DecisionViewValue, DecisionValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, InstrumentDocumentV2, InstrumentDocumentV3, InstrumentDocumentV4, InstrumentDocumentV5, InstrumentDedup, InstrumentHistoryTarget, Change } from './instrument-state.js'
 import { array, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
+import { waitForAbort } from './read-wait.js'
 
 const RECORD_CAPABILITIES = freeze({ taskReferences: true as const, storageVersions: [1, 2, 3, 4, 5] as const, structuredDecisionResults: true as const, decisionRecommendationAdoption: true as const })
 
@@ -369,14 +370,20 @@ export class SessionInstruments {
   }
 
   async readSummary(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentSummary> {
-    const context = await this.context(principal, sessionId, 'read', signal)
-    const document = await this.load(context.controls.instance, signal)
-    const current = currentDecisionIndex(document), access = context.access
+    const { controls, access } = await this.context(principal, sessionId, 'read', signal)
+    return this.readSummaryAtCut(controls.instance, access, signal)
+  }
+
+  /** @internal Projection of one freshly authorized read cut. The Runtime owns both
+   * authorization barriers; this source method has no Remote or model tool entry point. */
+  async readSummaryAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal?: AbortSignal): Promise<InstrumentSummary> {
+    const document = await this.load(instance, signal)
+    const current = currentDecisionIndex(document)
     let pendingUserDecisionCount = 0
     for (const decision of current.decisions) {
       if (decision.pending && decision.userAddressee && decisionAllowed(access, decision.workflowId, decision, decision.creator)) pendingUserDecisionCount++
     }
-    return freeze({ instance: context.controls.instance, revision: document.revision,
+    return freeze({ instance, revision: document.revision,
       businessRevision: current.businessRevision, viewerRevision: current.viewerRevisions.get(access.author.principalId) ?? 0,
       scope: access.scope, summary: { countingScope: access.scope.kind === 'coordinator' ? 'instance' : 'assignment', pendingUserDecisionCount } })
   }
@@ -553,7 +560,14 @@ export class SessionInstruments {
   }
   private async load(instance: InstrumentInstance, signal?:AbortSignal): Promise<InstrumentDocument> {
     signal?.throwIfAborted()
-    const raw = await this.storage.read(instance.instrumentInstanceId)
+    const read = () => this.storage.read(instance.instrumentInstanceId)
+    // Never detach lazy open/hydrate or an unknown storage setup effect. After
+    // preparation the leaf read cannot produce durable work or publish anything.
+    if (signal !== undefined) {
+      await this.storage.prepareRead?.()
+      signal.throwIfAborted()
+    }
+    const raw = await (signal === undefined ? read() : waitForAbort(signal, read))
     signal?.throwIfAborted()
     const document = raw === undefined ? initialInstrumentDocument(instance) : parseInstrumentDocument(raw)
     if (document.instrumentInstanceId !== instance.instrumentInstanceId || document.ownerSessionId !== instance.ownerSessionId || document.controlWorkspaceId !== instance.controlWorkspaceId) throw new ControlsError('association-conflict', 'instrument record conflicts with trusted owner instance')
