@@ -38,7 +38,7 @@ import type { WorktreeBindingsDocument, WorktreeBindingBusinessUpdate, WorktreeB
 import { createWorktreeObservations, parseWorktreeObservationsDocument } from './controls/worktree-observations.js'
 import type { WorktreeObservationBusinessUpdate, WorktreeObservationCheckInput, WorktreeObservationInput, WorktreeObservationRow, WorktreeObservationView, WorktreeObservationsDocument, WorktreeObservationCurrentRow } from './controls/worktree-observations.js'
 import { SessionHistory, parseHistoryDocument } from './controls/history.js'
-import type { HistoryDocument, HistoryObservation, HistoryAction, HistoryQuery } from './controls/history.js'
+import type { HistoryDocument, HistoryObservation, HistoryObservationInput, HistoryAction, HistoryQuery } from './controls/history.js'
 
 function canonical(value:unknown):string {return value===null||typeof value!=='object'?JSON.stringify(value):Array.isArray(value)?'['+value.map(canonical).join(',')+']':'{'+Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,entry])=>JSON.stringify(key)+':'+canonical(entry)).join(',')+'}'}
 interface DelegationJournal { readonly revision:number; readonly rows:readonly {readonly operationId:string;readonly parentSessionId:string;readonly fingerprint:string;readonly childId:string;readonly result:HostJson|null}[] }
@@ -305,13 +305,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const marks=marksFor(view.instance.instrumentInstanceId)
     const version=businessCaptureVersion(records),consumer=view.association.sessionId
     if(marks.business.get(consumer)===version)return
-    const observations:HistoryObservation[]=[]
+    const observations:HistoryObservationInput[]=[]
     for(const [kind,rows]of [['workflow',records.workflows],['ticket',records.tickets],['task-reference',records.taskReferences],['decision',records.decisions]] as const){
       for(const row of rows){const recordId=kind==='workflow'?row.workflowId:JSON.stringify([row.workflowId,'localTicketId' in row?row.localTicketId:'decisionId' in row?row.decisionId:null])
-        for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:parseHostJson(h.policySelection===undefined?h.value:{...h.value,policySelection:h.policySelection,references:h.references}),source:{kind:'authored',domain:'instruments',author:parseHostJson(h.author),recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
+        for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:h.policySelection===undefined?h.value:{...h.value,policySelection:h.policySelection,references:h.references},source:{kind:'authored',domain:'instruments',author:h.author,recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
       }
     }
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations)}
+    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations,{losslessHostJson:true})}
     marks.business.delete(consumer);marks.business.set(consumer,version)
     while(marks.business.size>64)marks.business.delete(marks.business.keys().next().value as string)
   }

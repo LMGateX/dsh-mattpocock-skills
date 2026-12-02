@@ -21,6 +21,10 @@ export interface HistoryObservation {
   readonly flags?: { readonly done?: boolean; readonly cleanedWorktree?: boolean }
   readonly summary?: string
 }
+export type HistoryObservationInput = Omit<HistoryObservation, 'snapshot' | 'source'> & {
+  readonly snapshot: unknown
+  readonly source: Omit<HistorySource, 'author'> & { readonly author: unknown }
+}
 export interface HistoryRow extends Omit<HistoryObservation,'source'> {
   readonly source: HistorySource | null
   readonly sourceDomain: string
@@ -69,25 +73,45 @@ function coverage(rows: readonly HistoryRow[], missing = false): HistoryCoverage
   return freeze({sources:[...sources.values()],purged:rows.some(row=>row.purged),notRecorded:rows.length===0 || missing})
 }
 
-function json(value: unknown, seen = new Set<object>()): HistoryJSON {
+function json(value: unknown, seen = new Set<object>(), hostDepth?: number): HistoryJSON {
+  if (hostDepth !== undefined && hostDepth > 128) invalid('remote JSON exceeds maximum depth')
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
-  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (hostDepth !== undefined && Object.is(value, -0)) invalid('remote number must be lossless JSON')
+    return value
+  }
   if (typeof value !== 'object' || value === null || seen.has(value)) invalid('history payload must be finite acyclic JSON')
   seen.add(value)
   let result: HistoryJSON
-  if (Array.isArray(value)) result = array(value, 'history JSON array').map(child => json(child, seen))
-  else result = Object.fromEntries(Object.entries(record(value, 'history JSON')).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, child]) => [key, json(child, seen)]))
+  const childDepth = hostDepth === undefined ? undefined : hostDepth + 1
+  if (Array.isArray(value)) result = array(value, 'history JSON array').map(child => json(child, seen, childDepth))
+  else result = Object.fromEntries(Object.entries(record(value, 'history JSON')).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, child]) => [key, json(child, seen, childDepth)]))
   seen.delete(value)
   return result
 }
-function parseObservation(value: unknown): HistoryObservation {
+// Preserve all existing opaque keys. Longer keys are the existing wire encoding
+// of a pair of business IDs, or an execution ID and its generation. Two 256-unit
+// IDs can each require six JSON code units per unit (unpaired surrogates).
+function historyRecordKey(value: unknown, where: string): string {
+  if (typeof value !== 'string' || value.length <= 256) return id(value, where)
+  if (value.length > 2 * 256 * 6 + 7 || !value.startsWith('[')) return id(value, where)
+  let parts: unknown
+  try { parts = JSON.parse(value) } catch { return id(value, where) }
+  if (!Array.isArray(parts) || parts.length !== 2 || JSON.stringify(parts) !== value) return id(value, where)
+  id(parts[0], where + ' first component')
+  if (typeof parts[1] === 'number') revision(parts[1], where + ' generation')
+  else id(parts[1], where + ' second component')
+  return value
+}
+function parseObservation(value: unknown, losslessHostJson = false): HistoryObservation {
   const r = record(value, 'history observation', ['kind','recordId','recordKey','version','snapshot','source','flags','summary'])
   const s = record(r.source, 'history source', ['kind','domain','author','recordedAt','coverage'])
   if (s.kind !== 'authored' && s.kind !== 'program' && s.kind !== 'snapshot') invalid('invalid history source kind')
   if (s.coverage !== 'recorded-history' && s.coverage !== 'snapshot-only') invalid('invalid history source coverage')
-  const result: HistoryObservation = { kind: id(r.kind, 'history kind'), recordId: id(r.recordId, 'recordId'),
-    recordKey: id(r.recordKey, 'recordKey'), version: revision(r.version, 'source version'), snapshot: json(r.snapshot),
-    source: {kind:s.kind, domain:id(s.domain,'source domain'), author:json(s.author),
+  const depth = losslessHostJson ? 0 : undefined
+  const result: HistoryObservation = { kind: id(r.kind, 'history kind'), recordId: historyRecordKey(r.recordId, 'recordId'),
+    recordKey: historyRecordKey(r.recordKey, 'recordKey'), version: revision(r.version, 'source version'), snapshot: json(r.snapshot, undefined, depth),
+    source: {kind:s.kind, domain:id(s.domain,'source domain'), author:json(s.author, undefined, depth),
       recordedAt:s.recordedAt === null ? null : revision(s.recordedAt,'source recordedAt'), coverage:s.coverage},
     ...(r.summary === undefined ? {} : {summary: typeof r.summary === 'string' ? r.summary : invalid('summary must be string')}),
     ...(r.flags === undefined ? {} : {flags:parseFlags(r.flags)}),
@@ -108,7 +132,7 @@ function parseAction(value: unknown): HistoryAction {
   if(input.action==='set-context') {
     const a=record(value,'history context action',['action','kind','recordId','included'])
     if(typeof a.included!=='boolean') invalid('invalid history context action')
-    return {action:'set-context',kind:id(a.kind,'kind'),recordId:id(a.recordId,'recordId'),included:a.included}
+    return {action:'set-context',kind:id(a.kind,'kind'),recordId:historyRecordKey(a.recordId,'recordId'),included:a.included}
   }
   const a=record(value,'history purge action',['action','historyIds','range','archivedOnly'])
   if(a.action!=='purge') invalid('unknown history action')
@@ -132,10 +156,37 @@ function inContext(row: HistoryRow, included: (key: string) => boolean | undefin
 }
 function identity(value: HistoryObservation | HistoryRow): string { return JSON.stringify([value.kind,value.recordId,value.version,'sourceDomain' in value ? value.sourceDomain : value.source.domain]) }
 function suppressionKey(value: {readonly kind:string;readonly recordId:string;readonly sourceDomain:string}): string {return JSON.stringify([value.kind,value.recordId,value.sourceDomain])}
+// Both operands are detached, canonical JSON. Compare every field without
+// allocating two escaped strings (which can be much larger than the bodies).
+function sameJson(a: HistoryJSON, b: HistoryJSON): boolean {
+  if (a === b) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((value, index) => sameJson(value, b[index]!))
+  if (Array.isArray(b)) return false
+  const left = a as Readonly<Record<string, HistoryJSON>>, right = b as Readonly<Record<string, HistoryJSON>>
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && sameJson(left[key]!, right[key]!))
+}
+function sameObservation(row: HistoryRow, next: HistoryObservation): boolean {
+  // The index has already compared kind, entity, version and source domain.
+  // recordKey is an alias, not an equality operand. Keep source/flags semantics.
+  const a = row.source, b = next.source
+  return a !== null && a.kind === b.kind && a.recordedAt === b.recordedAt && a.coverage === b.coverage
+    && row.summary === next.summary && (row.flags === undefined) === (next.flags === undefined)
+    && row.flags?.done === next.flags?.done && row.flags?.cleanedWorktree === next.flags?.cleanedWorktree
+    && sameJson(a.author, b.author) && sameJson(row.snapshot, next.snapshot)
+}
 export function initialHistoryDocument(instance: InstrumentInstance): HistoryDocument {
   return parseHistoryDocument({...instance,schemaVersion:1,revision:0,rows:[],contexts:[],actions:[],suppression:[]})
 }
+const preparedRows = new WeakSet<object>()
+function prepareRow(row: HistoryRow): HistoryRow {
+  // The nested observation has already been detached, validated and frozen.
+  preparedRows.add(row)
+  return Object.freeze(row)
+}
 function parseHistoryRow(value: unknown): HistoryRow {
+  if (typeof value === 'object' && value !== null && preparedRows.has(value)) return value as HistoryRow
   const r = record(value,'history row',['historyId','sequence','capturedAt','kind','recordId','recordKey','version','snapshot','source','flags','summary','sourceDomain','purged'])
   const {historyId,sequence,capturedAt,sourceDomain,purged,...observation} = r
   if(typeof purged!=='boolean') invalid('history row purged must be boolean')
@@ -143,7 +194,7 @@ function parseHistoryRow(value: unknown): HistoryRow {
   if(purged && (r.snapshot!==null || r.source!==null || r.summary!==undefined)) invalid('purged history payload must be redacted')
   const parsed=parseObservation(purged ? {...observation,source:{kind:'snapshot',domain,author:null,recordedAt:null,coverage:'snapshot-only'}} : observation)
   if(parsed.source.domain!==domain) invalid('history source domain mismatch')
-  return {...parsed,source:purged ? null : parsed.source,sourceDomain:domain,purged,historyId:id(historyId,'historyId'),sequence:revision(sequence,'sequence'),capturedAt:revision(capturedAt,'capturedAt')}
+  return prepareRow({...parsed,source:purged ? null : parsed.source,sourceDomain:domain,purged,historyId:id(historyId,'historyId'),sequence:revision(sequence,'sequence'),capturedAt:revision(capturedAt,'capturedAt')})
 }
 export function parseHistoryDocument(value: unknown): HistoryDocument {
   try {
@@ -154,15 +205,15 @@ export function parseHistoryDocument(value: unknown): HistoryDocument {
     // and grew with the store, so an unchanged row must not cost anything again.
     const rows = array(d.rows,'history rows').map(value => memoized(value, parseHistoryRow))
     if(rows.some((row,index)=>row.sequence !== index+1 || row.historyId !== 'h:'+row.sequence) || new Set(rows.map(identity)).size !== rows.length) invalid('duplicate or invalid history sequence')
-    const contexts=array(d.contexts,'history contexts').map(value=>{const c=record(value,'context',['kind','recordId','included']);if(typeof c.included!=='boolean') invalid('context included must be boolean');return {kind:id(c.kind,'kind'),recordId:id(c.recordId,'recordId'),included:c.included}})
+    const contexts=array(d.contexts,'history contexts').map(value=>{const c=record(value,'context',['kind','recordId','included']);if(typeof c.included!=='boolean') invalid('context included must be boolean');return {kind:id(c.kind,'kind'),recordId:historyRecordKey(c.recordId,'recordId'),included:c.included}})
     if(new Set(contexts.map(entity)).size!==contexts.length || contexts.some(c=>!rows.some(row=>entity(row)===entity(c)))) invalid('duplicate or unrecorded history context')
     const actions=array(d.actions,'history actions').map(value=>{const a=record(value,'history action record',['revision','action','source','capturedAt']);return {revision:revision(a.revision,'action revision'),action:parseAction(a.action),source:parseSource(a.source),capturedAt:revision(a.capturedAt,'action capturedAt')}})
     if(actions.some(a=>a.source.kind==='snapshot' || a.source.author===null)) invalid('history action requires actual author source')
     if(actions.some((a,index)=>a.revision<1 || a.revision>Number(d.revision) || index>0 && a.revision<=actions[index-1]!.revision)) invalid('invalid history action revisions')
-    const suppression=array(d.suppression,'history suppression').map(value=>{const s=record(value,'suppression',['kind','recordId','sourceDomain','throughVersion']);return {kind:id(s.kind,'kind'),recordId:id(s.recordId,'recordId'),sourceDomain:id(s.sourceDomain,'sourceDomain'),throughVersion:revision(s.throughVersion,'throughVersion')}})
+    const suppression=array(d.suppression,'history suppression').map(value=>{const s=record(value,'suppression',['kind','recordId','sourceDomain','throughVersion']);return {kind:id(s.kind,'kind'),recordId:historyRecordKey(s.recordId,'recordId'),sourceDomain:id(s.sourceDomain,'sourceDomain'),throughVersion:revision(s.throughVersion,'throughVersion')}})
     if(new Set(suppression.map(suppressionKey)).size!==suppression.length || rows.some(row=>row.purged && !suppression.some(s=>suppressionKey(s)===suppressionKey(row) && s.throughVersion>=row.version)) || suppression.some(s=>{const purged=rows.filter(row=>row.purged && suppressionKey(s)===suppressionKey(row));return purged.length===0 || s.throughVersion!==Math.max(...purged.map(row=>row.version))})) invalid('purged history requires matching durable suppression metadata')
-    return freeze({schemaVersion:1,revision:revision(d.revision,'history revision'),instrumentInstanceId:id(d.instrumentInstanceId,'instance'),
-      ownerSessionId:id(d.ownerSessionId,'owner'),controlWorkspaceId:id(d.controlWorkspaceId,'workspace'),rows,contexts,actions,suppression})
+    return Object.freeze({schemaVersion:1,revision:revision(d.revision,'history revision'),instrumentInstanceId:id(d.instrumentInstanceId,'instance'),
+      ownerSessionId:id(d.ownerSessionId,'owner'),controlWorkspaceId:id(d.controlWorkspaceId,'workspace'),rows:Object.freeze(rows),contexts:freeze(contexts),actions:freeze(actions),suppression:freeze(suppression)})
   } catch(error) { throw new ControlsError('invalid-state','invalid history document: '+String(error)) }
 }
 function scopedParser(instance: InstrumentInstance): (value: unknown) => HistoryDocument {
@@ -190,6 +241,16 @@ export function createDomainHistoryStorage(table: VersionedTable<HistoryDocument
 // assertion. A new context/purge/capture document naturally invalidates this projection.
 // Values contain summaries only: do not retain a second graph of historical payloads.
 const activeContexts = new WeakMap<HistoryDocument, readonly HistorySummary[]>()
+const captureIndexes = new WeakMap<HistoryDocument, { readonly rows: ReadonlyMap<string, HistoryRow>; readonly suppression: ReadonlyMap<string, number> }>()
+function captureIndex(document: HistoryDocument) {
+  let known = captureIndexes.get(document)
+  if (!known) {
+    known = { rows: new Map(document.rows.map(row => [identity(row), row])),
+      suppression: new Map(document.suppression.map(row => [suppressionKey(row), row.throughVersion])) }
+    captureIndexes.set(document, known)
+  }
+  return known
+}
 /** Trusted scoped core. Runtime must authorize owner/assignment before every call. */
 export class SessionHistory {
   private readonly instance: InstrumentInstance
@@ -201,31 +262,29 @@ export class SessionHistory {
     const value = await this.storage.read()
     return value === undefined ? initialHistoryDocument(this.instance) : scopedParser(this.instance)(value)
   }
-  async capture(input: readonly HistoryObservation[]): Promise<{readonly revision:number}> {
-    const observations = array(input,'observations').map(parseObservation)
+  async capture(input: readonly HistoryObservationInput[], options?: { readonly losslessHostJson: true }): Promise<{readonly revision:number}> {
+    // Host business records used to be detached once by parseHostJson and then
+    // again by parseObservation. Enforce both contracts during one traversal.
+    const observations = array(input,'observations').map(value => parseObservation(value, options?.losslessHostJson))
     const capturedAt = revision(this.now(),'capturedAt')
     for(let attempt=0;attempt<32;attempt++) {
-      const current = await this.load(), rows = [...current.rows]
-      // One index per attempt: the previous linear scan per observation made re-capture O(rows x observations).
-      const index=new Map<string,number>()
-      for(let position=0;position<rows.length;position++){const key=identity(rows[position]!);if(!index.has(key))index.set(key,position)}
+      const current = await this.load(), index = captureIndex(current)
+      const added = new Map<string,HistoryRow>()
       for(const observation of observations) {
         const sourceDomain=observation.source.domain
-        if(current.suppression.some(s=>suppressionKey(s)===suppressionKey({...observation,sourceDomain}) && observation.version<=s.throughVersion)) continue
-        const position = index.get(identity(observation)), old = position === undefined ? undefined : rows[position]
+        const through = index.suppression.get(suppressionKey({...observation,sourceDomain}))
+        if(through !== undefined && observation.version<=through) continue
+        const key=identity(observation), old=added.get(key) ?? index.rows.get(key)
         if(old) {
           if(old.purged) continue
-          const {historyId: _id,sequence: _sequence,capturedAt: _time,sourceDomain: _domain,purged: _purged,...prior} = old
-          const {recordKey: _priorKey,...priorContent}=prior, {recordKey: _newKey,...content}=observation
-          if(JSON.stringify(priorContent)!==JSON.stringify(content)) throw new ControlsError('operation-conflict','history source version changed payload')
+          if(!sameObservation(old,observation)) throw new ControlsError('operation-conflict','history source version changed payload')
           continue
         }
-        const sequence=increment(rows.length)
-        rows.push({...observation,sourceDomain,purged:false,sequence,historyId:'h:'+sequence,capturedAt})
-        index.set(identity(observation),rows.length-1)
+        const sequence=increment(current.rows.length+added.size)
+        added.set(key,prepareRow({...observation,sourceDomain,purged:false,sequence,historyId:'h:'+sequence,capturedAt}))
       }
-      if(rows.length===current.rows.length) return freeze({revision:current.revision})
-      const next=parseHistoryDocument({...current,revision:increment(current.revision),rows})
+      if(added.size===0) return freeze({revision:current.revision})
+      const next=parseHistoryDocument({...current,revision:increment(current.revision),rows:[...current.rows,...added.values()]})
       if(await this.storage.compareAndSwap(current.revision,next)) return freeze({revision:next.revision})
     }
     throw new ControlsError('concurrent-update','history changed repeatedly')
@@ -277,7 +336,7 @@ export class SessionHistory {
   async compact(): Promise<{readonly revision:number}> { const d=await this.load();return freeze({revision:d.revision}) }
   async query(input: HistoryQuery = {}): Promise<HistoryPage> {
     const q=record(input,'history query',['kind','recordId','limit','cursor'])
-    const kind=q.kind===undefined ? null : id(q.kind,'kind'), recordId=q.recordId===undefined ? null : id(q.recordId,'recordId')
+    const kind=q.kind===undefined ? null : id(q.kind,'kind'), recordId=q.recordId===undefined ? null : historyRecordKey(q.recordId,'recordId')
     const limit=q.limit===undefined ? 50 : revision(q.limit,'limit')
     if(limit<1 || limit>100) invalid('history limit must be between 1 and 100')
     const d=await this.load()

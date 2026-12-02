@@ -1943,7 +1943,7 @@ export function createAuthorizedGitRunner(ctx: Context, rawSessionId: string, ou
 /** Mount actual SDK registrations over independently owned single-table domains. */
 export async function mountHost(ctx: Context, options: HostOptions): Promise<HostMount> {
   const domains: Domain<DomainSpec>[] = []
-  const unitHandles = new Map<string, { readonly parse: (value: unknown) => unknown; readonly opening: Promise<unknown> }>()
+  const unitHandles = new Map<string, { readonly parse: (value: unknown) => unknown; opening?: Promise<unknown> }>()
   let runtime: RuntimeFacade | undefined
   let closing = false
   const lifetime = new AbortController(), pending = new Set<Promise<unknown>>(), disposers: (() => unknown)[] = []
@@ -1971,9 +1971,16 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     if (errors.length) throw new AggregateError(errors, 'Host teardown could not certify complete release')
   })()
   try {
-    const open = async <T>(name: string, parse: (value: unknown) => T) => {
+    const open = async <T>(name: string, parse: (value: unknown) => T, retry?: () => void) => {
       if (closing) throw new ControlsError('access-denied', 'host is disposing')
-      const domain = await ctx.storageDomain.open(defineDomain({ name: 'mattpocock_' + name, version: 1, tables: { records: domainTable<string, T>(z.unknown().transform(parse)) } }))
+      const spec = defineDomain({ name: 'mattpocock_' + name, version: 1, tables: { records: domainTable<string, T>(z.unknown().transform(parse)) } })
+      const domain = await ctx.storageDomain.open(spec).catch((error: unknown) => {
+        // An ordinary backend/I/O error before a Domain handle exists can be
+        // retried on the next call. SDK DomainError/StorageError rejections,
+        // including corrupt records/media, remain bound and fail closed.
+        if (retry && !closing && error instanceof Error && error.name === 'Error' && ctx.storageDomain.get(spec.name) === undefined) retry()
+        throw error
+      })
       // A lazy open may finish while the host is already disposing; never leak the handle.
       if (closing) { await domain.close(); throw new ControlsError('access-denied', 'host is disposing') }
       domains.push(domain); return domain.table('records')
@@ -2310,15 +2317,17 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       async openUnitStorage<T extends { readonly revision: number }>(suffix: string, parse: (value: unknown) => T) {
         if (closing) throw new ControlsError('access-denied', 'host is disposing')
         if (!/^[a-z][a-z0-9_]{0,63}$/u.test(suffix)) throw new ControlsError('invalid-input', 'module storage suffix must be a bounded domain identifier')
-        const existing = unitHandles.get(suffix)
-        if (existing) {
-          if (existing.parse !== parse) throw new ControlsError('invalid-state', 'unit suffix is already bound to a different parser identity')
-          // The exact parser identity determines T. This sole generic erasure
-          // boundary shares the existing handle and its uncertainty latch.
-          return await existing.opening as VersionedStorage<T>
-        }
-        const opening = track(() => Promise.resolve().then(async () => createDomainVersionedStorage(await open(suffix, parse), 'state', parse)))
-        unitHandles.set(suffix, { parse, opening })
+        let binding = unitHandles.get(suffix)
+        if (binding && binding.parse !== parse) throw new ControlsError('invalid-state', 'unit suffix is already bound to a different parser identity')
+        if (!binding) { binding = { parse }; unitHandles.set(suffix, binding) }
+        // The exact parser identity determines T. All callers share the same
+        // opening or accepted handle, including its write uncertainty latch.
+        if (binding.opening) return await binding.opening as VersionedStorage<T>
+        const unit = binding
+        const opening = track(() => Promise.resolve().then(async () => createDomainVersionedStorage(await open(suffix, parse, () => {
+          if (unitHandles.get(suffix) === unit && unit.opening === opening) delete unit.opening
+        }), 'state', parse)))
+        unit.opening = opening
         return await opening
       },
       async readPolicyGrants() { const raw = await grants.read(); return raw === undefined ? parsePolicyGrants({ schemaVersion: 1, revision: 0, grants: [] }) : parsePolicyGrants(raw) },
