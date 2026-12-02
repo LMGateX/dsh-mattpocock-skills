@@ -4,6 +4,10 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+## 0.24.0-alpha.5 全批审计修复门禁
+
+以[冻结契约与七切片矩阵](<ALPHA5_AUDIT_FIXES.md>)为验收入口。先在各隔离工作树用真实接口复现，串行集成、独立复核并通过精确宿主／正式归档。全部通过才推送、预发布和本机同包安装；不把任何已确认的切片留待下一版。
+
 > **Historical record.** The original numbered phases below describe the **two-channel** (`stable` + `beta`) baseline at source distribution `v0.1.0-beta.1`: 26 Skills, 81 vendored files, and the counts and hashes it quotes. Those values are preserved as the record of what was verified then. Historical private-repository phases below retain their original meaning; the current plugin repository is public with private local evidence excluded, as amended in DESIGN.md. The current baseline is source distribution `v0.3.1`, mirroring upstream release `v1.3.2`: two channels (`stable` and `beta`), 27 Skills each, 85 vendored files. Do not read the numbers below as the current state.
 
 <a id="snapshot-delivery-gates"></a>

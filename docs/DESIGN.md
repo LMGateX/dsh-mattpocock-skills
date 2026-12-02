@@ -12,6 +12,10 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 0.24.0-alpha.5：扩大审计全批修复（2026-12-02，所有者认可）
+
+[本批契约](<ALPHA5_AUDIT_FIXES.md>)固定原生观察代次／终局、衍生历史、校验规模、Web／Remote 队列、监督与安全诊断、模型输出、自动快照基线与脱敏阶段统计。所有者要求本批完整通过后推送、发 GitHub 预发布并以下载回验的同一制品安装现有本机 Profile。上一版已确认的角色投递、工作区静默、持久提交、授权与以前历史仍成立；不修改生产历史／数据、共享 DSH SDK、vendor、通道或 provider 优先级。无生产重启／替代服务或 npm publish。
+
 ## 协作快照：按准入步骤聚合，按职责投递（2026-12-02，所有者认可）
 
 [消费契约](<CONSUMPTION.md#snapshot-delivery>)取代本文件及旧契约中由 `tools/post-execute` 发布自动快照、故障时附上全份旧快照的设计。旧实现让所有代理共享一个在异步准备期间可被覆盖的 `currentStepKey`，使待发布正文被误记在别的步骤，原去重失效。历史原生日志中观察到主代理同一步有 11 份、子代理同一步有 3 份逐条正文完全相同的快照；PTC 转发同批工具结果放大重复，超时附送完整旧正文又叠加开销。这是脱敏样本，不是生产频率、provider 命中率或耗时结论。
