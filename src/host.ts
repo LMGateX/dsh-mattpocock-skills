@@ -29,6 +29,7 @@ import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import { z } from 'zod'
 import { createModelTools, sourceKey } from './model-tools.js'
+import { isWorktreeCreationTool } from './runtime.js'
 import { modelToolDescription } from './model-tool-contract.js'
 import { isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay } from './silent-replay.js'
 import { projectSilentCompactionInput } from './silent-compaction.js'
@@ -77,6 +78,14 @@ function snapshotContent(value: unknown): string {
 export function makeSnapshotMessage(text: string): UserMessage {
   if (typeof text !== 'string' || text.length > 262144 || text.includes('\0')) throw new ControlsError('invalid-input', 'snapshot must be bounded text')
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text }] } })
+}
+/** Recognize only this plugin’s exact former tool-deferred snapshot shape, not notices or peer input. */
+function isOwnedSnapshot(message: UserMessage): boolean {
+  const { source, content } = message
+  return source?.kind === 'mattpocock-controls' && source.form === 'snapshot'
+    && Array.isArray(source.sections) && source.sections.length === 1
+    && source.sections[0]?.name === 'collaboration-instrument'
+    && content.length === 1 && content[0]?.type === 'text' && source.sections[0].text === content[0].text
 }
 export function makeSupervisionNotice(episode: SupervisionEpisode): UserMessage {
   const text = supervisionAgentText(episode)
@@ -1374,7 +1383,9 @@ export interface RuntimeFacade {
   /** Admitted-step consumption; must return freshly owned, attributed messages. `stepKey` identifies
    * the admitted model step (turn:step), so one step's repeated assembly passes stay one delivery step. */
   preStep(caller: HostCaller, signal: AbortSignal, acceptedMessages?: readonly UserMessage[], stepKey?: string): Promise<readonly UserMessage[]>
-  postExecute?(caller: HostCaller, exec: ToolExecution, result: Readonly<ToolExecutionResult>, stepKey?: string): Promise<readonly UserMessage[]>
+  /** Synchronous final publication fence, checked after the Host’s last asynchronous admission check. */
+  snapshotAdmissible?(agent: Agent, stepKey: string, message: UserMessage): boolean
+  postExecute?(caller: HostCaller, exec: ToolExecution, result: Readonly<ToolExecutionResult>, stepKey?: string): Promise<void>
   assign?(caller: HostCaller, request: HostJson, signal: AbortSignal): Promise<unknown>
   serializePolicyPermission?<T>(effect: () => Promise<T>): Promise<T>
   notificationCommitted?(ownerSessionId: string, notificationId: string, messageId: string): Promise<void>
@@ -2632,6 +2643,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
     }
     disposers.push(ctx.on('agent/pre-step', async ({ agent, signal, turn, step }, next): Promise<PreStepDecision> => {
+      const session = agent.session
       const observed = assembledAdmission.get(agent)
       assembledAdmission.delete(agent)
       const assembled = observed?.signal === signal ? observed : undefined
@@ -2654,28 +2666,42 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           : { ...decision, messages, ...(rebased ? { startsRequestSeries: true as const } : {}) }
       }
       if (!allowedAtAssembly) return silentDecision()
+      const withoutOwned = () => {
+        const messages = decision.messages.filter(message => !isOwnedSnapshot(message))
+        return messages.length === decision.messages.length ? decision : { ...decision, messages }
+      }
       if (assembled?.pointer === true) pointerAdmission.set(agent, signal)
       else pointerAdmission.delete(agent)
       // Admission is pinned, but generating a new plugin observation or snapshot
       // remains an effect and requires current permission both before and after it.
-      const noNewEffects = () => assembled === undefined ? silentDecision() : decision
-      if (!await collaborationForAgent(agent, signal)) return noNewEffects()
+      const noNewEffects = () => assembled === undefined ? silentDecision() : withoutOwned()
+      if (!await collaborationForAgent(agent, signal) || agent.session !== session) return noNewEffects()
       const messages = await track(() => active.preStep(agentCaller(ctx, agent), signal, decision.messages, admittedStep))
       signal.throwIfAborted()
-      if (!await collaborationForAgent(agent, signal)) return noNewEffects()
-      return messages.length === 0 ? decision : { ...decision, messages: [...decision.messages, ...messages] }
+      if (!await collaborationForAgent(agent, signal) || agent.session !== session) return noNewEffects()
+      signal.throwIfAborted()
+      // Drop only unproved plugin candidates still queued by an old version. Preserve a
+      // freshly revalidated exact candidate, its identity and order relative to peer input.
+      let retained = false
+      const accepted = decision.messages.filter(message => {
+        if (!isOwnedSnapshot(message)) return true
+        if (retained || active.snapshotAdmissible?.(agent, admittedStep, message) !== true) return false
+        return retained = true
+      })
+      const additions = retained ? [] : messages.filter(message => active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
+      return additions.length === 0 && accepted.length === decision.messages.length ? decision : { ...decision, messages: [...accepted, ...additions] }
     }, { prepend: true }))
     if (active.postExecute) disposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
-      if (!exec.agent) return decision
+      if (!exec.agent || !isWorktreeCreationTool(exec.name)) return decision
       // A throwing post-execute listener replaces the native result — and every context
       // ferried through it — with a bare error, so this observation must never fail the
       // call. Aborts (including the post-program drain after a PTC run aborts) pass the
       // decision through unchanged.
       try {
         if (!await collaborationForAgent(exec.agent, exec.signal)) return decision
-        const contexts = await track(() => active.postExecute!(agentCaller(ctx, exec.agent), exec, result, admittedSteps.get(exec.agent!)))
-        return contexts.length === 0 || !await collaborationForAgent(exec.agent, exec.signal) ? decision : { ...decision, additionalContexts: [...decision.additionalContexts ?? [], ...contexts] }
+        await track(() => active.postExecute!(agentCaller(ctx, exec.agent), exec, result, admittedSteps.get(exec.agent!)))
+        return decision
       } catch (error) {
         // Cancellation keeps the exact caller reason: swallowing an abort would misreport the
         // caller's own cancellation. Any other observer failure must not replace the native

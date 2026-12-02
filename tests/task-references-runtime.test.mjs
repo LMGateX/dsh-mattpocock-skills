@@ -74,8 +74,7 @@ test('runtime preparation never re-injects cached private content when current l
   assert.match(JSON.stringify(first), /PRIVATE-task-content/)
   f.ports.authority.resolveSession = async () => { throw new Error('current lineage unavailable') }
   const failed = await f.runtime.preStep(caller('old-child'), signal(), [], '2:1')
-  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE-task-content/)
-  assert.match(JSON.stringify(failed), /unavailable/)
+  assert.deepEqual(failed, [], 'an unprovable worker scope emits neither private content nor an automatic diagnostic')
 })
 
 const reference = (label = 'Source task') => ({ source: { kind: 'external', instance: 'tracker', project: 'project', taskId: '42' }, locator: 'https://tracker.invalid/project/42', label })
@@ -287,16 +286,9 @@ test('one admitted step installs at most one view across scope changes and ident
     ports.authority.resolveSession = async () => { throw new Error('identity unavailable') }
     assert.deepEqual(await f.runtime.preStep(who, signal(), narrowed, '2:1'), [], 'no second message in the narrowed step')
     const failed = await f.runtime.preStep(who, signal(), narrowed, '3:1')
-    if (mounted) {
-      assert.deepEqual(failed, [], 'unknown Host authorization cannot inject even a diagnostic')
-    } else {
-      assert.equal(failed.length, 1, 'without a Host policy port, the core still reports degraded consumption')
-      assert.match(JSON.stringify(failed), /Instrument context unavailable/)
-      assert.doesNotMatch(JSON.stringify(failed), /PRIVATE-old-scope-B|Allowed-A/)
-    }
+    assert.deepEqual(failed, [], 'unknown worker authorization cannot inject even a diagnostic')
     ports.authority.resolveSession = resolve
-    if (!mounted) assert.equal((await f.runtime.preStep(who, signal(), failed, '3:1')).length, 0, 'a diagnostic occupies the same step slot')
-    const recoveryStep = mounted ? '3:1' : '4:1'
+    const recoveryStep = '3:1'
     const recovered = await f.runtime.preStep(who, signal(), failed, recoveryStep)
     assert.equal(recovered.length, 1, 'a silent attempt did not occupy the snapshot slot')
     assert.match(JSON.stringify(recovered), /Allowed-A/)

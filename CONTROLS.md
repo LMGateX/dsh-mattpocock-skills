@@ -2,6 +2,10 @@
 
 > **模型工具输出（0.10.0 起）：** [插件模型工具输出减负](<docs/BOUNDED_TOOL_OUTPUTS.md>) 已实施：默认 schema-2 有界当前视图/小回执、按授权版本分段取正文，覆盖插件各工具的同类大返回。它不要求 DSH 补丁、改宿主配置或清理旧 spill；历史 snapshot 返回不作为当前调用格式。
 
+## 协作快照按步骤和任务范围投递（本批实施契约）
+
+[本批契约](<docs/CONSUMPTION.md#snapshot-delivery>)把自动快照收口到模型步骤准入，不再由每个工具结果或 PTC 内层转发追加。每个实际代理会话每步最多新增一份；有效上下文里已有等价状态时不重发。主代理仍收全局 T/S、结局、待处置义务与裁决摘要；子代理只在任务显式关联时收与该任务直接相关且已授权的短摘要，未关联不推送。工具仍可按现有权限主动查询，原生消息、观察记录和历史都保留。超时时只给短诊断，不附旧正文；恢复后再给当前状态。本批通过门禁后发布并安装同一制品；磁盘安装不等于当前会话已生效，不自动重启。
+
 ## 0.24.0-alpha.1：适配 DSH 0.2.3-alpha.2
 
 原生 `enter_worktree`（工具可用时）新建成功才产生观测；重用与 `exit_worktree` 不产生创建记录；历史 `create_worktree` 仍可回放。普通派发使用继承当前有效目录的原生 `subagent` / `subagent_fork`，再以 `mattpocock_assign` 授受权仪器范围。宿主 header 仅保存原项目，故显式 `mattpocock_delegate.worktree` 拒绝新请求，不写创建意图或派发，不推翻已有回执。见[兼容性核对](<docs/HOST_COMPATIBILITY.md>)。
@@ -235,6 +239,8 @@ workflow 自定义进度轴、状态键、含义和互斥/重叠计数。仪器�
 
 待裁决 pending 与待落实 awaitingImplementation 分别保存。已读、隐藏、切换 workflow 或通知消费不解除它们。仍 pending/awaiting 的跨 workflow 事项继续提示；两者解除后，旧问题与选项转为主动历史。需要长期适用的有效结论，可明确纳入当前 context，仅显示简短 result 与来源。
 
+下表是 owner root 的协调范围，不是发给普通子代理的自动摘要，也不授予主动读取权限。
+
 | 内容 | 自动当前视图 | 主动读取 |
 |---|---|---|
 | 当前推进的流程/票 | 明确当前范围、简要进度、计数与来源 | 保留的各版本与变更 |
@@ -250,7 +256,7 @@ workflow 自定义进度轴、状态键、含义和互斥/重叠计数。仪器�
 
 原生执行事实来自 `agent/created`、`subagent/start`、`subagent/end`、`agent/disposed` 的宿主事件，一行对应一个 native child session（`executionId` 即 `sessionId`），不是每回合一行；重复事件与热重载复用同一行。`activity` 是读取时 live Agent 状态，不持久化；`outcome` 只来自宿主公开的 `stopReason`，没有 end 就是 null。worktree 关联只在 child 初始 cwd 与当前 `create_worktree` 观测路径**精确相等**时出现，标 `observed`；lane 从 assignment/binding 读取，标 `inferred`；两者都不是强 binding、不表示目录被使用，也不是任务完成回执。写入与工作树观测一样遵循协作管理总闸：管理关闭时不新增、不更新事实，已有行仍可读取，重新启用后恢复。旧 runtime 文档无该字段时按空数组解析。
 
-实际消费边界读取新鲜状态，只等待相关已登记持久化操作，不等子代理整个运行。pre-step 与 post-execute 只在视图变化时追加新文本，system context 提供短查询指针；不在三条路径反复追加同一全文。历史修订变化不会仅因全局 revision 让无业务变化的当前全文重新注入。退出未来注入不擦除已经写入原生对话历史的旧消息。
+按[本批消费契约](<docs/CONSUMPTION.md#snapshot-delivery>)，只在准入的 pre-step 读取并发布新状态，等相关已登记的持久化操作，不等子代理整个运行。post-execute 仍观察事实，不发新快照；system context 仍只放短查询指针。已注入的原生对话历史不被擦除。
 
 ## 4. T/S 是参考上限
 

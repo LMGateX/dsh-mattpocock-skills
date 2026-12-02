@@ -56,20 +56,25 @@ test('confirmed append deduplicates unchanged state only on the actual native mo
   assert.equal(snapshots(await propose(f)).length, 0, 'visible unchanged state is not appended every step')
 })
 
-test('a tool snapshot entering the accepted batch retains its identity without a second same-step snapshot', async t => {
+test('a native tool batch leaves snapshot publication to the next admitted model step', async t => {
   const f = await ready(t)
-  const result = await f.execute('mattpocock_controls', { action: 'read' })
-  const contexts = result.additionalContexts.filter(message => message.source.kind === 'mattpocock-controls')
-  assert.equal(contexts.length, 1)
-  assert.deepEqual(f.root.session.deriveMessages(), [], 'tool result context is not append confirmation')
-  const accepted = await propose(f, signal(), contexts)
-  assert.equal(snapshots(accepted).length, 1, 'the original tool context already carries this fresh state')
-  assert.equal(snapshots(accepted)[0], contexts[0], 'never rewrite the native accepted message identity')
-  f.root.session.append('user/message', contexts[0], { surfaceOp: 'append' })
-  assert.equal(snapshots(await propose(f)).length, 0)
+  const { ToolStep } = await loadSDK('@deepseek-ai/dsh-tools/pipeline')
+  const batch = await f.ctx.tools.execute({ agent: f.root, signal: signal(), toolStep: ToolStep.capture(f.ctx.tools, f.root),
+    calls: [1, 2, 3].map(n => ({ type: 'tool-call', id: `batch-${n}`, name: 'mattpocock_controls', arguments: '{"request":{"action":"read"}}' })),
+  })
+  assert.equal(batch.results.length, 3)
+  assert.ok(batch.results.every(row => !row.result.isError))
+  assert.equal(batch.additionalContexts.filter(message => message.source.kind === 'mattpocock-controls').length, 0)
+  assert.deepEqual(f.root.session.deriveMessages(), [])
+  const native = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'ordinary native input' }] })
+  const accepted = await propose(f, signal(), [native], 2)
+  assert.equal(accepted.messages[0], native)
+  assert.equal(snapshots(accepted).length, 1)
+  f.root.session.append('user/message', snapshots(accepted)[0], { surfaceOp: 'append' })
+  assert.equal(snapshots(await propose(f, signal(), [], 3)).length, 0)
 })
 
-test('a rejected accepted tool batch does not become delivered state on the next unchanged attempt', async t => {
+test('legacy queued snapshots are replaced once without disturbing original peer contexts', async t => {
   let reject = true, prepared
   const f = await ready(t)
   outerPreStep(t, f, async (_payload, next) => {
@@ -78,18 +83,52 @@ test('a rejected accepted tool batch does not become delivered state on the next
     prepared = snapshots(decision)
     return { kind: 'reject' }
   })
-  const result = await f.execute('mattpocock_controls', { action: 'read' })
-  const contexts = result.additionalContexts.filter(message => message.source.kind === 'mattpocock-controls')
+  const legacy = () => f.mounted.ports.makeSnapshotMessage('obsolete legacy tool-deferred snapshot')
+  const peerContext = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'keep the peer context' }] })
+  const contexts = [legacy(), peerContext, legacy()]
   assert.equal((await propose(f, signal(), contexts)).kind, 'reject')
   assert.equal(prepared.length, 1)
-  assert.equal(prepared[0], contexts[0])
+  assert.doesNotMatch(body(prepared[0]), /obsolete legacy tool-deferred snapshot/)
   assert.deepEqual(f.root.session.deriveMessages(), [])
   reject = false
-  const retry = snapshots(await propose(f, signal(), [], 2))
+  const resumed = await propose(f, signal(), contexts, 2)
+  assert.equal(resumed.messages[0], peerContext)
+  const retry = snapshots(resumed)
   assert.equal(retry.length, 1)
-  assert.equal(body(retry[0]), body(contexts[0]))
+  assert.equal(body(retry[0]), body(prepared[0]))
   f.root.session.append('user/message', retry[0], { surfaceOp: 'append' })
   assert.equal(snapshots(await propose(f, signal(), [], 2)).length, 0)
+})
+
+test('a revalidated exact snapshot in the same admitted batch keeps its original object', async t => {
+  const f = await ready(t)
+  const [candidate] = snapshots(await propose(f))
+  const peer = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'peer input' }] })
+  const accepted = await propose(f, signal(), [candidate, peer, candidate])
+  assert.equal(accepted.messages.length, 2)
+  assert.equal(accepted.messages[0], candidate)
+  assert.equal(accepted.messages[1], peer)
+})
+
+test('a child whose assignment is revoked after prepare cannot receive its former task at native admission', async t => {
+  const f = await ready(t)
+  const create = async command => {
+    const current = await f.runtime.readSession(caller('root'), 'root', signal())
+    await f.runtime.applyInstrument(caller('root'), 'root', { expectedRevision: current.records.businessRevision, workflowId: 'flow', ...command }, signal())
+  }
+  await create({ action: 'put-workflow', operationId: 'revoke-flow', value: workflow })
+  await create({ action: 'put-ticket', operationId: 'revoke-ticket', localTicketId: 'A', value: ticket('repair', 'FORMER-SCOPE-ONLY') })
+  await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const pre = f.runtime.preStep.bind(f.runtime)
+  f.runtime.preStep = async (...args) => {
+    const candidates = await pre(...args)
+    assert.match(body(candidates[0]), /FORMER-SCOPE-ONLY/)
+    await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: null, ticketIds: [] }, signal())
+    return candidates
+  }
+  const native = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'keep this request' }] })
+  const accepted = await propose({ ...f, root: f.child }, signal(), [native])
+  assert.deepEqual(accepted.messages, [native])
 })
 
 test('an outer rewrite with the prepared id but a different body cannot consume the exact baseline', async t => {
@@ -144,7 +183,7 @@ test('Agent replacement and native Session replacement reinstall even when copie
   assert.equal(f.mounted.ports.snapshotVisible(caller('child'), f.root, restored[0]), false)
 })
 
-test('a successfully acquired degraded snapshot retries honest unknown facts after preparation is discarded', async t => {
+test('a source read failure retries a short redacted warning after preparation is discarded', async t => {
   let reject = true, prepared
   const f = await ready(t)
   outerPreStep(t, f, async (_payload, next) => {
@@ -155,14 +194,13 @@ test('a successfully acquired degraded snapshot retries honest unknown facts aft
   })
   f.mounted.ports.instrumentStorage.read = async () => { throw new Error('synthetic records temporarily unavailable') }
   assert.equal((await propose(f)).kind, 'reject')
-  assert.match(body(prepared), /"records":null/)
-  assert.match(body(prepared), /"status":"unknown"/)
+  assert.match(body(prepared), /Instrument state unknown: snapshot-read-failed/)
   reject = false
   const retry = snapshots(await propose(f, signal(), [], 2))
   assert.equal(retry.length, 1)
   assert.equal(body(retry[0]), body(prepared))
-  assert.match(body(retry[0]), /synthetic records temporarily unavailable/)
-  assert.ok(body(retry[0]).length <= 24000)
+  assert.doesNotMatch(body(retry[0]), /synthetic records temporarily unavailable|Current runtime facts/)
+  assert.ok(Buffer.byteLength(body(retry[0])) <= 512)
 })
 
 test('missing or failing trustworthy visibility conservatively reinstalls freshly consumed state', async t => {

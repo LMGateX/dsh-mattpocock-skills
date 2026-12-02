@@ -148,7 +148,7 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
   const domainFacility = new sdk.DomainFacility(ctx, { backend: 'fixture' })
   ctx.provide('storageDomain', domainFacility)
   const calls = [], events = []
-  const owned = sdk.createUserMessage({ content: [{ type: 'text', text: 'plugin snapshot' }], source: { kind: 'test-instrument', form: 'instructions' } })
+  const owned = api.makeSnapshotMessage('plugin snapshot')
   let permissionTail = Promise.resolve()
   const runtime = {
     serializePolicyPermission(effect) { const result = permissionTail.then(effect); permissionTail = result.catch(() => {}); return result },
@@ -163,7 +163,7 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
     async applyTicketWindow(caller, sessionId, command) { return { sessionId, command } },
     async resourceAction(caller, sessionId, request) { return { sessionId, request } },
     async created() {}, async observe(event) { events.push(event) }, async preStep() { return [owned] },
-    async postExecute() { return [owned] }, context() { return '' }, async dispose() { events.push({ kind: 'runtime-dispose' }) }, ...runtimeExtras,
+    async postExecute() {}, context() { return '' }, async dispose() { events.push({ kind: 'runtime-dispose' }) }, ...runtimeExtras,
   }
   const mounted = await api.mountHost(ctx, { createRuntime: async ports => { factorySetup?.(ports, runtime, ctx, f.owner); return runtime } })
   const gateway = new sdk.TypertGatewayService(ctx, {})
@@ -237,28 +237,40 @@ test('actual Cordis/Typert gateway dispatches strict bound Remote and rejects fo
   assert.deepEqual(await f.mounted.ports.resourceLifecycle.closeEntrypoints(), { closed: false, nativeColdResumeClosed: false })
 })
 test('a failing post-execute observation never replaces the native tool result', options, async t => {
-  let observed = 0
-  const f = await collaborationAssembly(t, { async postExecute() { observed += 1; throw new Error('observer exploded') } })
-  await f.invoke('grantPolicy', { sessionId: 'owner', enabled: true, expectedRevision: 0 })
-  const result = await executeModelTool(f.ctx, { name: 'mattpocock_controls', arguments: { request: { action: 'read' } }, callId: 'observer-failure', agent: f.owner, signal: signal() }, load)
-  // An observer's failure must not turn an accepted native result into an error.
-  assert.equal(result.isError, false)
-  assert.equal(observed, 1, 'the fixture runtime post-execute must actually be reached')
+  const observed = []
+  const f = await collaborationAssembly(t, { async postExecute(caller, exec, result) {
+    observed.push([caller.sessionId, exec.name, result.value])
+    throw new Error('observer exploded')
+  } })
+  const peer = sdk.createUserMessage({ content: [{ type: 'text', text: 'peer survives a failed observation' }], source: { kind: 'user' } })
+  f.ctx.on('tools/post-execute', async (_exec, _result, next) => ({ ...await next(), additionalContexts: [peer] }))
+  for (const name of ['create_worktree', 'enter_worktree']) {
+    const value = `native result of ${name}`
+    f.ctx.tools.register(sdk.defineTool({ name, description: 'Synthetic native worktree tool', parameters: {},
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }, async execute() { return value },
+    }))
+    const result = await executeModelTool(f.ctx, { name, arguments: {}, callId: 'observer-failure-' + name, agent: f.owner, signal: signal() }, load)
+    assert.equal(result.isError, false)
+    assert.equal(result.value, value, 'observer failure must preserve the native typed result')
+    assert.deepEqual(result.content, [{ type: 'text', text: value }])
+    assert.deepEqual(result.additionalContexts, [peer])
+  }
+  assert.deepEqual(observed, ['create_worktree', 'enter_worktree'].map(name => [f.owner.id, name, `native result of ${name}`]),
+    'both native worktree results actually reached the throwing runtime observer')
 })
 
-test('PTC-style nested post-execute keeps the plugin contract with and without an attributable agent', options, async t => {
-  const f = await collaborationAssembly(t)
+test('PTC-style post-execute passes peer contexts through without publishing or observing unrelated tools', options, async t => {
+  const observed = []
+  const f = await collaborationAssembly(t, { async postExecute(_, exec) { observed.push(exec.name) } })
   const result = Object.freeze({ isError: false, value: null, content: [] })
-  // A nested program call carries the effective agent, so name and nesting do not matter:
-  // the plugin appends its own separate message and leaves the tool result untouched.
-  for (const name of ['read', 'run_code']) {
-    const nested = await f.ctx.waterfall('tools/post-execute', { agent: f.owner, signal: signal(), name, callId: 'nested-' + name }, result, async () => ({ kind: 'accept' }))
-    assert.equal(nested.additionalContexts[0], f.owned)
+  const peer = sdk.createUserMessage({ content: [{ type: 'text', text: 'peer context' }], source: { kind: 'peer-fixture' } })
+  const peerDecision = Object.freeze({ kind: 'accept', additionalContexts: Object.freeze([peer]) })
+  for (const [name, agent] of [['read', f.owner], ['run_code', f.owner], ['enter_worktree', undefined]]) {
+    const decision = await f.ctx.waterfall('tools/post-execute', { agent, signal: signal(), name, callId: 'nested-' + name }, result, async () => peerDecision)
+    assert.equal(decision, peerDecision)
     assert.deepEqual(result, { isError: false, value: null, content: [] })
   }
-  // Without an attributable agent the hook passes the decision through instead of guessing one.
-  const unattributed = await f.ctx.waterfall('tools/post-execute', { signal: signal(), name: 'read', callId: 'nested-unattributed' }, result, async () => ({ kind: 'accept' }))
-  assert.equal(unattributed.additionalContexts, undefined)
+  assert.deepEqual(observed, [], 'no observation for benign tools or an unattributed worktree result')
 })
 
 test('actual registry native/nested tool execution authenticates caller and cannot self-grant policy', options, async t => {
@@ -274,16 +286,23 @@ test('actual registry native/nested tool execution authenticates caller and cann
   await f.invoke('grantPolicy', { sessionId: 'owner', enabled: false, expectedRevision: 1 })
   assert.equal((await execute('mattpocock_controls', { request: { action: 'save', intent: { extensionEnabled: true, defaults: { workspace: { enabled: true },}, workspaceOverrides: {} }, expectedRevision: 0 } })).isError, true)
 })
-test('native pre-step and post-result preserve original identities and append only separate plugin messages', options, async t => {
+test('next admitted native pre-step appends a separate snapshot; post-result preserves original identities', options, async t => {
   const f = await collaborationAssembly(t)
   const native = sdk.createUserMessage({ content: [{ type: 'text', text: 'native settled output' }], source: { kind: 'user' } })
-  f.ctx.on('agent/pre-step', async () => ({ kind: 'enter', messages: [native], startsRequestSeries: true }))
-  const decision = await f.ctx.waterfall('agent/pre-step', { agent: f.owner, messages: [native], turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages: [native] }))
-  assert.equal(decision.messages[0], native); assert.equal(decision.messages[1], f.owned); assert.equal(decision.startsRequestSeries, true)
+  const peer = sdk.createUserMessage({ content: [{ type: 'text', text: 'peer post-result context' }], source: { kind: 'peer-fixture' } })
   const result = Object.freeze({ isError: false, value: null, content: [] })
-  const post = await f.ctx.waterfall('tools/post-execute', { agent: f.owner, signal: signal(), name: 'fixture' }, result, async () => ({ kind: 'accept' }))
-  assert.equal(post.additionalContexts[0], f.owned)
+  const peerDecision = Object.freeze({ kind: 'accept', additionalContexts: Object.freeze([peer]) })
+  const post = await f.ctx.waterfall('tools/post-execute', { agent: f.owner, signal: signal(), name: 'fixture' }, result, async () => peerDecision)
+  assert.equal(post, peerDecision)
   assert.deepEqual(result, { isError: false, value: null, content: [] })
+  const messages = [native, ...post.additionalContexts]
+  f.ctx.on('agent/pre-step', async () => ({ kind: 'enter', messages, startsRequestSeries: true }))
+  const decision = await f.ctx.waterfall('agent/pre-step', { agent: f.owner, messages, turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages }))
+  assert.equal(decision.messages.length, 3)
+  assert.equal(decision.messages[0], native)
+  assert.equal(decision.messages[1], peer)
+  assert.equal(decision.messages[2], f.owned)
+  assert.equal(decision.startsRequestSeries, true)
 })
 test('telemetry forwards real event identities without parsing report text and disposal removes tools', options, async t => {
   const f = await collaborationAssembly(t)

@@ -128,6 +128,105 @@ function currentDecision(decisionId, value = {}, recommendationSupport) {
     provenance: { author: { kind: 'agent', principalId: 'parent-agent', sessionId: 'parent' }, references: ['task-source'], recordedAt: 10 },
     view: { read: true, hidden: true }, ...(recommendationSupport === undefined ? {} : { recommendationSupport }) }
 }
+
+const workerIdentity = { ...identity, sessionId: 'child', principalId: 'child-author' }
+function workerFixture() {
+  const current = snapshot()
+  const assignment = { kind: 'assigned', workflowId: 'flow', ticketIds: ['A'] }
+  current.sessionId = workerIdentity.sessionId
+  current.records.scope = assignment
+  current.windows.scope = assignment
+  const feed = new InstrumentConsumption({ readSnapshot: async who => { assert.deepEqual(who, workerIdentity); return current } })
+  return { current, feed, read: () => feed.readForConsumption(workerIdentity) }
+}
+
+test('an assigned worker receives only current facts for their task, not coordinator registry rows', async () => {
+  const f = workerFixture()
+  const { current } = f
+  current.records.tickets.push({ ...current.records.tickets[0], localTicketId: 'B', value: { title: 'Private sibling ticket' } })
+  current.records.capabilities = { taskReferences: true }
+  current.records.taskReferences = [
+    { workflowId: 'flow', localTicketId: 'A', revision: 1, value: { label: 'Assigned task reference', source: { kind: 'unverified' }, locator: 'task-A' }, history: [] },
+    { workflowId: 'another-workflow', localTicketId: 'A', revision: 1, value: { label: 'Private cross-workflow reference' }, history: [] },
+  ]
+  current.records.decisions.push(currentDecision('pending-for-A', { ticketIds: ['A'], question: 'Pending assigned question' }),
+    currentDecision('awaiting-for-A', { ticketIds: ['A'], pending: false, awaitingImplementation: true, result: 'Apply assigned decision' }),
+    currentDecision('also-for-B', { ticketIds: ['A', 'B'], question: 'Private mixed-ticket question' }))
+  current.contextConclusions = [
+    { workflowId: 'flow', decisionId: 'retained-A', ticketIds: ['A'], result: { answer: 'Effective assigned conclusion', excluded: 'Production' }, sourceRevision: 9, source: null },
+    { workflowId: 'flow', decisionId: 'retained-B', ticketIds: ['B'], result: 'Private sibling conclusion', sourceRevision: 9, source: null },
+  ]
+  current.worktreeBindings = [
+    { bindingId: 'mine', revision: 1, value: { plannedChildSessionId: 'child', actualChildSessionId: 'child', actualCwd: '/tree/mine', business: { state: 'active' } } },
+    { bindingId: 'siblings', revision: 1, value: { plannedChildSessionId: 'child', actualChildSessionId: 'sibling', actualCwd: '/tree/private-sibling', business: { state: 'active' } } },
+  ]
+  current.worktreeObservations = [worktreeObservation({ value: { ...worktreeObservation().value, creatorSessionId: 'sibling', path: '/tree/private-observation' } })]
+  current.nativeExecutions = [nativeExecution({ headerCwd: '/tree/private-execution' })]
+  current.health.push({ scope: 'history', status: 'current', reason: 'Private full health material' })
+  const { text, freshness } = await f.read()
+  assert.equal(freshness, 'current')
+  for (const expected of [/Assigned worker/, /Ticket A/, /Assigned task reference/, /Pending assigned question/, /Apply assigned decision/, /Effective assigned conclusion/, /Production/, /mattpocock_record/]) assert.match(text, expected)
+  assert.doesNotMatch(text, /Private |\/tree\/|old-obligation|nativeExecutions|"T"|"S"|coordinator registry|Management feature|Recommendation support:/)
+})
+
+test('worker summaries stay within 4 KiB and track changes only to relevant current facts', async () => {
+  const f = workerFixture()
+  const { current } = f
+  const ids = ['A', 'B', ...Array.from({ length: 40 }, (_, index) => `票-${index}-${'🔬'.repeat(50)}`)]
+  current.records.scope.ticketIds = ids
+  const long = '研究🔬"\\\n'.repeat(600)
+  current.records.tickets = ids.map(localTicketId => ({ workflowId: 'flow', localTicketId, revision: 1,
+    value: { title: long, summary: long, statuses: { progress: ['partial'] } }, history: [] }))
+  current.records.capabilities = { taskReferences: true }
+  current.records.taskReferences = ids.map(localTicketId => ({ workflowId: 'flow', localTicketId, revision: 1,
+    value: { label: long, locator: long, source: { kind: 'unverified' } }, history: [] }))
+  current.records.decisions = [currentDecision('move-between-assigned-handles', { ticketIds: ['A'] }),
+    ...ids.map((localTicketId, index) => currentDecision(`decision-${index}`, { ticketIds: [localTicketId], question: long, result: long }))]
+  current.contextConclusions = ids.map((localTicketId, index) => ({ workflowId: 'flow', decisionId: `conclusion-${index}`,
+    ticketIds: [localTicketId], result: long, sourceRevision: 1, source: null }))
+  current.worktreeObservations = [worktreeObservation({ value: { ...worktreeObservation().value, path: long } })]
+  const first = await f.read()
+  assert.equal(first.freshness, 'current')
+  assert.ok(Buffer.byteLength(first.text, 'utf8') <= 4096)
+  assert.match(first.text, /"omitted":[1-9]/)
+  assert.match(first.text, /mattpocock_record/)
+  current.records.businessRevision++
+  current.windows.S.used++
+  current.policy.configurationRevision++
+  current.records.tickets.push({ workflowId: 'flow', localTicketId: 'sibling', revision: 2, value: { title: 'Someone else changed' } })
+  current.health.push({ scope: 'notifications', status: 'pending', reason: 'owner pending=19' })
+  assert.equal((await f.read()).text, null, 'a global or sibling change is not a new worker snapshot')
+  current.records.decisions[0].value.ticketIds = ['B']
+  assert.notEqual((await f.read()).text, null, 'the same decision now applies to a different assigned task')
+  current.records.tickets.at(-2).value.summary += 'meaningful tail edit'
+  assert.notEqual((await f.read()).text, null, 'an omitted but relevant change invalidates the prior snapshot')
+})
+
+test('a worker with missing ledgers uses only verified assignment and never falls back to owner text', async () => {
+  const f = workerFixture()
+  const { current } = f
+  current.authorizationScope = current.records.scope
+  current.records = null
+  current.windows = null
+  current.health = [{ scope: 'records', status: 'unknown', reason: 'Private storage path' }]
+  const missing = await f.read()
+  assert.equal(missing.freshness, 'stale')
+  assert.equal(missing.reason, 'snapshot-health-degraded')
+  assert.match(missing.text, /^Assigned worker instrument state:/)
+  assert.match(missing.text, /"assignment":\{"workflowId":"flow","ticketIds":\["A"\]/)
+  assert.match(missing.text, /"records":null/)
+  assert.doesNotMatch(missing.text, /Private storage path|Current runtime facts|Management feature/)
+  delete current.authorizationScope
+  const unverified = await f.read()
+  assert.match(unverified.text, /"assignment":null,"records":null/)
+  assert.doesNotMatch(unverified.text, /"flow"|"A"|Current runtime facts/)
+  current.records = snapshot().records
+  current.authorizationScope = { kind: 'assigned', workflowId: 'flow', ticketIds: ['A'] }
+  const disagrees = await f.read()
+  assert.match(disagrees.text, /"assignment":null,"records":null/)
+  assert.doesNotMatch(disagrees.text, /Ticket A|old-obligation|Current runtime facts/)
+})
+
 const candidateSupport = () => ({ status: 'candidate', candidate: { optionKey: 'read-only', decisionRevision: 7,
   policyEpochId: 'epoch-current', policyRevision: 2, expiresAt: null } })
 
@@ -500,7 +599,7 @@ test('already failed and newly failing commits return unknown then permit latest
   const reading = f.feed.readForConsumption(identity); failing.reject('failure')
   assert.equal((await reading).reason, 'durability-commit-failed')
 })
-test('reader failure keeps one stale body, then recovery carries new obligations and current OFF policy', async () => {
+test('reader failure reports one short stale notice without replaying the body, then recovery carries new obligations', async () => {
   let fail = false, current = snapshot()
   const f = fixture({ readSnapshot: async () => { if (fail) throw Error('backend down'); return current } })
   const first = await f.feed.readForConsumption(identity)
@@ -511,11 +610,12 @@ test('reader failure keeps one stale body, then recovery carries new obligations
   assert.equal(result.snapshot, undefined); assert.equal(f.feed.cachedText(identity), null)
   assert.equal(f.feed.prepared(identity).fresh, false, 'degraded text is never fresh')
   assert.match(result.text, /^Instrument state stale: .*snapshot-read-failed/)
-  assert.match(result.text, /Windows explicitly enabled/, 'the last verified facts stay readable')
+  assert.ok(Buffer.byteLength(result.text, 'utf8') < 512)
+  assert.doesNotMatch(result.text, /Windows explicitly enabled|old-obligation|backend down/)
   assert.equal(f.feed.cachedText(identity), null, 'stale text is not replayed as verified cache')
   const repeated = await f.feed.readForConsumption(identity)
   assert.equal(repeated.text, result.text, 'repeated failures do not stack stale headers')
-  // A new obligation created while refresh fails is not smuggled into the old stale body.
+  // A new obligation created while refresh fails is not smuggled into the notice.
   current.records.decisions.push({ workflowId: 'flow', decisionId: 'new-obligation', revision: 1,
     value: { question: 'New obligation', status: 'awaiting response', pending: true }, history: [], view: { read: false, hidden: false } })
   const stillStale = await f.feed.readForConsumption(identity)
@@ -526,11 +626,12 @@ test('reader failure keeps one stale body, then recovery carries new obligations
   assert.equal(recovered.freshness, 'current'); assert.notEqual(recovered.text, null)
   assert.match(recovered.text, /new-obligation/)
   assert.doesNotMatch(recovered.text, /state stale/)
-  // A later stale period reuses the newest verified body, not the old one.
+  assert.equal((await f.feed.readForConsumption(identity)).text, null)
+  // A later stale period repeats the short notice, never the newly verified body.
   fail = true
   const staleAgain = await f.feed.readForConsumption(identity)
-  assert.match(staleAgain.text, /^Instrument state stale:/)
-  assert.match(staleAgain.text, /new-obligation/)
+  assert.equal(staleAgain.text, result.text)
+  assert.equal(f.feed.degraded(identity, 'snapshot-read-failed'), result.text)
   // Management OFF replaces the old protocol on recovery, keeps recorded facts, adds no guidance.
   fail = false; current.policy.extensionEnabled = false; current.policy.configurationRevision++
   const off = await f.feed.readForConsumption(identity)
@@ -693,6 +794,19 @@ test('late older reads do not replace a newer feature-off projection', async () 
   old.resolve(snapshot())
   assert.equal((await early).reason, 'superseded-read')
   assert.equal(f.feed.cachedText(identity), latest.text); assert.match(latest.text, /Management feature is OFF/)
+})
+test('a newer cold failure supersedes an older successful read while keeping a short diagnostic', async () => {
+  const old = deferred(), entered = deferred(); let calls = 0
+  const f = fixture({ readSnapshot: async () => {
+    if (++calls === 1) { entered.resolve(); return old.promise }
+    throw new Error('synthetic reader failure')
+  } })
+  const first = f.feed.readForConsumption(identity)
+  await entered.promise
+  assert.equal((await f.feed.readForConsumption(identity)).reason, 'snapshot-read-failed')
+  old.resolve(snapshot())
+  assert.equal((await first).reason, 'superseded-read')
+  assert.equal(f.feed.cachedText(identity), null)
 })
 test('source semantic check uses repository strict compiler options without emitting', () => {
   const root = fileURLToPath(new URL('../', import.meta.url))

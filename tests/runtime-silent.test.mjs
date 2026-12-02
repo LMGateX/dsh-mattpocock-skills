@@ -66,7 +66,7 @@ test('silent and uncertain startup, creation, native edges and worktree results 
   await f.created(a)
   await f.runtime.observe({ kind: 'subagent-start', local: true, sessionId: a.id, runId: 'a-run', provider: 'spawn', actualAgent: a })
   await f.runtime.observe({ kind: 'native-stop', ownerSessionId: 'a', item: stopItem(a.id, 'silent') })
-  assert.deepEqual(await f.runtime.postExecute(caller(a.id), { name: 'enter_worktree', callId: 'silent-tree', rootCallId: 'silent-tree', signal: signal() }, { isError: false, value: worktree }), [])
+  assert.equal(await f.runtime.postExecute(caller(a.id), { name: 'enter_worktree', callId: 'silent-tree', rootCallId: 'silent-tree', signal: signal() }, { isError: false, value: worktree }), undefined)
   assert.deepEqual((await f.controlsStorage.read()).associations.map(row => row.sessionId), ['b'])
   assert.equal(await f.runtimeDoc(), undefined)
   assert.deepEqual(f.gitCalls, [])

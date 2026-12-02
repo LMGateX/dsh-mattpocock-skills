@@ -6,6 +6,21 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 > **Historical record.** The original numbered phases below describe the **two-channel** (`stable` + `beta`) baseline at source distribution `v0.1.0-beta.1`: 26 Skills, 81 vendored files, and the counts and hashes it quotes. Those values are preserved as the record of what was verified then. Historical private-repository phases below retain their original meaning; the current plugin repository is public with private local evidence excluded, as amended in DESIGN.md. The current baseline is source distribution `v0.3.1`, mirroring upstream release `v1.3.2`: two channels (`stable` and `beta`), 27 Skills each, 85 vendored files. Do not read the numbers below as the current state.
 
+<a id="snapshot-delivery-gates"></a>
+
+## 协作快照交付门禁（2026-12-02，实施前）
+
+按[消费契约](<CONSUMPTION.md#snapshot-delivery>)先固定规格，再在隔离工作树用合成数据锁定回归。真实宿主测试使用 `engines.dsh` 所声明的精确版本，不以源码夹具或通过版本判定代替真实运行。
+
+| 接缝 | 最小验收 |
+|---|---|
+| 准入与并发 | 可控交错 root 与多个 child 的 awaited pre-step（相同与不同 `turn:step`，含同 ID 的真实对象替换）；旧共享键实质复现，候选按实际 Agent/Session 和准入步骤隔离，复组装不重复、不串收件人；同一步内多次变化合并为下一步最新视图。原生 reject、外层丢弃/改写与取消不作为已送达，`startsRequestSeries` 和原生输入不受损。 |
+| 直接工具与 PTC | 使用实际 Host、工具调度与 Session／模型请求捕获：多个内层完成及 PTC 外层均无本包新快照，重复检查实际有效请求和原生消息日志，不只看一个返回数组；原生结果、其他插件的 `additionalContexts`、通知与观察事实不丢。只登记所属实例固定 frontier；现有全局写入 FIFO 阻塞完整读取时，已登记会话能短降级，不等待无关事务结束才继续。 |
+| 角色与撤权 | root 保留全局 T/S、结局、旧义务与裁决；未关联 child 没有自动快照，已关联 child 只有直接相关且有权的短任务与裁决摘要。工作目录沿用 DSH 原生上下文而不扩张工作树登记权限。验证无关票／裁决／树、全局计数／调度指导、父链变更、撤权在途与缓存命中；能派发／有后代不升级权限。现有显式读取的许可、拒绝与字段范围不变。 |
+| 可见性与故障 | 验证同正文仍有效不重发；归零／删除／省略尾部变化仍可见；压缩或投影移除／改写 baseline、冷恢复或对象替换后，只在未证明等价正文仍有效且权限允许时重装。重复 timeout／同类故障只提供短诊断，不附旧正文、不把 unknown 当 0；恢复即使正文与故障前相同也重新发布一份，随后去重。迟到读不覆盖当前状态，真正的取消保留原 reason。工作区静默门禁保持。 |
+
+集成后独立核对 Standards／Spec，运行完整源码回归、类型检查、生成物／vendor 核验、精确宿主准入与原生测试、唯一归档严格核验及双渠道隔离 headless。门禁记录有效请求与原生日志中的 owned 快照数量，不用合成样本推断 provider 降耗或生产频率。通过后冻结一份正式制品，非强制推送与新标签、GitHub Release、下载回验，再用同一验证制品经官方入口安装本机。分别记录磁盘安装、宿主应用与当前 GUI 证据；不为激活而重启或替换现有服务。本批无数据迁移、历史重写、共享 SDK 补丁或 npm publish。
+
 ## DSH 0.2.3-alpha.3 适配与发布（2026-11-28）
 
 按[兼容性说明](<HOST_COMPATIBILITY.md>)核查精确标签、实际发布 SDK 与公开迁移指南；更新 Host 注册与 Client 接线后，在精确宿主上运行类型检查、生成物与 vendor 核验、源码完整套件、静默准入和真实包／双渠道 headless 验证。冻结一份正式制品、非强制推送主线与新标签、建立 GitHub 预发行，下载校验，不为本机安装。旧宿主与现有 Web 会话不受影响；不把 CLI 配置或隔离 DOM 当生产 GUI 证明。

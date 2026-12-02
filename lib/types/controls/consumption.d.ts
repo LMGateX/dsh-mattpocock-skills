@@ -2,7 +2,7 @@ import type { InstrumentInstance } from './state.js';
 import type { DecisionResultValue } from './decision-result.js';
 import type { OwnerDecisionPolicyPublic } from './recommendation-contract.js';
 import type { EffectivePolicy } from './policy.js';
-import type { InstrumentSnapshot, InstrumentCurrentSnapshot } from './instruments.js';
+import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentScope } from './instruments.js';
 import type { WindowSnapshot } from './windows.js';
 import type { ResourceView } from './resources.js';
 import type { WorktreeBindingCurrent } from './worktree-bindings.js';
@@ -31,6 +31,8 @@ export interface ConsumptionSnapshot {
     readonly sessionId: string;
     readonly instance: InstrumentInstance;
     readonly policy: EffectivePolicy;
+    /** Current Host-verified scope for consumption, including when both ledgers are unavailable. */
+    readonly authorizationScope?: InstrumentScope;
     readonly ownerDecisionPolicy?: OwnerDecisionPolicyPublic;
     readonly records: InstrumentSnapshot | InstrumentCurrentSnapshot | null;
     readonly windows: WindowSnapshot | null;
@@ -58,6 +60,7 @@ export interface ConsumptionSnapshot {
         readonly decisionId: string;
         readonly workflowId: string;
         readonly result: DecisionResultValue;
+        readonly ticketIds?: readonly string[];
         readonly policySelection?: import('./recommendation-contract.js').DecisionPolicySelection;
         readonly references?: readonly string[];
         readonly sourceRevision: number;
@@ -100,9 +103,9 @@ export declare class InstrumentConsumption {
     prepared(identity: ConsumptionIdentity): {
         readonly text: string;
         readonly fresh: boolean;
+        readonly failed: boolean;
     } | null;
-    /** The last successfully captured text marked stale for `reason`, or null when nothing was
-     * captured. Used when the caller cannot even resolve its identity but is already retained. */
+    /** A stale notice for this exact identity, or null when no snapshot was captured. */
     degraded(identity: ConsumptionIdentity, reason: string): string | null;
     cachedText(identity: ConsumptionIdentity): string | null;
     readForConsumption(input: ConsumptionIdentity, signal?: AbortSignal): Promise<ConsumptionResult>;

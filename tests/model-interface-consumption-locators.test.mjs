@@ -13,7 +13,7 @@ const value = result => {
 
 // Agreed public seam: real Runtime injection -> mounted current-read tool under assigned ACL.
 // Synthetic records only; this does not grant history access or prove source-current business data.
-test('assigned consumers recover workflows, tickets, counts and held windows through executable current locators', async t => {
+test('a worker ticket pointer and explicit current reads recover authorized workflows, counts, held windows and policy', async t => {
   const f = await mountedFixture(t, { futureNativeActivityKnown: true })
   await f.runtime.savePolicy(operator, policy(), 0, signal())
   await f.runtime.applyInstrument(caller('root'), 'root', { operationId: 'flow', expectedRevision: 0,
@@ -24,26 +24,35 @@ test('assigned consumers recover workflows, tickets, counts and held windows thr
     workflowId: 'flow', localTicketId: 'B', action: 'put-ticket', value: ticket() }, signal())
   await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
   await f.runtime.applyTicketWindow(caller('child'), 'child', { operationId: 'reserve', workflowId: 'flow', localTicketId: 'A', action: 'reserve' }, signal())
-  const current = facts(await f.runtime.preStep(caller('child'), signal(), [], 'locator:1'))
-  for (const [category, kind, id] of [
-    [current.records.workflows, 'workflow', 'flow'],
-    [current.records.tickets, 'ticket', '["flow","A"]'],
-    [current.records.summary.statusCounts, 'status-count', '["flow","delivery"]'],
-    [current.windows.tickets, 'window-ticket', '["flow","A"]'],
+  const messages = await f.runtime.preStep(caller('child'), signal(), [], 'locator:1')
+  assert.equal(messages.length, 1)
+  const text = messages[0].content[0].text
+  assert.match(text, /^Assigned worker instrument state:/)
+  const current = JSON.parse(text.slice(text.indexOf('\n') + 1))
+  assert.equal(current.windows, undefined, 'held windows are not in the automatic worker brief')
+  assert.equal(current.records.summary, undefined, 'global counts are not in the automatic worker brief')
+  assert.equal(current.policy, undefined, 'full policy is not in the automatic worker brief')
+  assert.deepEqual(current.records.tickets.rows.map(row => row.localTicketId), ['A'])
+  const pointer = current.records.tickets.query
+  assert.equal(pointer.tool, 'mattpocock_record', 'assigned readers must not be directed to owner history')
+  assert.equal(pointer.action, 'read')
+  assert.equal(pointer.query.kind, 'ticket')
+  const workflowId = current.assignment.workflowId
+  const localTicketId = current.records.tickets.rows[0].localTicketId
+  for (const [kind, target, id] of [
+    ['workflow', { workflowId }, 'flow'],
+    ['ticket', { workflowId, localTicketId }, '["flow","A"]'],
+    ['status-count', { workflowId, axisKey: 'delivery' }, '["flow","delivery"]'],
+    ['window-ticket', { workflowId, localTicketId }, '["flow","A"]'],
   ]) {
-    assert.equal(category.query.tool, 'mattpocock_record', kind + ' must not point assigned readers at owner history')
-    assert.equal(category.query.action, 'read')
-    assert.equal(category.query.query.kind, kind)
-    const listed = value(await f.execute(category.query.tool, { request: { action: category.query.action, query: category.query.query } }, f.child))
+    const query = { ...pointer.query, kind }
+    const listed = value(await f.execute(pointer.tool, { request: { action: pointer.action, query } }, f.child))
     assert.equal(listed.rows.length, 1, kind + ' respects the assigned scope')
-    const query = category.rows[0].query
-    assert.equal(query.tool, 'mattpocock_record')
-    assert.equal(query.query.recordId, id)
-    const recovered = value(await f.execute(query.tool, { request: { action: query.action, query: query.query } }, f.child))
+    const recovered = value(await f.execute(pointer.tool, { request: { action: pointer.action, query: { ...query, target } } }, f.child))
     assert.equal(recovered.rows.length, 1)
     assert.equal(recovered.rows[0].recordId, id)
   }
-  const overview = value(await f.execute(current.policy.query.tool, { request: { action: current.policy.query.action } }, f.child))
+  const overview = value(await f.execute(pointer.tool, { request: { action: pointer.action } }, f.child))
   assert.equal(overview.scope.kind, 'assigned')
   assert.ok(Object.keys(overview.policy.sources).length > 0)
   const detail = overview.policy.detail
@@ -51,9 +60,9 @@ test('assigned consumers recover workflows, tickets, counts and held windows thr
   assert.equal(policyBody.done, true)
   assert.deepEqual(JSON.parse(policyBody.data).sources, overview.policy.sources)
   await assert.rejects(f.runtime.historyAction(caller('child'), 'child', { action: 'query', query: { kind: 'ticket' } }, signal()), e => e.code === 'access-denied')
-  const retained = current.records.tickets.rows[0].query
+  const retained = { action: pointer.action, query: { ...pointer.query, target: { workflowId, localTicketId } } }
   await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: null, ticketIds: [] }, signal())
-  assert.equal(value(await f.execute(retained.tool, { request: { action: retained.action, query: retained.query } }, f.child)).rows.length, 0,
+  assert.equal(value(await f.execute(pointer.tool, { request: retained }, f.child)).rows.length, 0,
     'navigation never retains revoked authorization')
 })
 

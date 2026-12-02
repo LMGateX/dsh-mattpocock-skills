@@ -112,7 +112,7 @@ function contentValue(content:unknown):unknown{
   return null
 }
 type WorktreeCreationTool = 'create_worktree' | 'enter_worktree'
-function isWorktreeCreationTool(name:unknown):name is WorktreeCreationTool{
+export function isWorktreeCreationTool(name:unknown):name is WorktreeCreationTool{
   return name==='create_worktree'||name==='enter_worktree'
 }
 type ObservedWorktreeCreation=Pick<WorktreeObservationInput,'path'|'branch'|'baseCommit'|'repositoryRoot'>
@@ -409,6 +409,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const notificationLifetime=new AbortController()
   let closing=false
+  // Invalidates a prepared message during the Host hand-off when assignment writes start.
+  const snapshotAuthority=new RefreshGate(0)
+  const authorityWrites=new Map<string|undefined,number>()
+  const authorityWriting=(instanceId?:string)=>authorityWrites.has(undefined)||authorityWrites.has(instanceId)
+  const writeSnapshotAuthority=async<T>(instances:ReadonlySet<string|undefined>,effect:()=>Promise<T>):Promise<T>=>{
+    for(const instance of instances){snapshotAuthority.touch(instance);authorityWrites.set(instance,(authorityWrites.get(instance)??0)+1)}
+    try{return await effect()}finally{for(const instance of instances){
+      snapshotAuthority.touch(instance)
+      const active=authorityWrites.get(instance)!
+      if(active===1)authorityWrites.delete(instance);else authorityWrites.set(instance,active-1)
+    }}
+  }
   let savedPolicy=await controls.readPolicy(ports.operatorPrincipal)
   let transitioning:PolicyIntent|null=null
   const mayRequireWindows=(policy:PolicyIntent):boolean=>policy.extensionEnabled&&(policy.defaults.windows?.enabled===true||Object.values(policy.workspaceOverrides).some(patch=>patch.windows?.enabled===true))
@@ -440,7 +452,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(candidate===old)return old
       const next=parseRuntimeDocument({...candidate,revision:increment(old.revision)})
       if(eligible!==undefined&&!await eligible())return old
-      if(await storage.compareAndSwap(old.revision,next)){
+      let swapped:boolean
+      if(candidate.assignments!==old.assignments){
+        const before=new Set(old.assignments),after=new Set(candidate.assignments)
+        const affected=new Set([...before,...after].filter(row=>!before.has(row)||!after.has(row)).map(row=>row.instrumentInstanceId))
+        swapped=await writeSnapshotAuthority(affected,()=>storage.compareAndSwap(old.revision,next))
+      }else swapped=await storage.compareAndSwap(old.revision,next)
+      if(swapped){
         // change() retains immutable rows it did not alter. Diff row identity before parsing
         // (which detaches all rows) so owner-local notifications/assignments do not dirty
         // every other instance. Removed rows invalidate their former owner too.
@@ -1047,7 +1065,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const workflows=records.workflows.filter(row=>requiredFlows.has(row.workflowId)||included.has(JSON.stringify(['workflow',row.workflowId])))
       const tickets=records.tickets.filter(row=>required.has(JSON.stringify([row.workflowId,row.localTicketId]))||included.has(JSON.stringify(['ticket',JSON.stringify([row.workflowId,row.localTicketId])])) )
       const taskReferences=records.taskReferences.filter(row=>required.has(JSON.stringify([row.workflowId,row.localTicketId]))||included.has(JSON.stringify(['task-reference',JSON.stringify([row.workflowId,row.localTicketId])])) )
-      const contextConclusions=records.decisions.filter(row=>row.value.pending!==true&&row.value.awaitingImplementation!==true&&(row.value.result!=null||row.policySelection!==undefined)&&included.has(JSON.stringify(['decision',JSON.stringify([row.workflowId,row.decisionId])]))).map(row=>({decisionId:row.decisionId,workflowId:row.workflowId,result:row.value.result??null,references:row.provenance.references,...(row.policySelection===undefined?{}:{policySelection:row.policySelection}),sourceRevision:row.revision,source:{kind:'authored',domain:'instruments',author:row.provenance.author,recordedAt:row.provenance.recordedAt}}))
+      const contextConclusions=records.decisions.filter(row=>row.value.pending!==true&&row.value.awaitingImplementation!==true&&(row.value.result!=null||row.policySelection!==undefined)&&included.has(JSON.stringify(['decision',JSON.stringify([row.workflowId,row.decisionId])]))).map(row=>({decisionId:row.decisionId,workflowId:row.workflowId,result:row.value.result??null,references:row.provenance.references,...(row.value.ticketIds===undefined?{}:{ticketIds:row.value.ticketIds}),...(row.policySelection===undefined?{}:{policySelection:row.policySelection}),sourceRevision:row.revision,source:{kind:'authored',domain:'instruments',author:row.provenance.author,recordedAt:row.provenance.recordedAt}}))
       const statusCounts=records.summary.statusCounts.filter(row=>workflows.some(w=>w.workflowId===row.workflowId)).map(row=>{const active=tickets.filter(ticket=>ticket.workflowId===row.workflowId);return {...row,unreported:active.filter(ticket=>(ticket.value.statuses[row.axisKey]??[]).length===0).length,statuses:row.statuses.map(status=>({...status,count:active.filter(ticket=>ticket.value.statuses[row.axisKey]?.includes(status.statusKey)).length}))}})
       return {...current,records:{...records,workflows,tickets,taskReferences,decisions,summary:{...records.summary,totalTickets:tickets.length,totalTaskReferences:taskReferences.length,statusCounts}},contextConclusions}
     }catch(error){signal.throwIfAborted();return {...current,health:[...current.health,{scope:'active-context',status:'unknown',reason:String(error)}]}}
@@ -1059,7 +1077,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(current.instance.instrumentInstanceId!==caller.instrumentInstanceId||current.instance.ownerSessionId!==caller.ownerSessionId||canonical(current.instance)!==canonical(value.instance)||caller.scopeFingerprint!==sourceVersion(current.scope))throw new ControlsError('revision-conflict','consumption authorization binding changed')
       if(caller.sourceToken!==sourceVersion(value.ownerDecisionPolicy))throw new ControlsError('revision-conflict','owner policy source changed before consumption')
       assertProjectionScope(value,current.scope)
-      return value
+      const readScopes=current.scope.kind==='coordinator'?new Set(['records','windows','resources','worktree-bindings','active-context']):new Set(['records','active-context'])
+      if(value.health.some(row=>row.status==='unknown'&&readScopes.has(row.scope)))throw new Error('current instrument sources could not be read')
+      return {...value,authorizationScope:current.scope}
     }})
   // Resource rejections in the tracked paths are raised before any write (unknown or foreign
   // resource, unsupported legacy action), so they settle like other pre-commit rejections.
@@ -1392,101 +1412,103 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   })
   // Keep only the latest scope baseline per caller identity, never one large body per grant.
   const baselines=new Map<string,{readonly scopeKey:string;readonly agent:Agent;readonly session:Agent['session'];readonly message:UserMessage;readonly text:string}>()
-  // The host may assemble one admitted model request several times, and a PTC step may complete
-  // several nested dispatches; all of them share one turn:step identity. Those passes can be seconds
-  // apart while other sessions keep changing the facts, and a message queued during the step is not
-  // yet visible to the host visibility oracle, so delivering every pass would put a burst of
-  // near-identical full snapshots into one request. A bounded current view is delivered at most once
-  // per admitted step; later passes are suppressed and the newest facts reach the model with the next
-  // admitted step (its own instrument tool results still carry the state their call produced).
-  let stepSerial=0,currentStepKey='serial:0'
-  const deliveredInStep=new Map<string,{readonly step:string;readonly agent:Agent|undefined;readonly session:Agent['session']|undefined}>()
+  // A publication slot belongs to an exact Agent/Session and a monotonically admitted position.
+  let stepSerial=0
+  interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number } }
+  const snapshotSteps=new WeakMap<Agent,SnapshotStep>()
+  const sameSnapshot=(a:UserMessage,b:UserMessage):boolean=>a===b||a.id===b.id&&canonical({source:a.source,content:a.content})===canonical({source:b.source,content:b.content})
   const discardSessionPresentation=(sessionId:string):void=>{
     const suffix=','+JSON.stringify(sessionId)+']'
     for(const key of baselines.keys())if(key.endsWith(suffix))baselines.delete(key)
-    for(const key of deliveredInStep.keys())if(key.endsWith(suffix))deliveredInStep.delete(key)
     for(const [key,entry]of projectionCache)if(entry.value.sessionId===sessionId)projectionCache.delete(key)
   }
-  // A persistent association or policy-storage failure must not append the same notice at every
-  // step and every tool result: the notice reuses the snapshot baseline and visibility rule.
   const failureReason=(error:unknown):string=>error instanceof ControlsError?error.code:error instanceof ResourceError?error.code:'internal-error'
-  const installSnapshot=(caller:HostCaller,acceptedMessages:readonly UserMessage[],text:string,baselineKey:string):readonly UserMessage[]=>{
-    const identityKey=JSON.stringify([caller.principalId,caller.sessionId]),agent=ports.liveAgent(caller.sessionId!)
-    const prior=baselines.get(identityKey),baseline=prior?.scopeKey===baselineKey?prior:undefined
-    if(prior!==undefined&&baseline===undefined)baselines.delete(identityKey)
-    // The admitted-step installation slot belongs to the actual caller/session, not to
-    // a scope version or diagnostic kind. Scope changes must still fence baseline reuse.
-    const delivered=deliveredInStep.get(identityKey)
-    if(delivered!==undefined&&delivered.step===currentStepKey&&delivered.agent===agent&&delivered.session===agent?.session)return []
-    if(agent&&baseline&&baseline.text===text&&baseline.agent===agent&&baseline.session===agent.session){
-      if(acceptedMessages.some(message=>message.id===baseline.message.id&&canonical({source:message.source,content:message.content})===canonical({source:baseline.message.source,content:baseline.message.content})))return []
-      try{if(ports.snapshotVisible?.(caller,agent,baseline.message)===true)return []}catch{/* Unavailable visibility never proves delivery. */}
+  const prepare=async(caller:HostCaller,stepKey:string,signal:AbortSignal,acceptedMessages:readonly UserMessage[]=[])=>{
+    signal.throwIfAborted()
+    const sessionId=caller.sessionId,agent=sessionId===null?undefined:ports.liveAgent(sessionId)
+    if(sessionId===null||agent===undefined)return []
+    const session=agent.session,identityKey=JSON.stringify([caller.principalId,sessionId])
+    const previousStep=snapshotSteps.get(agent)
+    if(previousStep?.session===session){
+      const older=stepPosition(stepKey),latest=stepPosition(previousStep.key)
+      if(older.turn!==null&&latest.turn!==null&&(older.turn<latest.turn||older.turn===latest.turn&&older.step!==null&&latest.step!==null&&older.step<latest.step))return []
     }
-    const message=ports.makeSnapshotMessage(text)
-    if(agent)baselines.set(identityKey,{scopeKey:baselineKey,agent,session:agent.session,message,text})
-    else baselines.delete(identityKey)
-    deliveredInStep.set(identityKey,{step:currentStepKey,agent,session:agent?.session})
-    return [message]
-  }
-  const deliverFailure=(caller:HostCaller,acceptedMessages:readonly UserMessage[],error:unknown):readonly UserMessage[]=>installSnapshot(caller,acceptedMessages,
-    'Instrument context unavailable: '+failureReason(error)+'. Accepted business input is retained; missing facts are not execution capacity or business completion proof.',
-    'unavailable|'+caller.principalId+'|'+caller.sessionId)
-  const prepare=async(caller:HostCaller,signal:AbortSignal,acceptedMessages:readonly UserMessage[]=[])=>{
-    if(caller.sessionId===null)return []
-    const eligible=()=>allowsCollaboration(caller.sessionId!,undefined,signal)
-    if(!await eligible()){discardSessionPresentation(caller.sessionId);return []}
-    let view:SessionControlsView,permission:InstrumentScope
-    try{const saved=await controls.readPolicy(caller.principalId)
-      const retained=cachedSessions.get(caller.sessionId)
-      if(!saved.extensionEnabled&&!retained)return []
-      view=await identity(caller,caller.sessionId,signal);permission=await scope(caller.principalId,caller.sessionId,view)}catch(error){
+    const step=previousStep?.key===stepKey&&previousStep.session===session?previousStep:{key:stepKey,session,published:false}
+    snapshotSteps.set(agent,step)
+    delete step.approved
+    const stillCurrent=()=>!closing&&snapshotSteps.get(agent)===step&&ports.liveAgent(sessionId)===agent&&agent.session===session
+    const eligible=()=>allowsCollaboration(sessionId,undefined,signal)
+    const install=(text:string,baselineKey:string,instanceId?:string):readonly UserMessage[]=>{
       signal.throwIfAborted()
-      // No current identity/scope proof means no cached body, even as explicitly stale text.
-      return await eligible()?deliverFailure(caller,acceptedMessages,error):[]
+      if(!stillCurrent())return []
+      const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId)};step.published=true}
+      const prior=baselines.get(identityKey),baseline=prior?.scopeKey===baselineKey?prior:undefined
+      if(prior!==undefined&&baseline===undefined)baselines.delete(identityKey)
+      if(baseline&&baseline.text===text&&baseline.agent===agent&&baseline.session===session){
+        if(acceptedMessages.some(message=>sameSnapshot(message,baseline.message))){approve(baseline.message);return []}
+        try{if(ports.snapshotVisible?.(caller,agent,baseline.message)===true)return []}catch{/* Unavailable visibility never proves delivery. */}
+      }
+      if(step.published)return []
+      const message=ports.makeSnapshotMessage(text)
+      baselines.set(identityKey,{scopeKey:baselineKey,agent,session,message,text})
+      approve(message)
+      return [message]
     }
-    const ownerDecisionPolicy=await queue.run(()=>readOwnerPolicy(view,signal))
+    const isVerifiedOwner=async()=>{
+      try{return (await ports.authority.resolveSession(sessionId,signal))?.kind==='owner'}catch{signal.throwIfAborted();return false}
+    }
+    // Unproved child scopes cannot trigger a snapshot, even in a failure path.
+    const deliverOwnerFailure=async(error:unknown):Promise<readonly UserMessage[]>=>{
+      // A known live root can receive a fact-free failure even if its identity store is down.
+      const nativeRoot=session.header.origin!=='subagent'&&session.header.parentSession===undefined
+      if(!(nativeRoot||await isVerifiedOwner())||!await eligible())return []
+      return install('Instrument context unavailable: '+failureReason(error)+'. Accepted business input is retained; missing facts are not execution capacity or business completion proof.','unavailable|'+identityKey)
+    }
+    if(!await eligible()){if(stillCurrent())discardSessionPresentation(sessionId);return []}
+    let view:SessionControlsView,permission:InstrumentScope
+    try{
+      const saved=await controls.readPolicy(caller.principalId)
+      if(!saved.extensionEnabled&&!cachedSessions.has(sessionId))return []
+      try{view=await identity(caller,sessionId,signal,false)}catch(error){
+        // Only an actual owner needing its initial association may enter the mutation FIFO here.
+        if(!(error instanceof ControlsError)||error.code!=='unknown-session'||!await isVerifiedOwner())throw error
+        view=await identity(caller,sessionId,signal)
+      }
+      permission=await scope(caller.principalId,sessionId,view,signal)
+    }catch(error){signal.throwIfAborted();return deliverOwnerFailure(error)}
+    const owner=sessionId===view.instance.ownerSessionId&&permission.kind==='coordinator'
+    const assigned=sessionId!==view.instance.ownerSessionId&&permission.kind==='assigned'&&permission.workflowId!==null&&permission.ticketIds.length>0
+    if(!stillCurrent())return []
+    if(!owner&&!assigned){baselines.delete(identityKey);return []}
+    // Read-only source sample. Full-body publication checks it again across the authority fence.
+    const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const key=consumptionIdentity(caller,view,permission,ownerDecisionPolicy)
-    // Rebuilding the projection re-reads every document, clones it and appends a history
-    // observation, per step *and* per tool result (measured: 32 of 41 rebuilds produced no
-    // message at all). The gate watches the revisions this projection derives from plus an
-    // epoch bumped by every runtime/window mutation; while they are unchanged the verified
-    // projection is reused. Delivery is still decided below, so an undelivered snapshot is
-    // re-offered exactly as before, and a degraded cache still takes the full read.
-    const refreshKey=caller.principalId+'|'+view.association.sessionId+'|'+view.documentRevision+'|'+savedPolicy.revision+'|'+sourceVersion(permission)+'|'+sourceVersion(ownerDecisionPolicy)
-    const refreshEpoch=refresh.epoch(view.instance.instrumentInstanceId)
-    const mayReuse=!historyFailures.has(view.instance.instrumentInstanceId)&&!refresh.shouldRefresh(refreshKey,view.instance.instrumentInstanceId)
-    // Within the gate window the last prepared projection is reused, including the explicitly
-    // stale text of a failed refresh: a slow read must neither blank the instrument nor be
-    // re-attempted on every step. Degraded text is never returned as current.
-    const held=consumption.prepared(key)
-    const reusable=mayReuse&&held!==null
-    const result=reusable?null:await consumption.readForConsumption(key,signal)
-    // A superseded read is an ordering outcome, not a failed instrument: the newer read owns
-    // the state and the gate, so this caller must not install a false unknown snapshot.
-    if(result!==null&&result.reason==='superseded-read')return []
-    if(result!==null)refresh.record(refreshKey,refreshEpoch,view.instance.instrumentInstanceId)
-    // Preparation is not delivery. Replay only after this consumption verified freshness.
-    const freshness=result===null?(held!.fresh?'current':'stale'):result.freshness
-    const text=result===null?held!.text:result.text??(result.freshness==='current'?consumption.cachedText(key):null)
-    if(text===null){refresh.record(refreshKey,refreshEpoch,view.instance.instrumentInstanceId);return []}
-    // readForConsumption may have degraded an earlier verified body after a raced read.
-    // Re-prove the publication scope even for prepared/stale text; the initial proof is not enough.
-    try{
-      const current=(await modelIdentity(caller,caller.sessionId,signal)).identity
-      if(canonical(current.instance)!==canonical(view.instance)||sourceVersion(current.scope)!==key.scopeFingerprint||key.sourceToken!==sourceVersion(await queue.run(()=>readOwnerPolicy(view,signal))))throw new ControlsError('revision-conflict','snapshot publication authorization or owner policy source changed')
-    }catch(error){signal.throwIfAborted();return await eligible()?deliverFailure(caller,acceptedMessages,error):[]}
-    if(!await allowsView(view,caller.sessionId,signal)){discardSessionPresentation(caller.sessionId);return []}
-    const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,sourceVersion(permission)])
-    try{
-      refresh.record(refreshKey,refreshEpoch,view.instance.instrumentInstanceId)
-      // An identical snapshot that is still visible in the real session, or was already queued
-      // during this step, is not installed again: fresh or stale, a failing refresh must not
-      // append the same facts at every step or after every nested tool result.
-      return installSnapshot(caller,acceptedMessages,text,baselineKey)
-    }catch(error){signal.throwIfAborted()
-      refresh.record(refreshKey,refreshEpoch,view.instance.instrumentInstanceId)
-      return installSnapshot(caller,acceptedMessages,'Instrument snapshot exceeds its representation boundary. Current detail is unknown here, not zero or release proof. Accepted business input is retained; use instrument tools for detail.',baselineKey)
+    const instanceId=view.instance.instrumentInstanceId
+    const refreshKey=JSON.stringify([caller.principalId,sessionId,view.documentRevision,savedPolicy.revision,key.scopeFingerprint,key.sourceToken])
+    const refreshEpoch=refresh.epoch(instanceId)
+    const held=!historyFailures.has(instanceId)&&!refresh.shouldRefresh(refreshKey,instanceId)?consumption.prepared(key):null
+    const result=held===null?await consumption.readForConsumption(key,signal):null
+    if(result?.reason==='superseded-read'||!stillCurrent())return []
+    const failed=result===null?held!.failed:result.snapshot===undefined
+    const text=result===null?held!.text:result.text??consumption.cachedText(key)
+    const publish=async():Promise<readonly UserMessage[]>=>{
+      if(!stillCurrent()||authorityWriting(instanceId))return []
+      const epoch=snapshotAuthority.epoch(instanceId)
+      if(!await allowsView(view,sessionId,signal)){if(stillCurrent())discardSessionPresentation(sessionId);return []}
+      if(!failed&&key.sourceToken!==sourceVersion(await readOwnerPolicy(view,signal)))return []
+      const current=(await modelIdentity(caller,sessionId,signal)).identity
+      if(authorityWriting(instanceId)||epoch!==snapshotAuthority.epoch(instanceId)||!stillCurrent()||canonical(current.instance)!==canonical(view.instance)||sourceVersion(current.scope)!==key.scopeFingerprint)return []
+      // A cache hit is not a refresh: continual steps cannot slide the retry deadline.
+      if(result!==null)refresh.record(refreshKey,refreshEpoch,instanceId)
+      if(text===null)return []
+      const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,key.scopeFingerprint])
+      try{return install(text,baselineKey,instanceId)}catch(error){signal.throwIfAborted()
+        return install('Instrument snapshot exceeds its representation boundary. Current detail is unknown here, not zero or release proof. Accepted business input is retained; use instrument tools for detail.',baselineKey,instanceId)
+      }
     }
+    // Final read-only authorization is fenced against writes without waiting on unrelated FIFO work.
+    try{return await publish()}
+    catch(error){signal.throwIfAborted();return owner?deliverOwnerFailure(error):[]}
   }
   const facade:RuntimeFacade={
     async serializePolicyPermission(effect){touchState();return queue.run(async()=>{try{return await effect()}finally{touchState()}})},
@@ -1497,7 +1519,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         signal.throwIfAborted()
         if(caller.kind==='agent'&&caller.sessionId!==null)await requireCollaboration(caller.sessionId,signal)
         transitioning=intent
-        try{const saved=await controls.savePolicy(caller.principalId,intent,expectedRevision);if(savedPolicy.revision!==saved.revision)touchState();savedPolicy=saved
+        try{const saved=await writeSnapshotAuthority(new Set([undefined]),()=>controls.savePolicy(caller.principalId,intent,expectedRevision));if(savedPolicy.revision!==saved.revision)touchState();savedPolicy=saved
           // Revocation does not require a live/cached owner or a workspace lookup. Only the
           // negative result is used; actual reads still require verified workspace permission.
           for(const [key,{workspaceId}]of observationReplays)if(!isCollaborating(resolvePolicy(saved,workspaceId,true)))revokeObservationReplay(key)
@@ -1542,7 +1564,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       return track(view.instance.instrumentInstanceId,async()=>{
         const current=await requireOperator(caller,sessionId,signal)
         if(canonical(current.instance)!==canonical(view.instance))throw new ControlsError('association-conflict','owner policy route changed')
-        const saved=await ownerPolicies.save(current.instance,request,{kind:'user',principalId:caller.principalId,sessionId:null})
+        const saved=await writeSnapshotAuthority(new Set([view.instance.instrumentInstanceId]),()=>ownerPolicies.save(current.instance,request,{kind:'user',principalId:caller.principalId,sessionId:null}))
         return freeze({appliedRevision:saved.appliedRevision,replayed:saved.replayed,operation:saved.operation,snapshot:policySnapshot(current,saved.state)})
       })
     },
@@ -1717,11 +1739,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if(view&&!knowledgeIsCurrent(view,false,'unmanaged-native-execution-observed'))await track(view.instance.instrumentInstanceId,async()=>{if(await allowsView(view,event.sessionId))await markKnowledge(view,false,'unmanaged-native-execution-observed')})
       }
     },
-    async preStep(caller,signal,acceptedMessages,stepKey){currentStepKey=stepKey??('serial:'+(++stepSerial));return prepare(caller,signal,acceptedMessages)},
-    // Every tool result may carry this plugin's current projection or its honest unknown
-    // diagnostic, so the hook stays unrestricted; the refresh gate inside prepare keeps an
-    // unchanged projection from being rebuilt per call.
-    async postExecute(caller,exec,result,stepKey){if(stepKey!==undefined)currentStepKey=stepKey;if(isWorktreeCreationTool(exec.name))await recordWorktreeObservation(caller,exec,result,stepKey);return prepare(caller,exec.signal)},
+    async preStep(caller,signal,acceptedMessages,stepKey){return prepare(caller,stepKey??('serial:'+(++stepSerial)),signal,acceptedMessages)},
+    snapshotAdmissible(agent,stepKey,message){
+      const step=snapshotSteps.get(agent),approved=step?.approved
+      return !closing&&step?.session===agent.session&&step.key===stepKey&&ports.liveAgent(agent.id)===agent
+        &&approved!==undefined&&!authorityWriting(approved.instanceId)&&approved.epoch===snapshotAuthority.epoch(approved.instanceId)&&sameSnapshot(message,approved.message)
+    },
+    async postExecute(caller,exec,result,stepKey){await recordWorktreeObservation(caller,exec,result,stepKey)},
     context(caller){return caller.sessionId!==null&&cachedSessions.has(caller.sessionId)?'Collaboration instruments: use mattpocock_record for current records, mattpocock_history for scoped history, mattpocock_worktree for recorded bindings. Re-read with mattpocock_record when the injected snapshot is missing or stale.':''},
     async historyAction(caller,sessionId,input,signal){
       const r=record(input,'history action'),view=await identity(caller,sessionId,signal)
@@ -1981,7 +2005,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         })
       })
     },
-    async dispose(){closing=true;notificationLifetime.abort();observationLifetime.abort();guard();await Promise.allSettled([...notificationFlights.values()]);await queue.drain();nativeDispatch.disable();cachedSessions.clear();nativeWindows.clear();baselines.clear();deliveredInStep.clear();managedExecutions.clear()}
+    async dispose(){closing=true;notificationLifetime.abort();observationLifetime.abort();guard();await Promise.allSettled([...notificationFlights.values()]);await queue.drain();nativeDispatch.disable();cachedSessions.clear();nativeWindows.clear();baselines.clear();managedExecutions.clear()}
   }
   // Reconstruct only metadata/known host objects. Never resume a cold session for a dashboard.
   for(const agent of ports.liveAgents()){

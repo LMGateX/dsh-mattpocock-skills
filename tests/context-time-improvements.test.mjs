@@ -195,7 +195,9 @@ test('a new effective scope cannot replay a former scope cache after a failed re
   assert.match(feed.cachedText(wide), /SCOPE_B_PRIVATE_BODY/)
   const sameScopeFailure = await feed.readForConsumption(wide)
   assert.equal(sameScopeFailure.freshness, 'stale')
-  assert.match(sameScopeFailure.text, /SCOPE_B_PRIVATE_BODY/)
+  assert.match(sameScopeFailure.text, /^Instrument state stale: snapshot-read-failed/)
+  assert.doesNotMatch(sameScopeFailure.text, /SCOPE_B_PRIVATE_BODY/)
+  assert.equal(feed.cachedText(wide), null)
 })
 
 test('scope cache tokens are bounded opaque values and invalid tokens fail before reading', async () => {

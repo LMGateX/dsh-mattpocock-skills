@@ -191,7 +191,11 @@ test('PTC nested native subagent dispatch is observed once and injects the curre
   assert.equal(snap.windows.S.used, 1)
   assert.equal(f.agents.has('ptc-native-child'), true)
   const injected = [...(result.additionalContexts ?? []), ...(result.value?.additionalContexts ?? [])]
-  assert(injected.some(context => context.source.kind === 'mattpocock-controls'), 'the nested native result injects the current instrument state')
+  assert(!injected.some(context => context.source.kind === 'mattpocock-controls'), 'nested native results never publish owned snapshots')
+  const next = await f.ctx.waterfall('agent/pre-step', { agent: f.root, turn: 1, step: 2, signal: signal(), messages: [] }, async () => ({ kind: 'enter', messages: [] }))
+  const contexts = next.messages.filter(context => context.source.kind === 'mattpocock-controls')
+  assert.equal(contexts.length, 1)
+  assert.match(contexts[0].content[0].text, /ptc-native-child/)
 })
 
 test('the native running count reads live Agent status, never catalog residency', async t => {
@@ -289,19 +293,18 @@ test('a host exposing only direct children resolves the resident subtree without
   assert.deepEqual(f.sessionReads, [], 'neither catalog walk reads descendant logs')
 })
 
-test('fresh preStep/postExecute snapshots retain source authors; disabled/hide does not erase obligations', async t => {
+test('fresh pre-step snapshots retain source authors; disabled/hide does not erase obligations', async t => {
   const f = await ready(t, { known: true })
   await f.apply('put-ticket', { localTicketId: 'A', value: ticket() })
   await f.apply('put-decision', { decisionId: 'D', value: { question: '未解决事项', status: '业务自定义', pending: true, addressee: { kind: 'user', principalId: operator.principalId } } })
   await f.window('reserve', 'A')
   const child = await nativeChild(f)
   await f.assign(child.id, 'flow', ['A'])
-  const before = await f.runtime.preStep(caller('root'), signal())
+  const before = await f.runtime.preStep(caller('root'), signal(), [], '1:1')
   await f.apply('put-ticket', { localTicketId: 'A', value: ticket('repair', '最新业务报告-watermark') })
-  const sameStep = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'ordinary delivery' })
+  const sameStep = await f.runtime.preStep(caller('root'), signal(), [], '1:1')
   assert.equal(sameStep.length, 0, 'a later pass of the same admitted step is not installed again')
-  // The first delivery of an admitted step may come from a tool result: the host passes that step's name.
-  const after = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'ordinary delivery' }, 'next:1')
+  const after = await f.runtime.preStep(caller('root'), signal(), [], '1:2')
   assert.equal(before[0].source.kind, 'mattpocock-controls')
   assert.equal(after[0].source.form, 'snapshot')
   assert.match(after[0].content[0].text, /最新业务报告-watermark/)
@@ -512,7 +515,7 @@ test('bounded snapshot representation degrades to sourced short unknown rather t
     assert(messages[0].content[0].text.length <= 512)
   }
   const retry = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'ordinary native business result' })
-  assert.equal(retry.length, 0, 'the fallback already queued in this step is not queued again')
+  assert.equal(retry, undefined, 'a normal tool result has no snapshot channel')
   const nextStep = await f.runtime.preStep(caller('root'), signal())
   assert.equal(nextStep.length, 1, 'formatting failure and unconfirmed delivery never consume the baseline')
   assert.match(nextStep[0].content[0].text, /Current detail is unknown/)
@@ -981,6 +984,69 @@ test('a failing refresh installs the stale notice once while it stays visible', 
   const repeated = await f.runtime.preStep(caller('root'), signal())
   assert.equal(repeated.length, 0, 'an identical stale notice already in context is not repeated')
 })
+test('a timeout emits only one short warning, then reinstalls current state when reading recovers', async t => {
+  const f = await ready(t, { known: true, consumptionTimeoutMs: 150 })
+  const root = caller('root'), visible = new Set()
+  const read = f.ports.readPolicyGrants.bind(f.ports)
+  f.ports.snapshotVisible = (_caller, _agent, message) => visible.has(message.id)
+  await f.apply('put-ticket', { localTicketId: 'A', value: ticket('partial', 'previous-facts-must-not-be-retransmitted') })
+  const [first] = await f.runtime.preStep(root, signal(), [], '10:1')
+  assert.match(first.content[0].text, /previous-facts-must-not-be-retransmitted/)
+  visible.add(first.id)
+  f.ports.readPolicyGrants = async () => { await new Promise(resolve => setTimeout(resolve, 250)); return read() }
+  await f.runtime.serializePolicyPermission(async () => {})
+  const [warning] = await f.runtime.preStep(root, signal(), [], '10:2')
+  assert.match(warning.content[0].text, /^Instrument state stale:.*consumption-timeout/)
+  assert.ok(Buffer.byteLength(warning.content[0].text) <= 512)
+  assert.doesNotMatch(warning.content[0].text, /previous-facts-must-not-be-retransmitted|Current runtime facts/)
+  visible.add(warning.id)
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:3'), [])
+  f.ports.readPolicyGrants = read
+  await f.runtime.serializePolicyPermission(async () => {})
+  const [recovered] = await f.runtime.preStep(root, signal(), [], '10:4')
+  assert.equal(recovered.content[0].text, first.content[0].text, 'recovery reinstalls identical current facts once')
+  visible.add(recovered.id)
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:5'), [])
+})
+test('cache hits do not perpetually extend a failed refresh', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const f = await ready(t, { known: true })
+  const root = caller('root'), read = f.ports.readPolicyGrants.bind(f.ports)
+  const [initial] = await f.runtime.preStep(root, signal(), [], '20:1')
+  now = 2500
+  f.ports.readPolicyGrants = async () => { throw new Error('synthetic failure') }
+  const [warning] = await f.runtime.preStep(root, signal(), [], '20:2')
+  assert.match(warning.content[0].text, /^Instrument state stale/)
+  f.ports.snapshotVisible = (_caller, _agent, message) => message.id === warning.id
+  f.ports.readPolicyGrants = read
+  now = 3500
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '20:3'), [])
+  now = 4600
+  const [recovered] = await f.runtime.preStep(root, signal(), [], '20:4')
+  assert.equal(recovered.content[0].text, initial.content[0].text)
+})
+
+test('an existing owner can receive a bounded warning while an unrelated commit holds the write FIFO', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const f = await ready(t, { known: true, consumptionTimeoutMs: 150 })
+  const other = caller('other'), root = caller('root')
+  await f.apply('put-workflow', { value: workflow }, 'other', other)
+  assert.equal((await f.runtime.preStep(root, signal(), [], '30:1')).length, 1)
+  const cas = f.instrumentStorage.compareAndSwap.bind(f.instrumentStorage)
+  const entered = deferred(), release = deferred()
+  f.instrumentStorage.compareAndSwap = async (...args) => { entered.resolve(); await release.promise; return cas(...args) }
+  const write = f.apply('put-ticket', { localTicketId: 'B', value: ticket() }, 'other', other)
+  await entered.promise
+  now = 2500 // Force an actual refresh rather than reuse the formerly verified read.
+  const abort = AbortSignal.timeout(3000)
+  try {
+    const [warning] = await f.runtime.preStep(root, abort, [], '30:2')
+    assert.match(warning.content[0].text, /consumption-timeout/)
+    assert.ok(Buffer.byteLength(warning.content[0].text) <= 512)
+  } finally { release.resolve(); await write }
+})
 test('a rejected resource read never turns the next snapshot into unknown durability', async t => {
   const f = await ready(t)
   assert.equal((await f.runtime.preStep(caller('root'), signal())).length, 1)
@@ -1028,10 +1094,36 @@ test('one admitted step installs an identical snapshot once even while the host 
   assert.equal(reassembled.length, 0, 'the identical snapshot is not queued again for the same admitted step')
   const first = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'nested dispatch A' }, '93:4')
   const second = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'nested dispatch B' }, '93:4')
-  assert.equal(first.length, 0)
-  assert.equal(second.length, 0)
+  assert.equal(first, undefined)
+  assert.equal(second, undefined)
   const nextStep = await f.runtime.preStep(caller('root'), signal(), [], '94:1')
   assert.equal(nextStep.length, 1, 'a later admitted step may re-offer it while the host still reports it as not visible')
+})
+
+test('overlapping agents cannot spend a second publication slot in the same admitted step', async t => {
+  const f = await ready(t, { known: true, consumptionTimeoutMs: 5000 })
+  f.ports.snapshotVisible = () => false
+  const root = caller('root'), other = caller('other')
+  assert.equal((await f.runtime.preStep(root, signal(), [], '4:2')).length, 1)
+  assert.equal((await f.runtime.preStep(root, signal(), [], '4:2')).length, 0)
+  const [rootRepeat, otherSnapshot] = await Promise.all([
+    f.runtime.preStep(root, signal(), [], '4:2'),
+    f.runtime.preStep(other, signal(), [], '1:9'),
+  ])
+  assert.equal(otherSnapshot.length, 1, 'another real session retains its own publication slot')
+  assert.equal(rootRepeat.length, 0, 'other Agent step must not overwrite the root publication slot')
+  assert.equal((await f.runtime.preStep(root, signal(), [], '4:3')).length, 1)
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '4:2'), [], 'a retired step cannot regain a publication slot')
+})
+
+test('ordinary child without concrete assigned tasks receives no automatic snapshot', async t => {
+  const f = await ready(t, { known: true })
+  const child = caller('old-child')
+  assert.deepEqual(await f.runtime.preStep(child, signal(), [], '4:1'), [])
+  await f.assign('old-child', 'flow', [])
+  assert.deepEqual(await f.runtime.preStep(child, signal(), [], '4:2'), [], 'a workflow alone is not a task assignment')
+  const [coordinator] = await f.runtime.preStep(caller('root'), signal(), [], '4:2')
+  assert.match(coordinator.content[0].text, /T and S/)
 })
 
 test('one bounded current view per admitted step, newest facts at the next step', async t => {
@@ -1039,12 +1131,12 @@ test('one bounded current view per admitted step, newest facts at the next step'
   f.ports.snapshotVisible = () => false
   assert.equal((await f.runtime.preStep(caller('root'), signal(), [], '95:1')).length, 1)
   await f.apply('put-ticket', { localTicketId: 'T9', value: ticket() })
-  const sameStep = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'write' }, '95:1')
+  const sameStep = await f.runtime.preStep(caller('root'), signal(), [], '95:1')
   assert.equal(sameStep.length, 0, 'a later pass of the same admitted step is not installed again')
   const changed = await f.runtime.preStep(caller('root'), signal(), [], '96:1')
   assert.equal(changed.length, 1)
   assert.match(changed[0].content[0].text, /T9/)
-  const repeat = await f.runtime.postExecute(caller('root'), f.exec(), { isError: false, value: 'write again' }, '96:1')
+  const repeat = await f.runtime.preStep(caller('root'), signal(), [], '96:1')
   assert.equal(repeat.length, 0)
 })
 

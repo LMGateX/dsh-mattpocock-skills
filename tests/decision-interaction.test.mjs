@@ -28,7 +28,7 @@ test('saved interaction mode enters the next real model-consumption request', as
 test('mounted model request limits new decisions to genuine unresolved user questions', async t => {
   const f = await mountedFixture(t)
   await f.runtime.savePolicy(operator, policy(), 0, signal())
-  const native = Object.freeze({ role: 'user', content: [{ type: 'text', text: 'Implement the already agreed plan' }] })
+  const native = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Implement the already agreed plan' }] })
   const request = await f.ctx.waterfall('agent/pre-step', { agent: f.root, messages: [native], turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages: [native], startsRequestSeries: true }))
   assert.equal(request.messages[0], native)
   const text = textFrom(request.messages.slice(1))
@@ -189,7 +189,7 @@ test('workspace mode overrides one leaf, deletion restores global inheritance, a
 test('hot native-to-async preference reaches the admitted Host request without restart or rewriting native input', async t => {
   const f = await mountedFixture(t)
   await f.runtime.savePolicy(operator, policy(), 0, signal())
-  const native = Object.freeze({ role: 'user', content: [{ type: 'text', text: 'ordinary user input' }] })
+  const native = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'ordinary user input' }] })
   const assemble = step => f.ctx.waterfall('agent/pre-step', { agent: f.root, messages: [native], turn: 1, step, signal: signal() }, async () => ({ kind: 'enter', messages: [native], startsRequestSeries: true }))
   const first = await assemble(1)
   assert.equal(first.messages[0], native)
@@ -259,16 +259,22 @@ test('decision-feature OFF retains guidance; global and workspace OFF are silent
   assert.deepEqual(after.records.decisions[0], before.records.decisions[0])
 })
 
-test('owned child receives the shared template without being directed to a forbidden user-question tool', async t => {
+test('unassigned children are silent and assigned children get concise guidance, not the owner question template', async t => {
   const f = await fixture(t, { initialPolicy: policy(), known: true })
-  const text = textFrom(await f.runtime.preStep(caller('old-child'), signal()))
-  assert.match(text, /hand the user question back to the main agent/)
-  assert.match(text, /do not call a user-question tool forbidden to an owned child/)
-  assert.doesNotMatch(text, /prefer an available native user-question tool/)
+  const who = caller('old-child')
+  assert.deepEqual(await f.runtime.preStep(who, signal(), [], 'unassigned'), [])
+  await f.apply('put-workflow', { value: workflow })
+  await f.apply('put-task-reference', { localTicketId: 'A', value: { source: { kind: 'unverified' }, locator: 'task:A' } })
+  await f.assign('old-child', 'flow', [])
+  assert.deepEqual(await f.runtime.preStep(who, signal(), [], 'workflow-only'), [])
+  await f.assign('old-child', 'flow', ['A'])
+  const text = textFrom(await f.runtime.preStep(who, signal(), [], 'assigned-native-mode'))
+  assert.match(text, /^Assigned worker instrument state:/)
+  assert.match(text, /Hand user questions back to the main agent unless explicitly authorized/)
+  assert.doesNotMatch(text, /Decision interaction preference:|prefer an available native user-question tool/)
   await f.save(modePolicy('async-decision'))
-  const asyncText = textFrom(await f.runtime.preStep(caller('old-child'), signal()))
-  assert.match(asyncText, /Owned children hand questions to the main agent/)
-  assert.match(asyncText, /without calling a blocking question tool/)
+  const asyncText = textFrom(await f.runtime.preStep(who, signal(), [], 'assigned-async-mode'))
+  assert.equal(asyncText, text, 'owner interaction mode is not replicated in the worker brief')
 })
 
 test('actual model tool description, controls save and bounded current DTO expose the mode and source', async t => {

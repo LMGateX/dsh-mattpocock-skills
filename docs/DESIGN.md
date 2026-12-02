@@ -12,6 +12,16 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 协作快照：按准入步骤聚合，按职责投递（2026-12-02，所有者认可）
+
+[消费契约](<CONSUMPTION.md#snapshot-delivery>)取代本文件及旧契约中由 `tools/post-execute` 发布自动快照、故障时附上全份旧快照的设计。旧实现让所有代理共享一个在异步准备期间可被覆盖的 `currentStepKey`，使待发布正文被误记在别的步骤，原去重失效。历史原生日志中观察到主代理同一步有 11 份、子代理同一步有 3 份逐条正文完全相同的快照；PTC 转发同批工具结果放大重复，超时附送完整旧正文又叠加开销。这是脱敏样本，不是生产频率、provider 命中率或耗时结论。
+
+只改本插件 Host 的自动消费路径：`tools/post-execute` 保留事实观察及持久提交登记，不再发布快照；仅在已准入 `agent/pre-step` 聚合发布。每个真实 Agent 与 Session 对象的每个 admitted `turn:step` 至多追加一份；等价正文已在该接收者的实际有效输入中就不再追加。保留当前授权／撤权核验、真实 baseline 与压缩后检查、固定 durability frontier、原生消息与其他插件的上下文。超时等失败只给有界短诊断，不重发旧正文；恢复后投递一份当前状态。
+
+全局 T/S、结局、义务和裁决的自动摘要只给 owner root。普通子代理仅在明确关联具体任务且已有授权时自动收到短任务与直接相关裁决摘要；工作目录沿用原生上下文，不复制工作树登记，也不扩张该登记权限。未关联不自动推送；短工具指针与显式受权读取可保留。嵌套代理仅在确实承担派发职责、且未来有单独的显式产品授权时才可另议协调视图。子代理身份、能调用原生派发工具、曾派发或有下级均不是该授权。本批不增加协调授权 schema／开关，不改变现有工具权限或读写接口。
+
+所有者授权先固定文档，再隔离开发／测试；通过[本批门禁](<IMPLEMENTATION_PLAN.md#snapshot-delivery-gates>)后推送、GitHub Release 并用同一下载验证制品安装现有本机 Profile。发布、磁盘安装与运行态生效分别核验。不得重写原生历史、迁移或清理生产数据、修改共享 DSH／SDK、自动启用协作或重启／替换现有服务；不改 vendor、channel、provider 优先级。本节记录批准范围，不是交付记录。
+
 ## 0.24.0-alpha.3：DSH 0.2.3-alpha.3 适配（2026-11-28）
 
 按所有者请求拉取[精确上游标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.3)，在干净的独立工作树适配后推送、发布。限定为宿主公开注册机制及客户端 SDK 接线更新；保留[工作区三态与新步骤静默](<WORKSPACE_SILENT_MODE.md>)，包括旧调用即时效果复核。现有授权、记录、vendor、channel 与 provider 优先级不变。精确宿主版本、验证门槛及不受影响的升级项见[兼容性说明](<HOST_COMPATIBILITY.md>)。

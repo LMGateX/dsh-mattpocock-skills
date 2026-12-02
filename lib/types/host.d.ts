@@ -208,7 +208,9 @@ export interface RuntimeFacade {
     /** Admitted-step consumption; must return freshly owned, attributed messages. `stepKey` identifies
      * the admitted model step (turn:step), so one step's repeated assembly passes stay one delivery step. */
     preStep(caller: HostCaller, signal: AbortSignal, acceptedMessages?: readonly UserMessage[], stepKey?: string): Promise<readonly UserMessage[]>;
-    postExecute?(caller: HostCaller, exec: ToolExecution, result: Readonly<ToolExecutionResult>, stepKey?: string): Promise<readonly UserMessage[]>;
+    /** Synchronous final publication fence, checked after the Host’s last asynchronous admission check. */
+    snapshotAdmissible?(agent: Agent, stepKey: string, message: UserMessage): boolean;
+    postExecute?(caller: HostCaller, exec: ToolExecution, result: Readonly<ToolExecutionResult>, stepKey?: string): Promise<void>;
     assign?(caller: HostCaller, request: HostJson, signal: AbortSignal): Promise<unknown>;
     serializePolicyPermission?<T>(effect: () => Promise<T>): Promise<T>;
     notificationCommitted?(ownerSessionId: string, notificationId: string, messageId: string): Promise<void>;

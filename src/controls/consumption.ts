@@ -2,7 +2,7 @@ import type { InstrumentInstance } from './state.js'
 import type { DecisionResultValue } from './decision-result.js'
 import type { OwnerDecisionPolicyPublic, DecisionPolicySelection, RecommendationOutcome } from './recommendation-contract.js'
 import type { EffectivePolicy } from './policy.js'
-import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentCurrentProvenance } from './instruments.js'
+import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentCurrentProvenance, InstrumentScope } from './instruments.js'
 import type { WindowSnapshot } from './windows.js'
 import type { ResourceView } from './resources.js'
 import type { WorktreeBindingCurrent } from './worktree-bindings.js'
@@ -27,6 +27,8 @@ export interface ConsumptionSnapshot {
   readonly sessionId: string
   readonly instance: InstrumentInstance
   readonly policy: EffectivePolicy
+  /** Current Host-verified scope for consumption, including when both ledgers are unavailable. */
+  readonly authorizationScope?: InstrumentScope
   readonly ownerDecisionPolicy?: OwnerDecisionPolicyPublic
   readonly records: InstrumentSnapshot | InstrumentCurrentSnapshot | null
   readonly windows: WindowSnapshot | null
@@ -45,6 +47,7 @@ export interface ConsumptionSnapshot {
   readonly worktreeObservations?: readonly WorktreeObservationView[]
   /** Explicitly retained effective conclusions, not resolved question/option histories. */
   readonly contextConclusions?: readonly { readonly decisionId: string; readonly workflowId: string; readonly result: DecisionResultValue;
+    readonly ticketIds?: readonly string[];
     readonly policySelection?: import('./recommendation-contract.js').DecisionPolicySelection; readonly references?: readonly string[];
     readonly sourceRevision: number; readonly source: unknown }[]
   readonly capabilities: readonly { readonly key: string; readonly status: string; readonly reason: string | null }[]
@@ -68,7 +71,7 @@ export interface ConsumptionResult {
   readonly reason?: string
 }
 interface Commit { done: Promise<void>; failed: boolean }
-interface Cached { text: string; valid: boolean; sequence: number; verified: string | null }
+interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean }
 class ConsumptionFailure extends Error {
   constructor(readonly reason: string) { super(reason) }
 }
@@ -440,14 +443,98 @@ function currentNotices(snapshot: ConsumptionSnapshot): string {
   if ((snapshot.nativeStops ?? []).length > 0) lines.push('Native child outcomes to handle: review nativeStops; unknown/unobservable is not a cause. Items clear only on a new run or published end, not a business report.')
   return lines.length === 0 ? 'No current notices in this projection.' : lines.join('\n')
 }
-function diagnostic(identity: ConsumptionIdentity, reason: string): string {
-  return 'Instrument state unknown: ' + reason + '. No current policy, capacity or resource facts are asserted. Preserve ordinary native business input; this diagnostic is not a cancellation or a business decision.\n' +
-    canonical({ sessionId: identity.sessionId, instrumentInstanceId: identity.instrumentInstanceId, ownerSessionId: identity.ownerSessionId })
+
+type AssignedScope = Extract<InstrumentScope, { kind: 'assigned' }>
+function workerScope(snapshot: ConsumptionSnapshot): AssignedScope | null {
+  const scopes = [snapshot.authorizationScope, snapshot.records?.scope, snapshot.windows?.scope].filter(scope => scope !== undefined)
+  const first = scopes[0]
+  if (first?.kind !== 'assigned' || first.workflowId === null || first.ticketIds.length === 0) return null
+  const tickets = new Set(first.ticketIds)
+  return scopes.every(scope => scope.kind === 'assigned' && scope.workflowId === first.workflowId
+    && new Set(scope.ticketIds).size === tickets.size && scope.ticketIds.every(ticket => tickets.has(ticket))) ? first : null
 }
 
-function stale(verified: string, reason: string): string {
-  return 'Instrument state stale: the last successfully captured snapshot is shown because the refresh failed with ' + reason
-    + '. These facts may be out of date and are not current capacity, completion or release proof; a fresh read is retried.\n' + verified
+const workerEncoder = new TextEncoder()
+const workerBytes = (value: unknown): number => workerEncoder.encode(JSON.stringify(value)).byteLength
+/** Each section reserves space for its omission count, signature and authorized current query.
+ * Large opaque identifiers are omitted, never turned into a different actionable ID. */
+function workerPage<T>(rows: readonly T[], budget: number, excerpt: (row: T) => unknown,
+  query?: QueryLocator, handle?: (row: T) => unknown) {
+  const page = { rows: [] as unknown[], omitted: rows.length, ...(query === undefined ? {} : { query }),
+    ...(rows.length === 0 ? {} : { signature: currentSignature(rows) }) }
+  for (const row of rows) {
+    page.rows.push(excerpt(row)); page.omitted--
+    if (workerBytes(page) <= budget) continue
+    if (handle !== undefined) {
+      page.rows[page.rows.length - 1] = handle(row)
+      if (workerBytes(page) <= budget) continue
+    }
+    page.rows.pop(); page.omitted++
+  }
+  return page
+}
+
+function workerText(snapshot: ConsumptionSnapshot): string {
+  const scope = workerScope(snapshot)
+  const guidance = 'Assigned worker instrument state: current task scope only. Follow task sources, user agreements and Host permissions. References are authored navigation, not source status; summaries are not approval, task completion or cleanup proof. Hand user questions back to the main agent unless explicitly authorized. Use mattpocock_record read for current authorized detail.\n'
+  if (scope === null) return guidance + '{"assignment":null,"records":null}'
+  const records = snapshot.records
+  const assigned = new Set(scope.ticketIds)
+  const inScope = (row: { readonly workflowId: string; readonly localTicketId: string }): boolean =>
+    row.workflowId === scope.workflowId && assigned.has(row.localTicketId)
+  const relevant = (workflowId: string, tickets?: readonly string[]): boolean =>
+    workflowId === scope.workflowId && tickets !== undefined && tickets.length > 0 && tickets.every(ticket => assigned.has(ticket))
+  const ticketIds = [...assigned].sort()
+  // Section limits account for serialized UTF-8, including escaping; the fixed header/keys
+  // and all section budgets below together stay below 4 KiB.
+  const assignmentBudget = 540
+  const workflowBytes = workerBytes(scope.workflowId) + 16
+  const assignedTickets = () => {
+    const { rows, ...more } = workerPage(ticketIds, assignmentBudget - workflowBytes, ticketId => ticketId)
+    return { workflowId: scope.workflowId, ticketIds: rows, ...more }
+  }
+  const assignment = workflowBytes < assignmentBudget - 90
+    ? assignedTickets()
+    : { workflowIdOmitted: true, omitted: ticketIds.length, signature: currentSignature([scope.workflowId, ticketIds]) }
+  const simple = <T extends Record<string, unknown>>(row: T): unknown => ({ ...brief(row, undefined, 0, 80) as object,
+    ...(row.localTicketId === undefined ? {} : { localTicketId: row.localTicketId }),
+    ...(row.decisionId === undefined ? {} : { decisionId: row.decisionId }) })
+  const tickets = sorted((records?.tickets ?? []).filter(inScope).map(row => ({ localTicketId: row.localTicketId,
+    sourceRevision: row.revision, title: row.value.title, statuses: row.value.statuses, summary: row.value.summary, disposition: row.value.disposition,
+  })), row => row.localTicketId)
+  const hasReferences = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
+  const references = hasReferences ? sorted(records.taskReferences.filter(inScope).map(row => ({ localTicketId: row.localTicketId,
+    sourceRevision: row.revision, label: row.value.label, locator: row.value.locator, sourceKind: row.value.source.kind,
+  })), row => row.localTicketId) : null
+  const obligations = sorted((records?.decisions ?? []).filter(row => relevant(row.workflowId, row.value.ticketIds)
+    && (row.value.pending === true || row.value.awaitingImplementation === true)).map(row => ({
+      decisionId: row.decisionId, sourceRevision: row.revision, ticketIds: [...row.value.ticketIds!].sort(),
+      pending: row.value.pending === true, awaitingImplementation: row.value.awaitingImplementation === true,
+      question: row.value.question, status: row.value.status, addressee: row.value.addressee?.kind, result: row.value.result,
+      recommendationStatus: row.recommendationSupport?.status, selection: selectionReference(row.policySelection),
+    })), row => canonical([row.pending ? 0 : 1, row.decisionId]))
+  const conclusions = records === null || snapshot.contextConclusions === undefined ? null
+    : sorted(snapshot.contextConclusions.filter(row => relevant(row.workflowId, row.ticketIds) && (row.result !== null || row.policySelection !== undefined)).map(row => ({
+      decisionId: row.decisionId, sourceRevision: row.sourceRevision, ticketIds: [...row.ticketIds!].sort(),
+      result: row.result, selection: selectionReference(row.policySelection),
+    })), row => row.decisionId)
+  // Task scope does not authorize the worktree registry. The native per-agent context
+  // already carries its working directory; do not copy coordinator associations here.
+  const ticketHandle = (row: { localTicketId: string }) => ({ localTicketId: row.localTicketId, excerptOmitted: true })
+  const decisionHandle = (row: { decisionId: string }) => ({ decisionId: row.decisionId, excerptOmitted: true })
+  return guidance + JSON.stringify({ assignment,
+    records: records === null ? null : {
+      tickets: workerPage(tickets, 600, simple, currentLocator('tickets'), ticketHandle),
+      taskReferences: references === null ? null : workerPage(references, 550, simple, currentLocator('taskReferences'), ticketHandle),
+      obligations: workerPage(obligations, 745, simple, currentLocator('decisions'), decisionHandle),
+      contextConclusions: conclusions === null ? null : workerPage(conclusions, 585, simple, currentLocator('decisions'), decisionHandle),
+    },
+  })
+}
+
+function diagnostic(reason: string, captured: boolean): string {
+  const code = /^[a-z][a-z0-9-]{0,63}$/.test(reason) ? reason : 'snapshot-read-failed'
+  return `Instrument state ${captured ? 'stale' : 'unknown'}: ${code}. No current facts are asserted. Prior facts are not current capacity, completion or release proof. Accepted business input is retained; use mattpocock_record read for current authorized details.`
 }
 
 /** A parent consumption seam; it owns neither native admission nor message delivery. */
@@ -458,6 +545,7 @@ export class InstrumentConsumption {
   readonly #commits = new Map<string, Set<Commit>>()
   readonly #overflow = new Map<string, { pending: number }>()
   readonly #cache = new Map<string, Cached>()
+  readonly #flights = new Map<string, { latest: number; active: number }>()
   readonly #cacheMax = 64
   #sequence = 0
   constructor(options: ConsumptionOptions) {
@@ -495,15 +583,14 @@ export class InstrumentConsumption {
   }
   /** Last prepared projection for this identity, including degraded text whose retry is still
    * pending. Fresh is true only for a verified snapshot; degraded text never replays as current. */
-  prepared(identity: ConsumptionIdentity): { readonly text: string; readonly fresh: boolean } | null {
+  prepared(identity: ConsumptionIdentity): { readonly text: string; readonly fresh: boolean; readonly failed: boolean } | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
-    return cached === undefined ? null : { text: cached.text, fresh: cached.valid }
+    return cached === undefined ? null : { text: cached.text, fresh: cached.valid, failed: cached.failed }
   }
-  /** The last successfully captured text marked stale for `reason`, or null when nothing was
-   * captured. Used when the caller cannot even resolve its identity but is already retained. */
+  /** A stale notice for this exact identity, or null when no snapshot was captured. */
   degraded(identity: ConsumptionIdentity, reason: string): string | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
-    return cached === undefined || cached.verified === null ? null : stale(cached.verified, reason)
+    return cached?.captured === true ? diagnostic(reason, true) : null
   }
   cachedText(identity: ConsumptionIdentity): string | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
@@ -514,6 +601,9 @@ export class InstrumentConsumption {
     const identity = checkedIdentity(input)
     const key = cacheKey(identity)
     const sequence = ++this.#sequence
+    const flight = this.#flights.get(key) ?? { latest: sequence, active: 0 }
+    flight.latest = sequence; flight.active++
+    this.#flights.set(key, flight)
     // Freeze a frontier once. New commits, other instances and child lifetimes are not awaited.
     const frontier = [...(this.#commits.get(identity.instrumentInstanceId) ?? [])]
     const overflow = this.#overflow.has(identity.instrumentInstanceId)
@@ -543,39 +633,40 @@ export class InstrumentConsumption {
       const snapshot = await Promise.race([read(), stopped])
       signal?.throwIfAborted()
       const previous = this.#cache.get(key)
-      if (previous && sequence < previous.sequence) throw new ConsumptionFailure('superseded-read')
+      if (sequence !== flight.latest) throw new ConsumptionFailure('superseded-read')
       // The projection is built here with fixed key order and deterministic row sorting, so a plain
       // stringify is a stable fingerprint; the previous canonical (recursively sorted) walk cost
       // several milliseconds per assembly pass for the same bytes.
-      const currentFacts = JSON.stringify(facts(snapshot))
-      const text = protocol(snapshot) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
-        + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + currentFacts
+      // Verified non-owner sessions never render coordinator text, even if both ledgers are absent.
+      const text = identity.sessionId !== identity.ownerSessionId ? workerText(snapshot)
+        : protocol(snapshot) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
+          + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + JSON.stringify(facts(snapshot))
       // Notices such as pending release can change without changing the facts JSON. Compare
       // the complete representation so adding or clearing an obligation is never consumed.
       const changed = !previous?.valid || previous.text !== text
       const unhealthy = snapshot.health.some(row => ['stale', 'unknown', 'unavailable', 'error', 'failed'].includes(row.status))
       // A late older read cannot regress a newer projection/cache. Unknown details are
       // still returned, but a degraded snapshot cannot be replayed as fresh context.
-      if (!previous || sequence >= previous.sequence) this.#store(key, { text, verified: text, valid: !unhealthy, sequence })
+      this.#store(key, { text, captured: true, valid: !unhealthy, failed: false })
       return { text: changed ? text : null, snapshot, freshness: unhealthy ? 'stale' : 'current', ...(unhealthy ? { reason: 'snapshot-health-degraded' } : {}) }
     } catch (error) {
       signal?.throwIfAborted() // exact caller reason; never convert cancellation into a diagnostic
+      if (sequence !== flight.latest) return { text: diagnostic('superseded-read', false), freshness: 'unavailable', reason: 'superseded-read' }
       const reason = error instanceof ConsumptionFailure ? error.reason : 'snapshot-read-failed'
-      const previous = this.#cache.get(key)
-      const latest = previous !== undefined && sequence >= previous.sequence
-      // A failed refresh must not blank the instrument: the last verified snapshot is re-offered
-      // as explicitly stale text. It is never published as fresh, and the entry is invalidated,
-      // so the retry still takes the full read once the gate window opens.
-      const text = latest && previous.verified !== null ? stale(previous.verified, reason) : diagnostic(identity, reason)
-      if (latest) this.#store(key, { ...previous, text, valid: false, sequence })
+      const captured = this.#cache.get(key)?.captured === true
+      // A short diagnostic replaces the prior body. Never duplicate old facts, and invalidate
+      // the entry so a successful retry can re-establish the current baseline.
+      const text = diagnostic(reason, captured)
+      this.#store(key, { text, captured, valid: false, failed: true })
       if (reason === 'durability-commit-failed') {
         const commits = this.#commits.get(identity.instrumentInstanceId)
         for (const commit of frontier) if (commit.failed) commits?.delete(commit)
         if (commits?.size === 0) this.#commits.delete(identity.instrumentInstanceId)
       }
       if (overflow && this.#overflow.get(identity.instrumentInstanceId)?.pending === 0) this.#overflow.delete(identity.instrumentInstanceId)
-      return { text, freshness: latest && previous.verified !== null ? 'stale' : 'unavailable', reason }
+      return { text, freshness: captured ? 'stale' : 'unavailable', reason }
     } finally {
+      if (--flight.active === 0) this.#flights.delete(key)
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
     }

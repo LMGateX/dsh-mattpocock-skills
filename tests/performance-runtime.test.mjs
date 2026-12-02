@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fixture, core, caller, signal, policy } from './fixtures/runtime-host.mjs'
 
-async function seeded(t) {
+async function seeded(t, { worker = false } = {}) {
   const f = await fixture(t, { known: true, initialPolicy: policy() })
   await new Promise(resolve => setImmediate(resolve))
   const controls = new core.WorkspaceControls(f.controlsStorage, f.ports.authority)
@@ -13,6 +13,9 @@ async function seeded(t) {
     { revision: 2, recordedAt: 20, author, command: { action: 'put-decision', operationId: 'D1', expectedRevision: 1, workflowId: 'flow', decisionId: 'D', references: ['ref-1'], value: { question: 'Pending obligation', status: 'open', pending: true } } },
     { revision: 3, recordedAt: 30, author, command: { action: 'put-decision', operationId: 'D2', expectedRevision: 2, workflowId: 'flow', decisionId: 'D', references: ['ref-2'], value: { question: 'Current obligation', status: 'open', pending: true } } },
   ]
+  if (worker) for (const localTicketId of ['A', 'B']) events.push({ revision: events.length + 1, recordedAt: 40, author,
+    command: { action: 'put-ticket', operationId: 'worker-' + localTicketId, expectedRevision: events.length, workflowId: 'flow', localTicketId,
+      value: { title: 'Worker ticket ' + localTicketId, statuses: {} } } })
   for (let revision = 1; revision <= events.length; revision++) assert(await f.instrumentStorage.compareAndSwap(instance.instrumentInstanceId, revision - 1, { schemaVersion: 1, ...instance, revision, events: events.slice(0, revision) }))
   return Object.assign(f, { instance })
 }
@@ -41,8 +44,8 @@ test('current consumption catches up cold history once, then rebuilds without fu
 })
 
 test('alternating unchanged owner and assigned consumers retain their bounded successful capture versions', async t => {
-  const f = await seeded(t)
-  await f.assign('old-child', 'flow', [])
+  const f = await seeded(t, { worker: true })
+  await f.assign('old-child', 'flow', ['A'])
   const reads = countFullReads(t)
   await f.runtime.preStep(caller('root'), signal(), [], 'owner-cold')
   await f.runtime.preStep(caller('old-child'), signal(), [], 'child-cold')
@@ -53,12 +56,19 @@ test('alternating unchanged owner and assigned consumers retain their bounded su
     assert.match(text(owner), /Current obligation/)
     await f.runtime.serializePolicyPermission(async () => {})
     const child = await f.runtime.preStep(caller('old-child'), signal(), [], 'child-hot-' + step)
+    assert.match(text(child), /Worker ticket A/)
     assert.doesNotMatch(text(child), /Current obligation/, 'assigned child cannot inherit owner-only obligations')
   }
   assert.equal(reads(), 2, 'switching consumers must not forget previously captured unchanged scopes')
   await f.assign('old-child', null, [])
-  await f.runtime.preStep(caller('old-child'), signal(), [], 'child-revoked')
-  assert.equal(reads(), 3, 'changed assignment scope must recheck and capture its own current version')
+  assert.deepEqual(await f.runtime.preStep(caller('old-child'), signal(), [], 'child-revoked'), [])
+  assert.equal(reads(), 2, 'a revoked worker scope stays silent without capturing another full source version')
+  await f.assign('old-child', 'flow', ['B'])
+  const beforeReassignedStep = reads() // explicit assign already verifies its registered handle
+  const reassigned = text(await f.runtime.preStep(caller('old-child'), signal(), [], 'child-reassigned'))
+  assert.match(reassigned, /Worker ticket B/)
+  assert.doesNotMatch(reassigned, /Worker ticket A/)
+  assert.equal(reads(), beforeReassignedStep + 1, 'a newly eligible scope rechecks and captures its own current version')
 })
 
 test('failed cold capture does not advance its mark and retries inside the freshness window', async t => {
@@ -111,8 +121,8 @@ test('a transient history store opening failure is retried rather than retained 
 })
 
 test('concurrent consumers recover from one failed open without discarding the successor handle', async t => {
-  const f = await seeded(t)
-  await f.assign('old-child', 'flow', [])
+  const f = await seeded(t, { worker: true })
+  await f.assign('old-child', 'flow', ['A'])
   const open = f.ports.openUnitStorage.bind(f.ports), entered = Promise.withResolvers(), release = Promise.withResolvers()
   let attempts = 0
   f.ports.openUnitStorage = async (name, parse) => {
@@ -126,6 +136,7 @@ test('concurrent consumers recover from one failed open without discarding the s
   release.reject(new Error('isolated concurrent open fault'))
   const [failed, recovered] = await Promise.all([first, second])
   assert.match(text(failed), /isolated concurrent open fault/)
+  assert.match(text(recovered), /Worker ticket A/)
   assert.doesNotMatch(text(recovered), /isolated concurrent open fault/)
   assert.equal(attempts, 2, 'FIFO successor opens a fresh handle after the first rejection')
   await f.runtime.serializePolicyPermission(async () => {})
