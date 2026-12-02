@@ -30,12 +30,12 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import { z } from 'zod'
-import { createModelTools, sourceKey } from './model-tools.js'
+import { createModelTools, modelAdapterError, sourceKey } from './model-tools.js'
 import { isWorktreeCreationTool } from './runtime.js'
 import { modelToolDescription } from './model-tool-contract.js'
 import { isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay } from './silent-replay.js'
 import { projectSilentCompactionInput } from './silent-compaction.js'
-import { ModelOutputError, previewText } from './controls/model-output.js'
+import { previewText } from './controls/model-output.js'
 import { createDomainControlsStorage } from './controls/storage.js'
 import type { ControlsStorage } from './controls/storage.js'
 import { parseControlsDocument } from './controls/state.js'
@@ -50,7 +50,7 @@ import { INITIAL_SUPERVISION_CONFIG, parseSupervisionConfigDocument, parseSuperv
 import type { SupervisionConfigIntent, SupervisionConfigSnapshot } from './controls/supervision-config.js'
 import { SupervisionLedger } from './controls/supervision-ledger.js'
 import type { SupervisionTicketRef } from './controls/supervision-ledger.js'
-import { decideSupervisionTrigger, deterministicReview, initialSupervisionDocument, makeSupervisionEpisode, parseSupervisionDocument, supervisionAgentText, withSupervisionEpisode } from './controls/supervision-audit.js'
+import { decideSupervisionTrigger, deterministicReview, hasSupervisionSupportSurge, initialSupervisionDocument, makeSupervisionEpisode, parseSupervisionDocument, supervisionAgentText, withSupervisionEpisode } from './controls/supervision-audit.js'
 import type { SupervisionDocument, SupervisionEpisode, SupervisionReview } from './controls/supervision-audit.js'
 import { createDomainWindowStorage, parseWindowDocument, parseTicketWindowCommand } from './controls/windows.js'
 import type { NativeRunningDepth, NativeSubagentActivity, WindowStorage, TicketWindowCommand } from './controls/windows.js'
@@ -1359,8 +1359,17 @@ export type HostEvent = (
   | { readonly kind: 'native-stop'; readonly ownerSessionId: string; readonly item: NativeSubagentStop; readonly nativeAdmission?: NativeStopAdmission }
 ) & { readonly actualAgent?: Agent }
 
+export interface SupervisionFacts {
+  readonly instance: RuntimeSnapshot['instance']
+  readonly policy: RuntimeSnapshot['policy']
+  readonly assignment?: RuntimeSnapshot['assignment']
+  /** Current authorized legacy tickets only; null means the source was unavailable. */
+  readonly ticketModes: readonly { readonly workflowId: string; readonly localTicketId: string; readonly suspicionMode?: 'auto' | 'off' }[] | null
+}
+
 /** The core is supplied by the package composition, not fabricated by this adapter. */
 export interface RuntimeFacade {
+  readSupervisionFacts?(caller: HostCaller, sessionId: string, includeTicketModes: boolean, signal: AbortSignal): Promise<SupervisionFacts>
   /** Plugin-only read permit: callback must perform only model reads. Holds permission ordering through encoding. */
   withModelRead?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, effect: () => Promise<T>): Promise<T>
   /** Small model-only side-effect diagnostics attached by result identity; Remote results stay complete and unchanged. */
@@ -2385,18 +2394,22 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     } catch { /* Unsupported optional namespace is observable as unavailable; base remains usable. */ }
     // Model tools always address the actual caller's session, never a supplied principal.
     const model = createModelTools(active)
-    const boundedError = (error: unknown): Error => {
-      if (error instanceof ControlsError) return new ControlsError(error.code, previewText(error.message, 768).text)
-      const value = error as { readonly code?: unknown; readonly message?: unknown; readonly reason?: unknown } | null
-      return new ModelOutputError(typeof value?.code === 'string' ? previewText(value.code, 128).text : 'plugin-error', previewText(typeof value?.message === 'string' ? value.message : 'Plugin operation failed; source outcome may be unknown', 768).text, typeof value?.reason === 'string' ? previewText(value.reason, 128).text : undefined)
+    // Readable input diagnostics produced from the tool's own parser (not a backend exception).
+    class RequestError extends ControlsError { constructor(message: string) { super('invalid-input', previewText(message, 768).text) } }
+    const boundedError = (error: unknown): Error => error instanceof RequestError ? error : modelAdapterError(error)
+    const toolInput = <T,>(parse: () => T): T => {
+      try { return parse() }
+      catch (error) { if (error instanceof ControlsError) throw new RequestError(error.message); throw error }
     }
+    const toolRecord: typeof record = (value, where, keys) => toolInput(() => record(value, where, keys))
     const tool = (name: string, description: string, action: (raw: Record<string, unknown>, caller: HostCaller, exec: ToolRunContext) => Promise<unknown>) => {
       disposers.push(registerCollaborationTool(defineTool({ name, description: modelToolDescription(name, description), parameters: { request: { type: 'json', required: true } },
         output: { schema: { type: 'json' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         async execute(args, exec) {
+          const signal = AbortSignal.any([exec.signal, lifetime.signal])
           try {
-            exec.signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = record(args, 'tool arguments', ['request']), raw = record(envelope.request, 'request')
-            const controlled: ToolRunContext = { ...exec, signal: AbortSignal.any([exec.signal, lifetime.signal]), concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
+            signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request')
+            const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
             return parseHostJson(JSON.parse(JSON.stringify(await track(async () => {
               if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
               const who = await model.identity(caller, controlled.signal)
@@ -2405,26 +2418,27 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
               try { return model.finish(await model.project(name, who, raw, result, controlled.signal), name, raw) }
               catch (error) { controlled.signal.throwIfAborted(); return model.finish(model.projectionFailure(name, who, raw, result, error), name, raw) }
             }))))
-          } catch (error) { exec.signal.throwIfAborted(); throw boundedError(error) }
+          } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
         },
       })))
     }
     tool('mattpocock_controls', 'Read saved workspace controls or save an explicitly delegated policy change. Extra keys are rejected and the error lists the accepted keys.', async (raw, caller, exec) => {
-      if (raw.action === 'read') { record(raw, 'policy read', ['action', 'query']); await ports.authority.authorizePolicy(caller.principalId, 'read'); return active.readPolicy(caller, exec.signal) }
-      record(raw, 'policy save', ['action', 'intent', 'expectedRevision']); if (raw.action !== 'save') throw new ControlsError('invalid-input', 'read/save action required')
+      if (raw.action === 'read') { toolRecord(raw, 'policy read', ['action', 'query']); await ports.authority.authorizePolicy(caller.principalId, 'read'); return active.readPolicy(caller, exec.signal) }
+      toolRecord(raw, 'policy save', ['action', 'intent', 'expectedRevision']); if (raw.action !== 'save') throw new RequestError('read/save action required')
       await ports.authority.authorizePolicy(caller.principalId, 'write')
-      const saved = await active.savePolicy(caller, parsePolicyIntent(raw.intent), revision(raw.expectedRevision, 'expectedRevision'), exec.signal)
+      const intent = toolInput(() => parsePolicyIntent(raw.intent)), expected = toolInput(() => revision(raw.expectedRevision, 'expectedRevision'))
+      const saved = await active.savePolicy(caller, intent, expected, exec.signal)
       onPolicyChanged(); return saved
     })
     tool('mattpocock_record', "Read the session instrument; write authored task references or genuine user decisions. Business facts stay in the agreed tracker/document, not duplicate tickets. local-current certifies only local state; references are unverified author reports, with no source fetch. Require capabilities.taskReferences=true (absent means unsupported); prefer references for T/assignment/decision links, never fake tickets. Legacy tickets remain readable. New decisions: genuine unresolved user questions only, pending=true and addressee.kind=user; implementation/research/completion belong in existing spec/ADR/task records, not self-question/answer entries. Record a real reply and source on the same decisionId; authenticated author stays agent. Partial/skipped/cancelled/silent replies are not approval; pending=false requires explicit real resolution. Preserve existing awaitingImplementation=true on answers; never default new await=true. Await counts are raw compatibility markers, not unfinished-task totals: review task evidence, append notes to context, preserve answer/task/source pointers; handoff is not completion, never auto-clear flags. Legacy agent/unspecified/missing-addressee updates remain legal; OFF allows old-record closeout, no new records. Recommendation support requires capabilities.decisionRecommendationAdoption=true and current active owner authorization. First put a genuine pending user question with recommendation exactly equal to a unique options.key. Candidate is not adopted: explicitly adopt on the SAME decisionId using exact returned candidate fields and current businessRevision (not decisionRevision) as expectedRevision. Only successful adopted receipt records selection; do not reconfirm the same authorized path. Path selection grants no operation permissions or external inputs: a maintainer-provided read-only runtime still requires qualified input, not installation/download/SDK changes. Higher-priority personal-confirmation requirements prevail. If support is missing, unknown or not eligible, use the ordinary user-question flow. On conflict, expiry, withdrawal or an earlier human answer, reread current state; never blindly replay authorization. Prior authorization is not a fresh user reply or completion proof; preserve result, references, await flags and task constraints. Never self-enable or renew the owner policy.", async (raw, caller, exec) => {
       await ports.authorizeCaller(caller, caller.sessionId!)
-      if (raw.action === 'read') { record(raw, 'instrument read', ['action', 'query']); return model.current(caller, raw.query, exec.signal) }
+      if (raw.action === 'read') { toolRecord(raw, 'instrument read', ['action', 'query']); return model.current(caller, raw.query, exec.signal) }
       if (raw.action === 'detail') return model.detail(caller, raw, exec.signal)
-      record(raw, 'instrument apply', ['action', 'command']); if (raw.action !== 'apply') throw new ControlsError('invalid-input', 'read/apply/detail action required')
-      return active.applyInstrument(caller, caller.sessionId!, parseInstrumentCommand(raw.command), exec.signal)
+      toolRecord(raw, 'instrument apply', ['action', 'command']); if (raw.action !== 'apply') throw new RequestError('read/apply/detail action required')
+      return active.applyInstrument(caller, caller.sessionId!, toolInput(() => parseInstrumentCommand(raw.command)), exec.signal)
     })
     tool('mattpocock_window', "Explicitly reserve/release/reacquire local taskReferences or legacy ticket handles in one workflow, not duplicate business lifecycles (empty workflow axes allowed). Reserve/reacquire fail closed on unreadable handles. Release explicitly when leaving the advancement set under task agreements; it is not source completion and needs no source/local-ticket read. OFF permits authorized existing release only. Never auto-release on child end, source closure or hiding; legacy terminal pending-release is an authored hint.", async (raw, caller, exec) => {
-      await ports.authorizeCaller(caller, caller.sessionId!); return active.applyTicketWindow(caller, caller.sessionId!, parseTicketWindowCommand(raw), exec.signal)
+      await ports.authorizeCaller(caller, caller.sessionId!); return active.applyTicketWindow(caller, caller.sessionId!, toolInput(() => parseTicketWindowCommand(raw)), exec.signal)
     })
     if (active.historyAction) tool('mattpocock_history', "Read retained instrument history separately from current context. Paging summaries are not full detail. Explicit source cleanup preserving current state differs from derived-copy cleanup; neither deletes Git worktrees or native conversation history.", async (raw, caller, exec) => {
       const keys: Record<string, readonly string[]> = {
@@ -2434,33 +2448,33 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         'purge-source': ['action','domain','request'], 'compact-source': ['action','domain','request'],
       }
       const allowed = typeof raw.action === 'string' && Object.hasOwn(keys, raw.action) ? keys[raw.action] : undefined
-      if (!allowed) throw new ControlsError('invalid-input', 'action required; accepted actions: query, detail, set-context, purge, compact, purge-source, compact-source')
-      record(raw, 'history request', allowed)
+      if (!allowed) throw new RequestError('action required; accepted actions: query, detail, set-context, purge, compact, purge-source, compact-source')
+      toolRecord(raw, 'history request', allowed)
       await ports.authorizeCaller(caller, caller.sessionId!)
       return active.historyAction!(caller, caller.sessionId!, parseHostJson(raw), exec.signal,
         raw.action === 'query' || raw.action === 'detail' ? (identity, result, sources) => model.history(identity, raw, result, sources, exec.signal) : undefined)
     })
     if (active.worktreeAction) tool('mattpocock_worktree', "Record worktree relationships and authored handling of native observations; action stays at request top level. Distinguish authored marks, native binding facts, native creation observations (enter_worktree only when it creates a tree; historical create_worktree), verified Git identity and creator activity, and read-time nativeChildren observed from creator identity; only lane is inferred from assignment/binding: never a strong binding or directory-use claim. Child header cwd is a source value, not actual initial/current directory proof. Use host enter_worktree/exit_worktree when available; use host Git for merge/delete, not this instrument. Exiting does not prove that a tree was deleted.", async (raw, caller, exec) => {
       const action = raw.action
-      if (action === 'read') { record(raw, 'worktree read', ['action', 'query']); return model.worktrees(caller, raw.query, exec.signal) }
-      else if (action === 'update') record(raw, 'worktree update', ['action', 'command'])
-      else if (action === 'update-observation') record(raw, 'worktree observation update', ['action', 'command'])
-      else if (action === 'reconcile') record(raw, 'worktree reconcile', ['action', 'operationId'])
+      if (action === 'read') { toolRecord(raw, 'worktree read', ['action', 'query']); return model.worktrees(caller, raw.query, exec.signal) }
+      else if (action === 'update') toolRecord(raw, 'worktree update', ['action', 'command'])
+      else if (action === 'update-observation') toolRecord(raw, 'worktree observation update', ['action', 'command'])
+      else if (action === 'reconcile') toolRecord(raw, 'worktree reconcile', ['action', 'operationId'])
       else {
         const keys = JSON.stringify(Object.keys(raw).sort())
         const received = typeof action === 'string' ? `action=${JSON.stringify(action)}` : action === undefined ? 'no action' : `action=<${typeof action}>`
-        throw new ControlsError('invalid-input', `worktree action required: received ${received} with request keys ${keys}; expected one of {"action":"read"} | {"action":"update","command":{...}} | {"action":"update-observation","command":{...}} | {"action":"reconcile","operationId":"existing-delegation-operation-id"}`)
+        throw new RequestError(`worktree action required: received ${received} with request keys ${keys}; expected one of {"action":"read"} | {"action":"update","command":{...}} | {"action":"update-observation","command":{...}} | {"action":"reconcile","operationId":"existing-delegation-operation-id"}`)
       }
       await ports.authorizeCaller(caller, caller.sessionId!); return active.worktreeAction!(caller, caller.sessionId!, parseHostJson(raw), exec.signal)
     })
     tool('mattpocock_resource', "Read one recorded resource: Git identity, retention and retirement facts. Use host worktree tools or Git for checkouts/branches and mattpocock_worktree for lane relationships.", async (raw, caller, exec) => {
       await ports.authorizeCaller(caller, caller.sessionId!)
-      const parsed = parseResourceAction(raw)
+      const parsed = toolInput(() => parseResourceAction(raw))
       if (parsed.action !== 'read') throw new ControlsError('feature-disabled', 'this tool only reads recorded resources; pass {action:"read", resourceId}. Creating, borrowing and retiring trees is Git work you do with the host tools.')
       return active.resourceAction(caller, caller.sessionId!, parsed, exec.signal)
     })
     if (options.delegate === true && active.delegate) tool('mattpocock_delegate', 'Opt-in creation of a continuable spawn/fork child with durable intent, idempotency and a pre-creation scope check. Ordinary lanes should use native subagent/subagent_fork and mattpocock_assign instead. On DSH 0.2.3 the explicit worktree argument is unsupported: the header records the original project, not the effective checkout. Use native enter_worktree (when available), subagent/subagent_fork and mattpocock_assign; no strong binding is inferred. Native acceptance of the creation is not a completed binding or assignment; report those effects separately. Omitting worktree records only the inherited intent, not a claim that the lane owns a dedicated tree. Retrying the same operationId never creates a second child; use a new operationId when you want another one. When workflowId is given, ticketIds must name at least one ticket already recorded in this instrument; omit workflowId entirely for a ticketless research lane. If creation was accepted or its metadata is uncertain, use that existing child and verify the binding; never create it again. If assignment was not granted, grant it explicitly to the same child with mattpocock_assign. If recording is reported unknown or failed, read the binding with mattpocock_worktree before retrying.', async (raw, caller, exec) => {
-      record(raw, 'delegation request', ['description', 'prompt', 'provider', 'worktree', 'operationId', 'workflowId', 'ticketIds'])
+      toolRecord(raw, 'delegation request', ['description', 'prompt', 'provider', 'worktree', 'operationId', 'workflowId', 'ticketIds'])
       await ports.authorizeCaller(caller, caller.sessionId!); return active.delegate!(caller, parseHostJson(raw), exec)
     })
     if (active.assign) tool('mattpocock_assign', "Assign instrument access only to your actual direct child in the same instance. Handles must name existing taskReferences/legacy tickets, not external URLs or tracker claims; unreadable handles fail closed. Effective scope is the intersection of raw grants along the actual current parent chain: ancestor narrowing hides old scope immediately; restoration may reactivate an original raw grant. Never self-grant policy access.", async (raw, caller, exec) => {
@@ -2468,32 +2482,23 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     })
     const supervisionStores = new Map<string, Promise<VersionedStorage<SupervisionDocument>>>()
     const nextSupervisionCheck = new Map<string, number>()
-    const assignmentCache = new Map<string, readonly SupervisionTicketRef[]>()
-    const assignmentAttempts = new Set<string>()
-    const rememberAssignment = (owner: string, session: string, assignment: RuntimeSnapshot['assignment']): readonly SupervisionTicketRef[] => {
+    let assignmentCache = new WeakMap<Agent, readonly SupervisionTicketRef[]>()
+    const assignmentAttempts = new WeakSet<Agent>()
+    const rememberAssignment = (agent: Agent, assignment: RuntimeSnapshot['assignment']): void => {
       const refs = assignment === undefined ? [] : assignment.ticketIds.map(ticketId => Object.freeze({ workflowId: assignment.workflowId, ticketId }))
-      assignmentCache.set(session, refs)
-      supervisionLedger.tagSession(owner, session, refs)
-      return refs
+      // A newly observed assignment is not evidence for any earlier unassigned write.
+      assignmentCache.set(agent, refs)
     }
-    const assignmentFromArguments = (argumentsValue: unknown): { readonly sessionId: string; readonly refs: readonly SupervisionTicketRef[] } | undefined => {
-      if (argumentsValue === null || typeof argumentsValue !== 'object' || Array.isArray(argumentsValue)) return undefined
-      const outer = argumentsValue as Record<string, unknown>, request = outer.request !== null && typeof outer.request === 'object' && !Array.isArray(outer.request) ? outer.request as Record<string, unknown> : outer
-      if (typeof request.sessionId !== 'string' || request.sessionId.length === 0) return undefined
-      const workflowId = request.workflowId === null || request.workflowId === undefined ? null : (typeof request.workflowId === 'string' ? request.workflowId : undefined)
-      const ticketIds = request.ticketIds === undefined ? [] : (Array.isArray(request.ticketIds) && request.ticketIds.every(ticket => typeof ticket === 'string') ? request.ticketIds as string[] : undefined)
-      if (workflowId === undefined || ticketIds === undefined) return undefined
-      return { sessionId: request.sessionId, refs: ticketIds.map(ticketId => Object.freeze({ workflowId, ticketId })) }
-    }
-    const resolveAssignment = (owner: string, agent: Agent, signal: AbortSignal): void => {
-      const session = agent.id
-      if (assignmentCache.has(session) || assignmentAttempts.has(session)) return
-      assignmentAttempts.add(session)
-      void track(async () => {
-        if (!await collaborationForAgent(agent, signal)) return
-        const view = await active.readSession(agentCaller(ctx, agent), session, signal) as RuntimeSnapshot
-        if (await collaborationForAgent(agent, signal)) rememberAssignment(owner, session, view.assignment)
-      }).catch(error => { assignmentAttempts.delete(session); ctx.logger('mattpocock-controls').warn('supervision assignment read skipped', error) })
+    const readSupervisionFacts = async (agent: Agent, includeTicketModes: boolean, signal: AbortSignal): Promise<SupervisionFacts> => {
+      const caller = agentCaller(ctx, agent)
+      if (active.readSupervisionFacts) return active.readSupervisionFacts(caller, agent.id, includeTicketModes, signal)
+      // Compatibility for existing custom RuntimeFacade providers; the composed Runtime uses the narrow read.
+      const view = await active.readSession(caller, agent.id, signal) as RuntimeSnapshot
+      const assignment = view.assignment
+      const ticketModes = includeTicketModes && assignment !== undefined ? (view.records?.tickets ?? [])
+        .filter(ticket => assignment.ticketIds.includes(ticket.localTicketId) && (assignment.workflowId === null || ticket.workflowId === assignment.workflowId))
+        .map(ticket => ({ workflowId: ticket.workflowId, localTicketId: ticket.localTicketId, ...(ticket.value.suspicionMode === undefined ? {} : { suspicionMode: ticket.value.suspicionMode }) })) : []
+      return { instance: view.instance, policy: view.policy, ...(assignment === undefined ? {} : { assignment }), ticketModes }
     }
     const openSupervisionState = (owner: string): Promise<VersionedStorage<SupervisionDocument>> => {
       let store = supervisionStores.get(owner)
@@ -2533,20 +2538,24 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const enabled = snapshot.defaults.enabled === true || Object.values(snapshot.workspaceOverrides).some(patch => patch.enabled === true)
       ledgerActive = enabled
       nextSupervisionCheck.clear()
-      if (!enabled) { supervisionLedger.clear(); auditToolDispose?.(); auditToolDispose = undefined; return }
+      if (!enabled) {
+        supervisionLedger.clear(); ownerBySession.clear(); assignmentCache = new WeakMap()
+        auditToolDispose?.(); auditToolDispose = undefined; return
+      }
       if (auditToolDispose !== undefined) return
       try {
         auditToolDispose = registerCollaborationTool(defineTool({ name: 'mattpocock_audit', description: modelToolDescription('mattpocock_audit', 'Read the optional delivery-supervision ledger for the authenticated owner session. It never calls a model, mutates tickets, releases T/S or delivers a message. It is registered only while supervision is enabled in configured defaults or a workspace override; per-workspace policy still gates each call.'), parameters: { request: { type: 'json', required: true } },
           output: { schema: { type: 'json' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
           async execute(args, exec) {
+            const signal = AbortSignal.any([exec.signal, lifetime.signal])
             try {
-              exec.signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = record(args, 'tool arguments', ['request']), raw = record(envelope.request, 'request', ['action', 'query'])
-              if (raw.action !== 'read') throw new ControlsError('invalid-input', 'audit action required: {action:"read"}')
-              const controlled: ToolRunContext = { ...exec, signal: AbortSignal.any([exec.signal, lifetime.signal]), concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
+              signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request', ['action', 'query'])
+              if (raw.action !== 'read') throw new RequestError('audit action required: {action:"read"}')
+              const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
               await ports.authorizeCaller(caller, caller.sessionId!)
               if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
               return parseHostJson(JSON.parse(JSON.stringify(await track(async () => model.finish(await model.audit(caller, raw.query, await audit(caller, controlled), controlled.signal), 'mattpocock_audit', raw)))))
-            } catch (error) { exec.signal.throwIfAborted(); throw boundedError(error) }
+            } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
           } }))
         for (const agent of ctx.agents.list()) {
           if (collaborationTools.get('mattpocock_controls', agent) !== undefined) applyToolVisibility(agent, true)
@@ -2567,7 +2576,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const prompt = JSON.stringify({ task: 'delivery-supervision-review', trigger,
         instructions: 'Return one JSON object only with verdict on-track|suspicion|uncertain, severity info|concern|alert, observed (short factual sentence), possibleIssue (short tentative sentence), confidence 0..1. Do not claim certainty and do not issue commands.',
         ticket,
-        tickets: summary.tickets.slice(0, 4),
+        tickets: summary.tickets.slice(0, 4).map(lane => ({ ...lane, productFiles: lane.productFiles.slice(0, 30), supportFiles: lane.supportFiles.slice(0, 30) })),
         evidence: { events: summary.events, productWrites: summary.productWrites, supportWrites: summary.supportWrites,
           productFiles: summary.productFiles.slice(0, 30), supportFiles: summary.supportFiles.slice(0, 30),
           lastProductAt: summary.lastProductAt, noProductHours: summary.noProductHours, supportOnly: summary.supportOnly, rootsConfigured: summary.rootsConfigured } })
@@ -2595,42 +2604,68 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const maybeSupervise = async (ownerSessionId: string, agent: Agent, signal: AbortSignal): Promise<void> => {
       if (!ledgerActive || !await collaborationForAgent(agent, signal)) return
       const now = Date.now()
-      if ((nextSupervisionCheck.get(ownerSessionId) ?? 0) > now) return
+      const due = (nextSupervisionCheck.get(ownerSessionId) ?? 0) <= now
+      if (!due && (assignmentCache.has(agent) || assignmentAttempts.has(agent))) return
       const identity = await ports.authority.resolveSession(ownerSessionId)
       if (identity === undefined || identity.kind !== 'owner') return
-      const settings = resolveSupervisionSettings(supervisionSnapshot, identity.controlWorkspaceId)
+      const config = supervisionSnapshot
+      const settings = resolveSupervisionSettings(config, identity.controlWorkspaceId)
       if (!settings.enabled) return
-      nextSupervisionCheck.set(ownerSessionId, now + Math.max(1, settings.checkIntervalMinutes) * 60_000)
+      const canSupervise = async (subject: Agent) => await collaborationForAgent(subject, signal) && supervisionSnapshot === config
+      // Reserve the check before awaiting its sources. Reuse that read for assignment on a new observer.
+      const checkDue = due && (nextSupervisionCheck.get(ownerSessionId) ?? 0) <= now
+      if (checkDue) nextSupervisionCheck.set(ownerSessionId, now + Math.max(1, settings.checkIntervalMinutes) * 60_000)
+      else if (assignmentCache.has(agent) || assignmentAttempts.has(agent)) return
+      assignmentAttempts.add(agent)
+      const cacheAtRead = assignmentCache
+      let view: SupervisionFacts
+      try {
+        view = await readSupervisionFacts(agent, checkDue, signal)
+        if (view.instance.ownerSessionId !== ownerSessionId || view.instance.controlWorkspaceId !== identity.controlWorkspaceId || !view.policy.extensionEnabled || !view.policy.workspaceEnabled || !await canSupervise(agent)) return
+        if (assignmentCache !== cacheAtRead) return
+        rememberAssignment(agent, view.assignment)
+      } finally { assignmentAttempts.delete(agent) }
+      if (!checkDue) return
       const store = await openSupervisionState(ownerSessionId)
       let raw = await store.read()
       if (raw === undefined) {
-        if (!await collaborationForAgent(agent, signal)) return
-        try { await store.compareAndSwap(0, initialSupervisionDocument(ownerSessionId, identity.controlWorkspaceId, now)) } catch { /* another observer may have initialized it */ }
+        const initialize = async () => {
+          if (!await canSupervise(agent)) return
+          // An absent row has expected revision 0; even the initial durable value must advance it.
+          await store.compareAndSwap(0, { ...initialSupervisionDocument(ownerSessionId, identity.controlWorkspaceId, now), revision: 1 })
+        }
+        if (active.serializePolicyPermission) await active.serializePolicyPermission(initialize)
+        else await initialize()
         raw = await store.read()
       }
       if (raw === undefined) return
       const document = parseSupervisionDocument(raw)
-      const summary = supervisionLedger.summary(ownerSessionId, { deliverableRoots: settings.deliverableRoots, supportRoots: settings.supportRoots, excludeGlobs: settings.excludeGlobs }, now)
-      const view = await active.readSession(agentCaller(ctx, agent), agent.id, signal) as RuntimeSnapshot
-      if (!view.policy.extensionEnabled || !view.policy.workspaceEnabled) return
-      rememberAssignment(ownerSessionId, agent.id, view.assignment)
-      const assignedTickets = view.assignment === undefined ? [] : (view.records?.tickets ?? []).filter(ticket => view.assignment!.ticketIds.includes(ticket.localTicketId) && (view.assignment!.workflowId === null || ticket.workflowId === view.assignment!.workflowId))
-      const markedTicket = assignedTickets.find(ticket => ticket.value.suspicionMode === 'off') ?? assignedTickets[0]
-      const ticketContext = { id: markedTicket?.localTicketId ?? null, research: assignedTickets.some(ticket => ticket.value.suspicionMode === 'off') }
-      const ticketSuspicionMode = ticketContext.research ? 'off' : assignedTickets.find(ticket => ticket.value.suspicionMode === 'auto')?.value.suspicionMode
-      const trigger = decideSupervisionTrigger(document, settings, summary, now, ticketSuspicionMode)
+      if (document.ownerSessionId !== ownerSessionId || document.workspaceId !== identity.controlWorkspaceId || !await canSupervise(agent)) return
+      const roots = { deliverableRoots: settings.deliverableRoots, supportRoots: settings.supportRoots, excludeGlobs: settings.excludeGlobs }
+      const ownerSummary = supervisionLedger.summary(ownerSessionId, roots, now)
+      const assignedTickets = view.ticketModes ?? []
+      const markedTicket = assignedTickets.find(ticket => ticket.suspicionMode === 'off') ?? assignedTickets[0]
+      const ticketContext = { id: markedTicket?.localTicketId ?? view.assignment?.ticketIds[0] ?? null, research: assignedTickets.some(ticket => ticket.suspicionMode === 'off') }
+      const ticketSuspicionMode = ticketContext.research || view.ticketModes === null ? 'off' : markedTicket?.suspicionMode
+      // Do not combine one lane's last product write with another lane's support activity.
+      const evidenceScope = ticketContext.id === null ? (agent.id === ownerSessionId ? { sessionId: agent.id } : undefined)
+        : { workflowId: markedTicket?.workflowId ?? view.assignment?.workflowId ?? null, ticketId: ticketContext.id }
+      const suspicionEvidence = evidenceScope === undefined || view.ticketModes === null || ownerSummary.supportFiles.length < settings.delivery.alertMinSupportFiles
+        ? null : supervisionLedger.summary(ownerSessionId, roots, now, 24, evidenceScope)
+      const trigger = decideSupervisionTrigger(document, settings, ownerSummary, now, ticketSuspicionMode, suspicionEvidence)
       if (trigger === null) return
+      const summary = trigger === 'suspicion' && suspicionEvidence !== null ? suspicionEvidence : ownerSummary
       const reviewed = settings.dryRun ? { review: deterministicReview(trigger, summary), tokens: 0 } : await llmReview(ownerSessionId, settings, trigger, summary, ticketContext, signal)
-      if (reviewed === null || !await collaborationForAgent(agent, signal)) return
+      if (reviewed === null || !await canSupervise(agent) || assignmentCache !== cacheAtRead) return
       const review = reviewed.review
-      const gate = (summary.noProductHours ?? 0) >= settings.delivery.alertMinNoProductHours && summary.supportFiles.length >= settings.delivery.alertMinSupportFiles
+      const gate = suspicionEvidence !== null && hasSupervisionSupportSurge(suspicionEvidence, settings, now)
       const ownerAgent = ctx.agents.get(SessionId(ownerSessionId))
       const delivery = settings.dryRun ? 'none' : review.severity === 'alert' && gate && ownerAgent ? 'card+agent' : review.severity === 'info' ? 'none' : 'card'
       const episode = makeSupervisionEpisode({ document, trigger, review, summary, now, delivery, ticketId: ticketContext.id, research: ticketContext.research })
       const commit = async () => {
-        if (!await collaborationForAgent(agent, signal)) return
+        if (!await canSupervise(agent) || assignmentCache !== cacheAtRead) return
         if (!await store.compareAndSwap(document.revision, withSupervisionEpisode(document, episode, settings, now, reviewed.tokens))) return
-        if (delivery === 'card+agent' && ownerAgent && await collaborationForAgent(ownerAgent, signal)) {
+        if (delivery === 'card+agent' && ownerAgent && await canSupervise(ownerAgent)) {
           try { ownerAgent.inject(makeSupervisionNotice(episode)) } catch (error) { ctx.logger('mattpocock-controls').warn('supervision notice injection failed', error) }
         }
       }
@@ -2776,11 +2811,12 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         if (!await collaborationForAgent(agent, exec.signal)) return decision
         const owner = await ownerOf(agent.id)
         if (owner !== undefined) {
-          const assigned = exec.name === 'mattpocock_assign' ? assignmentFromArguments(exec.arguments) : undefined
-          if (assigned !== undefined) { assignmentCache.set(assigned.sessionId, assigned.refs); supervisionLedger.tagSession(owner, assigned.sessionId, assigned.refs) }
-          const tickets = assignmentCache.get(agent.id) ?? []
-          supervisionLedger.record({ ownerSessionId: owner, sessionId: agent.id, callId: exec.callId, rootCallId: exec.rootCallId, tool: exec.name, arguments: exec.arguments, tickets })
-          if (!assignmentCache.has(agent.id)) resolveAssignment(owner, agent, AbortSignal.any([exec.signal, lifetime.signal]))
+          const succeeded = !result.isError && decision.kind === 'accept'
+          // Raw command arguments are intent, not proof of an effective grant. A confirmed
+          // assignment can narrow descendants too; refresh on subsequent activity instead.
+          if (succeeded && exec.name === 'mattpocock_assign' && jsonRecord(result.value)?.assignment === 'granted') assignmentCache = new WeakMap()
+          const tickets = assignmentCache.get(agent) ?? []
+          supervisionLedger.record({ ownerSessionId: owner, sessionId: agent.id, callId: exec.callId, rootCallId: exec.rootCallId, tool: exec.name, arguments: exec.arguments, succeeded, tickets })
           void track(() => maybeSupervise(owner, agent, AbortSignal.any([exec.signal, lifetime.signal]))).catch(error => ctx.logger('mattpocock-controls').warn('supervision audit skipped', error))
         }
       } catch (error) {

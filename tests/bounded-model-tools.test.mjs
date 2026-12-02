@@ -367,7 +367,7 @@ test('all seven tools plus optional delegate and standalone audit bound direct a
   assert.deepEqual(await content(f,direct.get('mattpocock_resource').detail.locator),resource)
   assert.equal(direct.get('mattpocock_audit').coverage.persistence,'mixed')
   assert.deepEqual(direct.get('mattpocock_audit').coverage.summary,{persistence:'memory-only',status:'current'})
-  assert.deepEqual(direct.get('mattpocock_audit').coverage.episodes,{persistence:'durable',status:'not-recorded',retained:null})
+  assert.deepEqual(direct.get('mattpocock_audit').coverage.episodes,{persistence:'durable',status:'current',retained:0})
   const observed=new Map()
   let outerToken,rootCall
   f.ctx.on('tools/post-execute',async(exec,result,next)=>{if(requests.some(([name])=>name===exec.name)&&exec.parent!==undefined)observed.set(exec.name,{parent:exec.parent,rootCallId:exec.rootCallId});return next()})
@@ -465,7 +465,8 @@ test('a history capture failure is associated with the committed receipt even if
   assert.equal(first.appliedRevision,1)
   assert.equal(first.businessRevision,1)
   assert.equal(first.historyCapture.status,'failed')
-  assert.match(first.historyCapture.diagnostic,/injected history capture failure/)
+  assert.equal(first.historyCapture.diagnostic,'history-capture-unavailable')
+  assert.doesNotMatch(JSON.stringify(first),/injected history capture failure/)
   const replay=value(await f.execute('mattpocock_record',{request}))
   assert.equal(replay.replayed,true)
   assert.equal(replay.appliedRevision,1)

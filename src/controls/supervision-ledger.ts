@@ -19,6 +19,7 @@ interface OwnerLedger {
   readonly sessions: Set<string>
   readonly seen: Set<string>
   dropped: number
+  latestDroppedWriteAt: number | null
 }
 
 export interface SupervisionLedgerRoots {
@@ -37,6 +38,8 @@ export interface SupervisionLedgerSummary {
   readonly otherWrites: number
   readonly productFiles: readonly string[]
   readonly supportFiles: readonly string[]
+  /** Distinct support writes newer than the last proved product write; null when that gap is unknown. */
+  readonly supportFilesAfterProduct: number | null
   readonly lastProductAt: string | null
   readonly noProductHours: number | null
   readonly supportOnly: boolean
@@ -109,7 +112,7 @@ export class SupervisionLedger {
   private readonly owners = new Map<string, OwnerLedger>()
 
   record(input: { readonly ownerSessionId: string; readonly sessionId: string; readonly callId: string; readonly rootCallId?: string | null
-    readonly tool: string; readonly at?: number; readonly arguments: unknown; readonly tickets?: readonly SupervisionTicketRef[] }): void {
+    readonly tool: string; readonly at?: number; readonly arguments: unknown; readonly succeeded?: boolean; readonly tickets?: readonly SupervisionTicketRef[] }): void {
     const owner = this.owner(input.ownerSessionId)
     const paths = new Set<string>()
     collectPaths(input.arguments, '', 0, paths)
@@ -124,59 +127,70 @@ export class SupervisionLedger {
         if (oldest !== undefined) owner.seen.delete(oldest)
       }
       owner.events.push(Object.freeze({ at: input.at ?? Date.now(), sessionId: input.sessionId, callId: input.callId,
-        rootCallId: input.rootCallId ?? null, tool: input.tool, path, write: op.write, read: op.read,
+        rootCallId: input.rootCallId ?? null, tool: input.tool, path, write: op.write && input.succeeded !== false, read: op.read,
         ...(input.tickets === undefined || input.tickets.length === 0 ? {} : { tickets: Object.freeze(input.tickets.map(row => Object.freeze({ ...row }))) }) }))
       owner.sessions.add(input.sessionId)
     }
-    while (owner.events.length > MAX_EVENTS_PER_OWNER) { owner.events.shift(); owner.dropped += 1 }
+    while (owner.events.length > MAX_EVENTS_PER_OWNER) {
+      const dropped = owner.events.shift()!
+      if (dropped.write) owner.latestDroppedWriteAt = Math.max(owner.latestDroppedWriteAt ?? dropped.at, dropped.at)
+      owner.dropped += 1
+    }
   }
 
-  summary(ownerSessionId: string, roots: SupervisionLedgerRoots, now = Date.now(), windowHours = 24): SupervisionLedgerSummary {
+  summary(ownerSessionId: string, roots: SupervisionLedgerRoots, now = Date.now(), windowHours = 24, scope?: SupervisionTicketRef | { readonly sessionId: string }): SupervisionLedgerSummary {
     const owner = this.owners.get(ownerSessionId)
     const cutoff = now - windowHours * 60 * 60 * 1000
-    const events = (owner?.events ?? []).filter(event => event.at >= cutoff)
-    const productFiles = new Set<string>(), supportFiles = new Set<string>()
-    let productWrites = 0, supportWrites = 0, otherWrites = 0, lastProductAt = 0, unattributedWrites = 0
-    const recent: SupervisionLedgerEvent[] = []
-    interface TicketAccumulator { workflowId: string | null; ticketId: string; productWrites: number; supportWrites: number; otherWrites: number; productFiles: Set<string>; supportFiles: Set<string>; lastProductAt: number; lastActivityAt: number }
+    const events = (owner?.events ?? []).filter(event => event.at >= cutoff && event.at <= now && (scope === undefined
+      || ('sessionId' in scope ? event.sessionId === scope.sessionId : event.tickets?.some(ticket => ticket.workflowId === scope.workflowId && ticket.ticketId === scope.ticketId))))
+    const included = (event: SupervisionLedgerEvent) => event.path === null || !under(event.path, roots.excludeGlobs)
+    // Preview only; writes anywhere in the retained window contribute to the aggregates.
+    const recent = events.slice(-50).filter(included)
+    const productFiles = new Set<string>(), supportFiles = new Map<string, number>()
+    let productWrites = 0, supportWrites = 0, otherWrites = 0, lastProductAt: number | null = null, unattributedWrites = 0
+    interface TicketAccumulator { workflowId: string | null; ticketId: string; productWrites: number; supportWrites: number; otherWrites: number; productFiles: Set<string>; supportFiles: Set<string>; lastProductAt: number | null; lastActivityAt: number }
     const ticketStats = new Map<string, TicketAccumulator>()
-    for (const event of events.slice(-50)) {
+    for (const event of events) {
+      if (!event.write || !included(event)) continue
       const kind = rootKind(event.path, roots)
-      if (event.path !== null && (under(event.path, roots.excludeGlobs))) continue
-      if (kind === 'product' && event.path !== null) productFiles.add(event.path)
-      if (kind === 'support' && event.path !== null) supportFiles.add(event.path)
-      if (event.write) {
-        if (kind === 'product') { productWrites += 1; lastProductAt = Math.max(lastProductAt, event.at) }
-        else if (kind === 'support') supportWrites += 1
-        else otherWrites += 1
-        const refs = event.tickets ?? []
-        if (refs.length === 0) unattributedWrites += 1
-        for (const ref of refs) {
-          const key = (ref.workflowId ?? '') + '\u0000' + ref.ticketId
-          let stat = ticketStats.get(key)
-          if (stat === undefined) { stat = { workflowId: ref.workflowId, ticketId: ref.ticketId, productWrites: 0, supportWrites: 0, otherWrites: 0, productFiles: new Set(), supportFiles: new Set(), lastProductAt: 0, lastActivityAt: 0 }; ticketStats.set(key, stat) }
-          stat.lastActivityAt = Math.max(stat.lastActivityAt, event.at)
-          if (kind === 'product') { stat.productWrites += 1; stat.lastProductAt = Math.max(stat.lastProductAt, event.at); if (event.path !== null) stat.productFiles.add(event.path) }
-          else if (kind === 'support') { stat.supportWrites += 1; if (event.path !== null) stat.supportFiles.add(event.path) }
-          else stat.otherWrites += 1
-        }
+      if (kind === 'product') { productWrites += 1; lastProductAt = Math.max(lastProductAt ?? event.at, event.at); productFiles.add(event.path!) }
+      else if (kind === 'support') {
+        supportWrites += 1
+        const path = event.path!
+        supportFiles.set(path, Math.max(supportFiles.get(path) ?? event.at, event.at))
       }
-      if (recent.length < 50) recent.push(event)
+      else otherWrites += 1
+      const refs = event.tickets ?? []
+      if (refs.length === 0) unattributedWrites += 1
+      for (const ref of refs) {
+        const key = (ref.workflowId ?? '') + '\u0000' + ref.ticketId
+        let stat = ticketStats.get(key)
+        if (stat === undefined) { stat = { workflowId: ref.workflowId, ticketId: ref.ticketId, productWrites: 0, supportWrites: 0, otherWrites: 0, productFiles: new Set(), supportFiles: new Set(), lastProductAt: null, lastActivityAt: event.at }; ticketStats.set(key, stat) }
+        stat.lastActivityAt = Math.max(stat.lastActivityAt, event.at)
+        if (kind === 'product') { stat.productWrites += 1; stat.lastProductAt = Math.max(stat.lastProductAt ?? event.at, event.at); stat.productFiles.add(event.path!) }
+        else if (kind === 'support') { stat.supportWrites += 1; stat.supportFiles.add(event.path!) }
+        else stat.otherWrites += 1
+      }
     }
+    const mayHaveLostLaterWrite = (at: number) => (owner?.latestDroppedWriteAt ?? -Infinity) > at
     const tickets = [...ticketStats.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt || a.ticketId.localeCompare(b.ticketId)).slice(0, 16).map(stat => Object.freeze({
       workflowId: stat.workflowId, ticketId: stat.ticketId, productWrites: stat.productWrites, supportWrites: stat.supportWrites, otherWrites: stat.otherWrites,
       productFiles: Object.freeze([...stat.productFiles].sort()), supportFiles: Object.freeze([...stat.supportFiles].sort()),
-      lastProductAt: stat.lastProductAt === 0 ? null : new Date(stat.lastProductAt).toISOString(),
-      noProductHours: stat.lastProductAt === 0 ? null : Math.round((now - stat.lastProductAt) / 36_000) / 100,
+      lastProductAt: stat.lastProductAt === null ? null : new Date(stat.lastProductAt).toISOString(),
+      noProductHours: stat.lastProductAt === null || mayHaveLostLaterWrite(stat.lastProductAt) ? null : Math.round((now - stat.lastProductAt) / 36_000) / 100,
       supportOnly: stat.supportWrites > 0 && stat.productWrites === 0,
       lastActivityAt: new Date(stat.lastActivityAt).toISOString(),
     }))
     return Object.freeze({
       windowHours, events: events.length, sessions: owner?.sessions.size ?? 0, dropped: owner?.dropped ?? 0,
       productWrites, supportWrites, otherWrites,
-      productFiles: Object.freeze([...productFiles].sort()), supportFiles: Object.freeze([...supportFiles].sort()),
-      lastProductAt: lastProductAt === 0 ? null : new Date(lastProductAt).toISOString(),
-      noProductHours: lastProductAt === 0 ? null : Math.round((now - lastProductAt) / 36_000) / 100,
+      productFiles: Object.freeze([...productFiles].sort()), supportFiles: Object.freeze([...supportFiles.keys()].sort()),
+      // An out-of-order retained stream can lose newer writes before older ones. Do not infer a
+      // quiet interval across a dropped write that might have been product work.
+      supportFilesAfterProduct: lastProductAt === null || mayHaveLostLaterWrite(lastProductAt)
+        ? null : [...supportFiles.values()].filter(at => at > lastProductAt).length,
+      lastProductAt: lastProductAt === null ? null : new Date(lastProductAt).toISOString(),
+      noProductHours: lastProductAt === null || mayHaveLostLaterWrite(lastProductAt) ? null : Math.round((now - lastProductAt) / 36_000) / 100,
       supportOnly: supportWrites > 0 && productWrites === 0,
       rootsConfigured: roots.deliverableRoots.length > 0 || roots.supportRoots.length > 0,
       tickets: Object.freeze(tickets), unattributedWrites, recent: Object.freeze(recent),
@@ -197,7 +211,7 @@ export class SupervisionLedger {
   clear(): void { this.owners.clear() }
   private owner(id: string): OwnerLedger {
     let owner = this.owners.get(id)
-    if (!owner) { owner = { events: [], sessions: new Set(), seen: new Set(), dropped: 0 }; this.owners.set(id, owner) }
+    if (!owner) { owner = { events: [], sessions: new Set(), seen: new Set(), dropped: 0, latestDroppedWriteAt: null }; this.owners.set(id, owner) }
     return owner
   }
 }

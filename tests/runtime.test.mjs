@@ -693,7 +693,8 @@ test('uncertain window evidence remains explicitly unknown when collaboration po
   assert.equal(current.value.windows, null, 'an admitted workspace does not turn missing facts into empty counts')
   const health = await f.execute('mattpocock_record', { request: { action: 'read', query: { kind: 'health' } } })
   assert.equal(health.isError, false, health.error?.message)
-  assert(health.value.rows.some(row => row.scope === 'windows' && row.status === 'unknown' && /controlled uncertain window storage/.test(row.reason)))
+  assert(health.value.rows.some(row => row.scope === 'windows' && row.status === 'unknown' && row.reason === 'storage-uncertain'))
+  assert.doesNotMatch(JSON.stringify(health), /controlled uncertain window storage/)
 })
 
 async function notificationFence(f) {

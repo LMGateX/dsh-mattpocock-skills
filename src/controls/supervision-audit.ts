@@ -130,14 +130,22 @@ export function parseSupervisionDocument(value: unknown): SupervisionDocument {
   })
 }
 
-export function decideSupervisionTrigger(document: SupervisionDocument, settings: SupervisionSettings, summary: SupervisionLedgerSummary, now: number, ticketSuspicionMode?: 'auto' | 'off'): SupervisionTrigger | null {
+/** A 24h support-only rollup and a proved recent gap are different facts. */
+export function hasSupervisionSupportSurge(summary: SupervisionLedgerSummary, settings: SupervisionSettings, now: number): boolean {
+  return summary.lastProductAt !== null && summary.supportFilesAfterProduct !== null
+    && now - Date.parse(summary.lastProductAt) >= settings.delivery.alertMinNoProductHours * hour
+    && summary.supportFiles.length >= settings.delivery.alertMinSupportFiles
+    && summary.supportFilesAfterProduct >= settings.delivery.alertMinSupportFiles
+}
+
+export function decideSupervisionTrigger(document: SupervisionDocument, settings: SupervisionSettings, summary: SupervisionLedgerSummary, now: number, ticketSuspicionMode?: 'auto' | 'off', suspicionEvidence: SupervisionLedgerSummary | null = summary): SupervisionTrigger | null {
   if (document.backoffUntil !== null && now < document.backoffUntil) return null
   const currentHourCalls = document.hourKey === hourKey(now) ? document.hourCalls : 0
   const currentDailyCalls = document.dailyKey === dayKey(now) ? document.dailyCalls : 0
   const currentDailyTokens = document.dailyKey === dayKey(now) ? document.dailyTokens : 0
   const budgetAllows = currentHourCalls < settings.scheduledMaxPerHour && currentDailyCalls < settings.scheduledMaxPerDay && currentDailyTokens < settings.scheduledDailyTokenBudget
   if (!budgetAllows) return null
-  const supportSurge = settings.suspicionMode === 'auto' && ticketSuspicionMode !== 'off' && summary.supportOnly && (summary.noProductHours ?? 0) >= settings.delivery.alertMinNoProductHours && summary.supportFiles.length >= settings.delivery.alertMinSupportFiles
+  const supportSurge = settings.suspicionMode === 'auto' && ticketSuspicionMode !== 'off' && suspicionEvidence !== null && hasSupervisionSupportSurge(suspicionEvidence, settings, now)
   const suspicionDue = supportSurge && (document.lastSuspicionAt === null || now - document.lastSuspicionAt >= settings.cooldownMinutes * 60 * 1000)
   if (suspicionDue) return 'suspicion'
   const scheduledDue = summary.events > 0 && now - document.lastScheduledAt >= settings.scheduledIntervalMinutes * 60 * 1000
@@ -147,7 +155,7 @@ export function decideSupervisionTrigger(document: SupervisionDocument, settings
 
 export function deterministicReview(trigger: SupervisionTrigger, summary: SupervisionLedgerSummary): SupervisionReview {
   const observed = summary.productWrites + ' product write(s), ' + summary.supportWrites + ' support write(s), ' + summary.supportFiles.length + ' support file(s)' +
-    (summary.noProductHours === null ? '; no product write observed.' : '; ' + summary.noProductHours + 'h since the last product write.')
+    (summary.noProductHours === null ? (summary.lastProductAt === null ? '; no product write observed.' : '; the current product-write gap is unknown.') : '; ' + summary.noProductHours + 'h since the last observed product write.')
   if (trigger === 'suspicion') return freeze({ verdict: 'suspicion', severity: 'alert', observed,
     possibleIssue: '当前正在进行的工作可能偏离原票的交付方向，也可能只是必要的准备。', confidence: 0.55 })
   if (summary.supportOnly) return freeze({ verdict: 'uncertain', severity: 'concern', observed,
@@ -157,7 +165,7 @@ export function deterministicReview(trigger: SupervisionTrigger, summary: Superv
 
 export function makeSupervisionEpisode(input: { readonly document: SupervisionDocument; readonly trigger: SupervisionTrigger; readonly review: SupervisionReview; readonly summary: SupervisionLedgerSummary; readonly now: number; readonly delivery: SupervisionDelivery; readonly ticketId?: string | null; readonly research?: boolean }): SupervisionEpisode {
   const evidence: SupervisionEvidence = freeze({ events: input.summary.events, productWrites: input.summary.productWrites,
-    supportWrites: input.summary.supportWrites, productFiles: input.summary.productFiles, supportFiles: input.summary.supportFiles,
+    supportWrites: input.summary.supportWrites, productFiles: input.summary.productFiles.slice(0, 100), supportFiles: input.summary.supportFiles.slice(0, 100),
     noProductHours: input.summary.noProductHours, rootsConfigured: input.summary.rootsConfigured })
   return freeze({ episodeId: input.document.ownerSessionId + ':' + input.now + ':' + input.trigger + ':' + input.document.episodes.length,
     ownerSessionId: input.document.ownerSessionId, ticketId: input.ticketId ?? null, research: input.research === true, at: input.now, trigger: input.trigger, verdict: input.review.verdict, severity: input.review.severity,

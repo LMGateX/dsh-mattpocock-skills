@@ -6,9 +6,9 @@ import { decideSupervisionTrigger, deterministicReview, initialSupervisionDocume
 
 const at = Date.parse('2026-10-30T12:00:00Z')
 const settings = { ...SUPERVISION_DEFAULTS, dryRun: false, deliverableRoots: ['src'], supportRoots: ['notes'] }
-const summary = (over = {}) => ({ windowHours: 24, events: 1, sessions: 1, dropped: 0, productWrites: 0, supportWrites: 10,
+const summary = (over = {}) => ({ windowHours: 24, events: 1, sessions: 1, dropped: 0, productWrites: 1, supportWrites: 10,
   otherWrites: 0, productFiles: [], supportFiles: Array.from({ length: 10 }, (_, i) => 'notes/' + i + '.md'),
-  lastProductAt: null, noProductHours: 5, supportOnly: true, rootsConfigured: true, recent: [], ...over })
+  lastProductAt: '2026-10-30T07:00:00Z', noProductHours: 5, supportFilesAfterProduct: 10, supportOnly: false, rootsConfigured: true, recent: [], ...over })
 
 test('scheduled episodes wait for the configured interval and one new activity', () => {
   const document = initialSupervisionDocument('owner', 'W', at)
@@ -16,7 +16,7 @@ test('scheduled episodes wait for the configured interval and one new activity',
   assert.equal(decideSupervisionTrigger(document, settings, summary({ events: 1, productWrites: 2, supportOnly: false, supportFiles: [], supportWrites: 0, noProductHours: 1 }), at + 60 * 60_000), 'scheduled')
 })
 
-test('support-only surge becomes a suspicion episode with fixed advisory text', () => {
+test('support surge after known progress becomes a suspicion episode with fixed advisory text', () => {
   const document = initialSupervisionDocument('owner', 'W', at)
   assert.equal(decideSupervisionTrigger(document, settings, summary(), at + 60_000), 'suspicion')
   assert.equal(decideSupervisionTrigger(document, { ...settings, suspicionMode: 'off' }, summary(), at + 60_000), null)

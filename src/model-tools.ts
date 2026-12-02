@@ -3,10 +3,70 @@ import { canonicalJson, createModelOutput, jsonBytes, modelEnvelope, modelReceip
 import type { ModelBinding, ModelSource as ContentSource, ModelSourceDomain } from './controls/model-output.js'
 import type { RuntimeFacade } from './host.js'
 import { ControlsError, record } from './controls/validation.js'
+import type { ControlsErrorCode } from './controls/validation.js'
+import { ResourceError } from './controls/resources.js'
+import type { ResourceErrorCode } from './controls/resources.js'
 import type { InstrumentScope } from './controls/instruments.js'
 import type { InstrumentInstance } from './controls/state.js'
 import type { HostCaller } from './controls/remote-contract.js'
 import type { HistoryRow } from './controls/history.js'
+
+const controlsMessages: Record<ControlsErrorCode, string> = {
+  'invalid-input': 'Invalid request; check the documented tool input.',
+  'invalid-state': 'Instrument state is unavailable or invalid.',
+  'revision-conflict': 'Current revision changed; reread the current view.',
+  'unknown-session': 'Session is unavailable.',
+  'unknown-workspace': 'Workspace is unavailable.',
+  'association-conflict': 'Session or record association did not match.',
+  'concurrent-update': 'Concurrent update; reread the current state.',
+  'storage-uncertain': 'Storage outcome is uncertain; do not assume the effect failed.',
+  'access-denied': 'Access denied to this instrument operation.',
+  'operation-conflict': 'Operation id conflicts with a previously registered operation.',
+  'feature-disabled': 'This collaboration operation is disabled or unavailable.',
+  'deadline-exceeded': 'The instrument operation exceeded its deadline.',
+}
+const resourceMessages: Record<ResourceErrorCode, string> = {
+  'access-denied': controlsMessages['access-denied'], 'invalid-state': controlsMessages['invalid-state'], 'concurrent-update': controlsMessages['concurrent-update'],
+  'resource-busy': 'The resource is busy.', 'identity-conflict': 'Resource identity did not match.',
+  unsupported: 'This resource operation is unsupported.', quarantined: 'The resource is quarantined.',
+}
+const outputMessages: Readonly<Record<string, string>> = {
+  'invalid-budget': 'Invalid model output budget.', 'invalid-limit': 'Page limit must be between 1 and 100.',
+  'output-budget-exceeded': 'Model output exceeded its fixed budget.', 'row-too-large': 'The selected row exceeds its preview budget.',
+  'invalid-content': 'Selected content is not valid JSON data.', 'invalid-source': 'Selected source identity is invalid.',
+  'invalid-configuration': 'Model output configuration is invalid.', 'invalid-selector': 'The model selector is invalid.',
+  'invalid-locator': 'Content locator is invalid for this caller, mount or representation.',
+  'invalid-cursor': 'Page cursor is invalid for this caller, query, mount or representation.',
+  'revision-conflict': 'Current view changed; reopen its first page.',
+  unavailable: 'Selected source is unavailable in current authorized coverage.',
+  'invalid-offset': 'Content offset must select a UTF-8 code-point boundary.',
+}
+// Selected input/permission guidance, not an arbitrary exception's message or metadata.
+const knownGuidance: Partial<Record<ControlsErrorCode, readonly string[]>> = {
+  'access-denied': ['agent policy write requires explicit operator delegation'],
+  'revision-conflict': ['current-view-changed: current source identity or scope changed'],
+  'association-conflict': ['binding does not belong to this owner', 'observation does not belong to this owner'],
+  'invalid-input': ['unknown binding operation', 'unsupported provider; accepted provider values: spawn, fork'],
+}
+export function modelDiagnosticCode(error: unknown, fallback: string): string {
+  if (error instanceof ControlsError && Object.hasOwn(controlsMessages, error.code)) return error.code
+  if (error instanceof ResourceError && Object.hasOwn(resourceMessages, error.code)) return error.code
+  if (error instanceof ModelOutputError && Object.hasOwn(outputMessages, error.code)) return error.code
+  return fallback
+}
+/** Only use for errors crossing a plugin model tool boundary, after checking the exact signal. */
+export function modelAdapterError(error: unknown): Error {
+  const code = modelDiagnosticCode(error, 'plugin-error')
+  if (error instanceof ControlsError && Object.hasOwn(controlsMessages, code)) {
+    return new ControlsError(error.code, knownGuidance[error.code]?.includes(error.message) === true ? error.message : controlsMessages[error.code])
+  }
+  if (error instanceof ResourceError && Object.hasOwn(resourceMessages, code)) return new ResourceError(error.code, resourceMessages[error.code])
+  if (error instanceof ModelOutputError && Object.hasOwn(outputMessages, code)) {
+    const reason = code === 'revision-conflict' && (error.reason === 'current-view-changed' || error.reason === 'content-version-changed') ? error.reason : undefined
+    return new ModelOutputError(code, reason === 'content-version-changed' ? 'Selected content changed; reopen its current view before reading.' : outputMessages[code]!, reason)
+  }
+  return new ModelOutputError('plugin-error', 'Plugin operation failed; source outcome may be unknown.')
+}
 
 /** Plugin-private model seam. Sources contain one authorized current object, never a document. */
 export interface ModelIdentity {
@@ -198,7 +258,7 @@ export function createModelTools(runtime: RuntimeFacade) {
       return source===null?row:{...row,detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(bound,source)}}
     })}
   }
-  const mutationOutcome=(result:unknown)=>{const outcome=runtime.modelMutationOutcome?.(result);return outcome?{historyCapture:{status:outcome.historyCapture.status,diagnostic:outcome.historyCapture.diagnostic===null?null:previewText(outcome.historyCapture.diagnostic,384).text}}:{}}
+  const mutationOutcome=(result:unknown)=>{const outcome=runtime.modelMutationOutcome?.(result);return outcome?{historyCapture:{status:outcome.historyCapture.status,diagnostic:outcome.historyCapture.status==='failed'?'history-capture-unavailable':null}}:{}}
   const recommendationFacts=(data:Record<string,unknown>,command:Record<string,unknown>):Record<string,unknown>=>{
     if(data.recommendation===undefined)return {}
     const row=list(object(data.snapshot).decisions).map(object).find(row=>row.workflowId===command.workflowId&&row.decisionId===command.decisionId)
@@ -237,7 +297,14 @@ export function createModelTools(runtime: RuntimeFacade) {
         facts.detail={tool:'mattpocock_record',action:'detail',locator:output.locator(binding(who),contentSource(modelSource(isObservation?'observation':'worktree-binding',[data.bindingId??data.observationId],String(data.revision),body)))}
       }
     }
-    const diagnostics=previewFields(Object.fromEntries(['diagnostic','error','sourceCoverage','coverage','operation'].filter(key=>data[key]!==undefined).map(key=>[key,data[key]])),384)
+    // Reject unexpected diagnostic shapes without serializing their arbitrary payload.
+    if ([data.diagnostic,data.error].some(value=>value!==undefined&&value!==null&&typeof value!=='string'))
+      throw new ModelOutputError('invalid-content','Unexpected diagnostic shape')
+    const diagnostics=previewFields({
+      ...Object.fromEntries(['sourceCoverage','coverage','operation'].filter(key=>data[key]!==undefined).map(key=>[key,data[key]])),
+      ...(data.diagnostic==null?{}:{diagnostic:'operation-diagnostic-unavailable'}),
+      ...(data.error==null?{}:{error:'operation-failed-or-uncertain'}),
+    },384)
     const {detail:_detail,read:_read,historyCapture,...required}=facts
     const minimal={...required,...(historyCapture===undefined?{}:{historyCapture:{status:object(historyCapture).status,diagnosticOmitted:true}})}
     return modelReceipt(identityFields(who),facts,diagnostics,minimal)
@@ -277,7 +344,7 @@ export function createModelTools(runtime: RuntimeFacade) {
   const projectionFailure=(name:string,who:ModelIdentity,raw:Record<string,unknown>,result:unknown,error:unknown)=>{
     if(!isMutation(name,raw))throw error
     const data=object(result),snapshot=object(data.snapshot),command=object(raw.command)
-    const facts:Record<string,unknown>={action:raw.action??name.replace('mattpocock_',''),projection:'failed',effect:'action-returned',commit:data.accepted===null||data.phase==='partial'||data.sourceOutcome==='failed-or-uncertain'||data.persistence==='failed'?'unknown':data.appliedRevision!==undefined||data.revision!==undefined?'confirmed':'not-reported',diagnostic:previewText(error instanceof Error?error.message:'Model projection unavailable',192).text}
+    const facts:Record<string,unknown>={action:raw.action??name.replace('mattpocock_',''),projection:'failed',effect:'action-returned',commit:data.accepted===null||data.phase==='partial'||data.sourceOutcome==='failed-or-uncertain'||data.persistence==='failed'?'unknown':data.appliedRevision!==undefined||data.revision!==undefined?'confirmed':'not-reported',diagnostic:modelDiagnosticCode(error,'model-projection-unavailable')}
     for(const key of ['appliedRevision','replayed','ignored','generation','revision','businessRevision','viewerRevision','phase','domain','derivedHistoryDeleted','derivedOutcome','acknowledgedSuppressionRows','sourceRecordsDeleted','sourceOutcome','nativeConversationDeleted','checkpointAppliedRevision','receiptRecording','notificationRecording','recording','persistence','accepted','creation','binding','assignment','childId','messageId'])if(data[key]!==undefined)facts[key]=data[key]
     for(const key of ['revision','businessRevision','viewerRevision'])if(snapshot[key]!==undefined)facts[key]=snapshot[key]
     Object.assign(facts,recommendationFacts(data,command),mutationOutcome(data))
