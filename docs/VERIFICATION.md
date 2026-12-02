@@ -2,6 +2,13 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.4：按模型步骤与角色投递协作快照（2026-12-02）
+
+- 冻结提交 `7aa794324668322ab90af1aa051c9f1ea994b2f9`；DSH `0.2.3-alpha.3`、Node `24.22.3`、pnpm `11.8.0`。完整源码／固定上游 **1458/1458**，同一归档的 Client／PluginManager **345/345**，均无失败、取消或跳过；Host／Client strict、生成物字节、vendor 与 prepack 通过。
+- 真实 AgentLoop/PTC 回归捕获模型输入和原生事件：内层工具与外层 `run_code` 均不发布快照，后继步骤只接收一份；工作树观察和第三方上下文仍保留。并发、撤权、超时、恢复及旧排队候选用合成会话复验，不调用真实模型。
+- [GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.4) 与 annotated tag 已发布；唯一归档 **608467 B**，SHA-256 `925847a395b3fbd4c776cd83096f132fb0ef3a750338efcac37ea676cfbb9fe2`。归档及四个边车下载与上传字节一致。正式包与回下包分别通过严格校验和双渠道隔离 headless；源码／归档 Skill registry 逐字节一致。
+- 从下载回验的同一制品原位安装本机 Web Profile；Plugin Manager `application: applied`，安装包版本与生成的 Host 文件字节匹配。本地已装 Host 另跑 **6/6** 关键回归，原 Web 进程未重启。不改历史；未在生产会话发起模型请求或验证登录态浏览器。
+
 ## 0.24.0-alpha.3：DSH 0.2.3-alpha.3 兼容预发布（2026-11-28）
 
 - [上游固定标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.3)源码 `841f76d3c51966375ebed9b25512ebce4ac02079`；使用实际发布的精确 SDK、Node 24.22.3、pnpm 11.8.0。Host 原生／PTC 根注册与按 Agent 准入、Web React 19 与动态模块的验证边界见[兼容性说明](<HOST_COMPATIBILITY.md>)。
@@ -1107,4 +1114,3 @@ node scripts/verify-package.mjs --prepack
 同一次 clean-source 构建的 `lmgatex-dsh-mattpocock-skills-0.4.36.tgz`（**415876** bytes，sha256 `274b4a9a4794238569e0ff8dbe500a261a72c7cf1f1dd4a46ea6c39a004eede1`，172 成员，源提交 `a7a98ca`）经精确 tarball 验证与同一源提交的 disposable e2e pack 通过：`0.2.1-rc.2` 下 862 用例 **662 通过／0 失败**（200 skip）、双宿主 888 中 **882 通过／0 失败／6 skip**、无宿主根 862 中 **568 通过／294 跳过／0 失败**。rc.2 隔离门禁在 headless profile 上从私有快照安装同一归档，两频道各 **27** 个 Skill，`checkoutTarballReportsByteIdentical` 为 true，未调用模型、未起 Web、未用自定义客户端。本轮未重跑六宿主隔离与 14 原生＋13 管理器的同归档矩阵；该补丁只改模型可见文案与宿主门禁拒绝消息，action 词表、业务语义、存储和权限不变。安装使用同一 tarball：Profile 解析为 `file:` 制品，安装后树与解包逐文件 `diff -r` 为 0。
 
 完整记录见 `dist/verification-0.4.36.json`。
-
