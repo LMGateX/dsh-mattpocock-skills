@@ -12,7 +12,7 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 - 实际补捕获与存储 CAS：取消发生在纯读准备或开始 CAS 之前时，无晚发补录写入；相邻独立效果不被已经放弃的纯读拖延，下一次按原有刷新门槛实际读取的步骤以未推进的 mark 重试（不缩短缓存有效期，不把缓存命中当重试）。若 CAS 已发出，读取调用可超时，其他真实效果不能越过写入；回执记录准确一次，失败／不确定仍为未知。保持固定按实例 frontier。
 
-- 匿名既有计时用 `frontier`／`queue`／`projection`／`reader` 区分对照，不进入模型、不记身份或内容；隔离阶段用定向持久门闩验证，不以现场猜测或绝对毫秒阈值替代断言。最终同时做 exact DSH `0.2.3-alpha.3` 源码、严格 Host／Client、生成物、vendor 与一次性归档策略验证。候选仅在独立工树。
+- 匿名既有计时用 `frontier`／`queue`／`projection`／`reader` 区分对照，不进入模型、不记身份或内容；隔离阶段用定向持久门闩验证，不以现场猜测或绝对毫秒阈值替代断言。独立工树完成 exact DSH `0.2.3-alpha.3` 源码、严格 Host／Client、生成物、vendor 和唯一归档（含双渠道隔离 Headless）验证。通过后非强制推送主线和新标签，发布不替换 stable latest 的预发布，逐件下载回验，并用官方管理器原位安装回验后的同一包；分别验证磁盘和宿主应用，不重启。
 
 ## 0.24.0-alpha.5 全批审计修复门禁
 
