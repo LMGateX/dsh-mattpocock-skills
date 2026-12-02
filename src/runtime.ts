@@ -603,7 +603,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const scope=async(principal:string,sessionId:string,view:SessionControlsView,signal?:AbortSignal):Promise<InstrumentScope>=>{
     signal?.throwIfAborted()
     if(principal===ports.operatorPrincipal)return {kind:'coordinator'}
-    const current=await load().catch(error=>{signal?.throwIfAborted();throw error})
+    // The runtime store is already open. Let a cancelled scope lookup leave that pure read,
+    // but keep verifying the actual source and effective delegation on every successful lookup.
+    const current=await load(signal)
     signal?.throwIfAborted()
     return effectiveScope(current,sessionId,view,signal)
   }

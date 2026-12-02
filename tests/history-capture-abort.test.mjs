@@ -187,7 +187,7 @@ test('configuration catch-up abandons only its opened history read and leaves th
   assert.equal(writes, 1)
 })
 
-test('an already-open runtime bindings read in capture preparation cannot hold the next owner after timeout', { timeout: 8000 }, async t => {
+for (const stage of ['scope', 'observation']) test(`an already-open runtime bindings read for capture ${stage} cannot hold the next owner after timeout`, { timeout: 8000 }, async t => {
   const f = await fixture(t, { known: true, initialPolicy: policy(), consumptionTimeoutMs: 250 })
   const root = caller('root'), other = caller('other')
   for (const id of ['root', 'other']) await f.apply('put-workflow', { value: workflow }, id)
@@ -199,10 +199,11 @@ test('an already-open runtime bindings read in capture preparation cannot hold t
   const registryRead = worktrees.read.bind(worktrees), runtimeRead = runtime.read.bind(runtime)
   const entered = deferred(), release = deferred(), finished = deferred()
   let registryReads = 0, parkCaptureRead = false
+  const gateAfterQuery = stage === 'scope' ? 1 : 2
   worktrees.read = async () => {
     const value = await registryRead()
-    // One query for current projection, then one for history preparation.
-    if (++registryReads === 2) parkCaptureRead = true
+    // Gate the current capture scope after projection, or the observation load after capture query.
+    if (++registryReads === gateAfterQuery) parkCaptureRead = true
     return value
   }
   runtime.read = async () => {
