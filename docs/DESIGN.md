@@ -12,6 +12,12 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 消费等待边界：只读不是提交，准备不是写入（2026-12-03）
+
+在既有 [alpha.5 契约](<ALPHA5_AUDIT_FIXES.md>)上继续完成两处隔离修正：工作树登记 `read` 不登记持久提交或产生虚假提交失败；历史补录中已打开的纯读准备可在取消时释放等待，并在发出 CAS 前检查取消。正常读取仍服从原全局 policy/grant 顺序；身份、工作区、被允许的 coordinator scope 在读取和发布时重验。初次登记、打开持久源的未知副作用、已发出的 CAS 及其不确定结果不得当作纯读取或绕开。新的合格步骤补捕获，已落盘历史不改写。
+
+本次只在隔离环境实现并按[门禁](<IMPLEMENTATION_PLAN.md#consumption-read-boundary-gates>)验收。不扩大到监督冷打开、共享 SDK 或重构持久格式；无生产诊断导出器、无 source/provider/vendor 变化，沿用 1 秒预算与既有脱敏阶段统计。本轮不推送、不发版、不安装、不重启。
+
 ## 0.24.0-alpha.5：扩大审计全批修复（2026-12-02，所有者认可）
 
 [本批契约](<ALPHA5_AUDIT_FIXES.md>)固定原生观察代次／终局、衍生历史、校验规模、Web／Remote 队列、监督与安全诊断、模型输出、自动快照基线与脱敏阶段统计。所有者要求本批完整通过后推送、发 GitHub 预发布并以下载回验的同一制品安装现有本机 Profile。上一版已确认的角色投递、工作区静默、持久提交、授权与以前历史仍成立；不修改生产历史／数据、共享 DSH SDK、vendor、通道或 provider 优先级。无生产重启／替代服务或 npm publish。

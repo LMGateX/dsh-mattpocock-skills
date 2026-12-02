@@ -4,6 +4,16 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="consumption-read-boundary-gates"></a>
+
+## 消费只读与补录写前取消门禁（2026-12-03）
+
+- 同一挂载内的实际 Runtime／Host 工作树读与原生准入：可控已开纯读返回原取消 reason；持久只读失败不成为 durability failure；已登记同实例与其他实例读取继续，实际权限队列仍有序。用访问权限在途撤销、冷准备与初次登记的正反场景核对范围；实际工作树写入及 reconcile 不走只读捷径。
+
+- 实际补捕获与存储 CAS：取消发生在纯读准备或开始 CAS 之前时，无晚发补录写入；相邻独立效果不被已经放弃的纯读拖延，新的有效步骤按未推进的 mark 重试。若 CAS 已发出，读取调用可超时，其他真实效果不能越过写入；回执记录准确一次，失败／不确定仍为未知。保持固定按实例 frontier。
+
+- 匿名既有计时用 `frontier`／`queue`／`projection`／`reader` 区分对照，不进入模型、不记身份或内容；隔离阶段用定向持久门闩验证，不以现场猜测或绝对毫秒阈值替代断言。最终同时做 exact DSH `0.2.3-alpha.3` 源码、严格 Host／Client、生成物、vendor 与一次性归档策略验证。候选仅在独立工树。
+
 ## 0.24.0-alpha.5 全批审计修复门禁
 
 以[冻结契约与七切片矩阵](<ALPHA5_AUDIT_FIXES.md>)为验收入口。先在各隔离工作树用真实接口复现，串行集成、独立复核并通过精确宿主／正式归档。全部通过才推送、预发布和本机同包安装；不把任何已确认的切片留待下一版。
