@@ -81,8 +81,8 @@ test('prebuilt allowlist covers actual root and controls TypeScript modules exac
   const privateBrowserSources = ['client-notifications.ts', 'client-notification-sounds.ts', 'client-notification-sound-data.ts', 'client-subagents.ts', 'client-recommendation-policy.ts']
   assert.deepEqual(sources.filter(path => path.startsWith('client-')), [...privateBrowserSources].sort())
   assert.equal(sources.filter(path => !path.includes('/')).length, 11 + privateBrowserSources.length)
-  assert.equal(sources.filter(path => path.startsWith('controls/')).length, 27)
-  for (const file of ['recommendation-contract', 'owner-decision-policy']) {
+  assert.equal(sources.filter(path => path.startsWith('controls/')).length, 28)
+  for (const file of ['recommendation-contract', 'owner-decision-policy', 'read-wait']) {
     for (const path of ['lib/controls/' + file + '.js', 'lib/types/controls/' + file + '.d.ts']) {
       for (const inventory of [packageJson.files, PACKAGE_FILES_ALLOWLIST, FIXED_PACKED_FILES]) {
         assert.ok(inventory.includes(path), 'installable bundle must include ' + path)
