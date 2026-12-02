@@ -137,7 +137,8 @@ export declare class SessionHistory {
     constructor(instance: InstrumentInstance, storage: HistoryStorage, now?: () => number);
     private load;
     capture(input: readonly HistoryObservationInput[], options?: {
-        readonly losslessHostJson: true;
+        readonly losslessHostJson?: true;
+        readonly signal?: AbortSignal;
     }): Promise<{
         readonly revision: number;
     }>;

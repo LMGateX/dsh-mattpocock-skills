@@ -174,7 +174,7 @@ export interface WorktreeBindings {
         readonly row: WorktreeBindingRow;
     }>;
     readCurrent(owner: InstrumentInstance): Promise<WorktreeBindingsCurrentSnapshot>;
-    query(owner: InstrumentInstance): Promise<WorktreeBindingsSnapshot>;
+    query(owner: InstrumentInstance, signal?: AbortSignal): Promise<WorktreeBindingsSnapshot>;
 }
 export type WorktreeBindingsStorage = (ownerSessionId: string) => VersionedStorage<WorktreeBindingsDocument>;
 /** V1 is read compatibly, never written back as V1; normalization alone deletes nothing. */
