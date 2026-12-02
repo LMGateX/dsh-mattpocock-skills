@@ -26,6 +26,10 @@
 
 缓存命中不续刷新期限。真实读取仍使用所属实例的固定持久提交集合；完整投影构造复用现有写入顺序，不能抢占其他事务持有的全局 FIFO。已登记会话在该构造超时时可独立核权并短降级，不绕开业务顺序，也不把其他实例的提交加入自己的 frontier。实际主数据源读取失败与成功取得的部分事实不同；后者继续注明缺失范围，永远不是已知 0。
 
+**alpha.5 诊断。** 已证明可见的基线与尚待原生入模的候选分别保存。外层拒绝的恢复不抹去已生效的告警；恢复确实进入后，即使文本与故障前一样，新的失败仍可投递。宿主在精确对象与有效消息内容世代上缓存证明；纯追加复用，替换或投影修改重新验证。
+
+宿主在 `mattpocock-controls` 日志记录 `instrument consumption timing`，按机械类别每个挂载 30 秒内最多一条；实际慢刷新／失败分别报告当时阶段和毫秒量级，缓存复用另计。字段不含 session、路径、业务事实或异常原文，不进入模型上下文。`budgetTimerLatenessMs` 只有定时器真的执行才非 null；`overBudgetMs` 可以揭示读取跨过预算但无法让 JavaScript timer 抢占的情况，不据此判定具体同步来源。格式化另计且不在读取超时窗口；最终发布重验不属于这份读取样本。
+
 > **2026-11-13 accepted follow-up（0.21.1）：** [推荐采纳与待决恢复](<RECOMMENDATION_ADOPTION_RECOVERY.md>)固定现有预算内pending-user/候选优先、精确支持与当前读取定位，以及路径选择与后续操作权限分离；不改变durability frontier/授权/baseline/历史。当前为实施前契约。
 
 > **2026-11-04，模型工具输出契约：** [插件模型工具输出减负](<BOUNDED_TOOL_OUTPUTS.md>)只投影模型工具的 typed result，不以 UI summary 替代本模块，也不削弱固定 durability frontier 或通知／历史捕获。record detail resolver 自身只读，不把取片段当消费提交。
