@@ -130,8 +130,15 @@ export function parseSupervisionDocument(value: unknown): SupervisionDocument {
   })
 }
 
-/** A 24h support-only rollup and a proved recent gap are different facts. */
-export function hasSupervisionSupportSurge(summary: SupervisionLedgerSummary, settings: SupervisionSettings, now: number): boolean {
+function hasSupervisionSupportSurge(summary: SupervisionLedgerSummary, settings: SupervisionSettings, now: number): boolean {
+  const fast = summary.fastSupport
+  return fast !== undefined && fast.minutes === settings.fastWindowMinutes && fast.filesAfterProduct !== null
+    && summary.lastProductAt !== null && now - Date.parse(summary.lastProductAt) >= settings.fastWindowMinutes * 60_000
+    && fast.filesAfterProduct >= settings.supportWriteThreshold
+}
+
+/** A short support surge is not authority to push an alert into the owner's input. */
+export function hasSupervisionDeliveryEvidence(summary: SupervisionLedgerSummary, settings: SupervisionSettings, now: number): boolean {
   return summary.lastProductAt !== null && summary.supportFilesAfterProduct !== null
     && now - Date.parse(summary.lastProductAt) >= settings.delivery.alertMinNoProductHours * hour
     && summary.supportFiles.length >= settings.delivery.alertMinSupportFiles

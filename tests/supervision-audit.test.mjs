@@ -18,9 +18,10 @@ test('scheduled episodes wait for the configured interval and one new activity',
 
 test('support surge after known progress becomes a suspicion episode with fixed advisory text', () => {
   const document = initialSupervisionDocument('owner', 'W', at)
-  assert.equal(decideSupervisionTrigger(document, settings, summary(), at + 60_000), 'suspicion')
-  assert.equal(decideSupervisionTrigger(document, { ...settings, suspicionMode: 'off' }, summary(), at + 60_000), null)
-  assert.equal(decideSupervisionTrigger(document, settings, summary(), at + 60_000, 'off'), null)
+  const evidence = summary({ fastSupport: { minutes: 90, filesAfterProduct: 10 } })
+  assert.equal(decideSupervisionTrigger(document, settings, evidence, at + 60_000), 'suspicion')
+  assert.equal(decideSupervisionTrigger(document, { ...settings, suspicionMode: 'off' }, evidence, at + 60_000), null)
+  assert.equal(decideSupervisionTrigger(document, settings, evidence, at + 60_000, 'off'), null)
   const review = deterministicReview('suspicion', summary())
   assert.equal(review.verdict, 'suspicion')
   const episode = makeSupervisionEpisode({ document, trigger: 'suspicion', review, summary: summary(), now: at + 60_000, delivery: 'card+agent', ticketId: 'T1', research: true })

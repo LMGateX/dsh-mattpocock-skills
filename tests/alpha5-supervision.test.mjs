@@ -40,7 +40,7 @@ test('support surge requires distinct support writes since a proved, old-enough 
   const state = initialSupervisionDocument('root', 'W', now)
   for (const [label, productAt, supportAt, supportTool, expected] of [
     ['unknown', null, now - hour, 'write', null],
-    ['just too recent', now - 4 * hour + 1, now - hour, 'write', null],
+    ['just too recent', now - settings.fastWindowMinutes * 60_000 + 1, now - hour, 'write', null],
     ['old support before product', now - 5 * hour, now - 6 * hour, 'write', null],
     ['reads only', now - 5 * hour, now - hour, 'read', null],
     ['support writes after known progress', now - 5 * hour, now - hour, 'write', 'suspicion'],
@@ -49,11 +49,25 @@ test('support surge requires distinct support writes since a proved, old-enough 
     if (productAt !== null) event(ledger, 'product', productAt, 'src/product.ts')
     for (let i = 0; i < 10; i++) event(ledger, 'support-' + i, supportAt + i, 'notes/report-' + i, supportTool)
     for (let i = 0; i < 50; i++) event(ledger, 'read-' + i, now - 50 + i, 'notes/read-' + i, 'read')
-    const summary = ledger.summary('root', roots, now)
+    const summary = ledger.summary('root', roots, now, 24, undefined, settings.fastWindowMinutes)
     assert.equal(summary.noProductHours === null, productAt === null, label)
     assert.equal(decideSupervisionTrigger(state, settings, summary, now), expected, label)
     assert.equal(decideSupervisionTrigger(state, settings, summary, now, 'off'), null, label)
   }
+})
+
+test('suspicion uses its own support threshold, not the alert delivery thresholds', () => {
+  const ledger = new SupervisionLedger()
+  event(ledger, 'product', now - 3 * hour, 'src/product.ts')
+  for (let i = 0; i < 5; i++) event(ledger, 'support-' + i, now - hour + i, 'notes/report-' + i)
+  const state = initialSupervisionDocument('root', 'W', now)
+  const decide = (supportWriteThreshold, delivery, fastWindowMinutes = 90) => {
+    const settings = resolveSupervisionSettings({ ...INITIAL_SUPERVISION_CONFIG, defaults: { enabled: true, ...roots, supportWriteThreshold, delivery, fastWindowMinutes } }, 'W')
+    return decideSupervisionTrigger(state, settings, ledger.summary('root', roots, now, 24, undefined, fastWindowMinutes), now)
+  }
+  assert.equal(decide(5, { alertMinNoProductHours: 12, alertMinSupportFiles: 100 }), 'suspicion')
+  assert.equal(decide(6, { alertMinNoProductHours: 1, alertMinSupportFiles: 1 }), null)
+  assert.equal(decide(5, { alertMinNoProductHours: 1, alertMinSupportFiles: 1 }, 30), null, 'older support cannot satisfy the fast window')
 })
 
 test('one opt-in boundary for a new observer never enters complete Runtime projection', { timeout: 4000, skip: !process.env.DSH_CONTROLS_HOST_ROOT }, async t => {
@@ -143,18 +157,39 @@ test('scope-specific surge does not borrow product time from another lane', () =
   const ledger = new SupervisionLedger()
   event(ledger, 'other-lane-product', now - 5 * hour, 'src/other.ts', 'write', [{ workflowId: 'flow', ticketId: 'T2' }])
   for (let i = 0; i < 10; i++) event(ledger, 'support-' + i, now - hour + i, 'notes/report-' + i)
-  const owner = ledger.summary('root', roots, now)
-  const lane = ledger.summary('root', roots, now, 24, ticketRef)
+  const owner = ledger.summary('root', roots, now, 24, undefined, settings.fastWindowMinutes)
+  const lane = ledger.summary('root', roots, now, 24, ticketRef, settings.fastWindowMinutes)
   assert.equal(owner.noProductHours, 5)
+  assert.equal(decideSupervisionTrigger(state, settings, owner, now), 'suspicion')
   assert.equal(lane.noProductHours, null)
   assert.equal(decideSupervisionTrigger(state, settings, owner, now, 'auto', lane), null)
 })
 
-test('mounted supervision initializes an empty durable store and later records a dry-run surge', { ...options, timeout: 4000 }, async t => {
+for (const [label, dryRun, delivery, expected] of [
+  ['initializes fresh state with dry-run surge', true, {}, 'none'],
+  ['keeps suspicion as a card below the delivery file threshold', false, { alertMinSupportFiles: 11 }, 'card'],
+  ['keeps suspicion as a card below the delivery time threshold', false, { alertMinNoProductHours: 6 }, 'card'],
+  ['keeps suspicion as a card when alert delivery is configured card-only', false, { alert: 'card' }, 'card'],
+  ['pushes an advisory alert when both independent delivery gates are met', false, {}, 'card+agent'],
+]) test('mounted supervision ' + label, { ...options, timeout: 4000 }, async t => {
   const suffix = 'supervision_state_' + createHash('sha256').update('root').digest('hex').slice(0, 32)
-  const config = { schemaVersion: 1, revision: 0, defaults: { enabled: true, dryRun: true, checkIntervalMinutes: 20, scheduledIntervalMinutes: 240, ...roots }, workspaceOverrides: {} }
-  const opened = deferred(), initialized = deferred(), committed = deferred()
-  const f = await mountedFixture(t, { seedUnits: new Map([['mattpocock_supervision_config', new Map([['state', config]])]]), runtimeCreated(_runtime, ports) {
+  const config = { schemaVersion: 1, revision: 0, defaults: { enabled: true, dryRun, checkIntervalMinutes: 20, scheduledIntervalMinutes: 240, fastWindowMinutes: 90,
+    reviewer: { routeMode: 'explicit', provider: 'fixture', model: 'fixture' }, delivery, ...roots }, workspaceOverrides: {} }
+  const opened = deferred(), initialized = deferred(), committed = deferred(), slotReserved = deferred()
+  const injected = [], reviews = []
+  const f = await mountedFixture(t, { seedUnits: new Map([['mattpocock_supervision_config', new Map([['state', config]])]]), configureBeforeMount({ ctx, root }) {
+    root.inject = message => injected.push(message)
+    ctx.provide('llm', { async *stream(request) {
+      reviews.push(request)
+      yield { type: 'text-delta', text: JSON.stringify({ verdict: 'suspicion', severity: 'alert', observed: 'fixture support surge', possibleIssue: 'fixture possible issue', confidence: 0.6 }) }
+    } })
+  }, runtimeCreated(runtime, ports) {
+    const facts = runtime.readSupervisionFacts.bind(runtime)
+    let checks = 0
+    runtime.readSupervisionFacts = (...args) => {
+      if (++checks === 2) slotReserved.resolve()
+      return facts(...args)
+    }
     const open = ports.openUnitStorage.bind(ports)
     ports.openUnitStorage = async (name, parse) => {
       const store = await open(name, parse)
@@ -181,20 +216,25 @@ test('mounted supervision initializes an empty durable store and later records a
   const store = await opened.promise
   assert.equal((await initialized.promise).revision, 1)
   assert.equal((await store.read()).episodes.length, 0)
-  clock += hour
+  clock += 230 * 60_000
   await post('failed-product-write', 'src/unproved.ts', 'write', true)
+  // Put the support burst after the prior check's captured clock, even if it is still reading.
+  await slotReserved.promise
+  clock += 60_000
   for (let i = 0; i < 10; i++) await post('support-' + i, 'notes/report-' + i + '.md')
-  // The previous check is not due for 4 hours; no business write or reviewer is scheduled now.
   assert.equal((await store.read()).episodes.length, 0)
-  clock += 4 * hour
+  clock += 19 * 60_000
   await post('next-check', 'notes/read', 'read')
   const { episodes } = await committed.promise
   assert.equal(episodes.length, 1)
   assert.equal(episodes[0].trigger, 'suspicion')
-  assert.equal(episodes[0].delivery, 'none')
+  assert.equal(episodes[0].delivery, expected)
+  await f.runtime.serializePolicyPermission(async () => undefined)
+  assert.equal(reviews.length, dryRun ? 0 : 1)
+  assert.equal(injected.length, expected === 'card+agent' ? 1 : 0)
   assert.equal(episodes[0].evidence.productWrites, 1)
   assert.equal(episodes[0].evidence.supportWrites, 10)
-  assert.equal(episodes[0].evidence.noProductHours, 5)
+  assert.equal(episodes[0].evidence.noProductHours, 4.17)
 })
 
 test('a newer dropped write leaves the retained product gap unknown', () => {
@@ -203,7 +243,8 @@ test('a newer dropped write leaves the retained product gap unknown', () => {
   event(ledger, 'older-product', now - 5 * hour, 'src/older.ts')
   for (let i = 0; i < 10; i++) event(ledger, 'support-' + i, now - 1, 'notes/report-' + i)
   for (let i = 0; i < 1989; i++) event(ledger, 'read-' + i, now, 'notes/read', 'read')
-  const summary = ledger.summary('root', roots, now)
+  const summary = ledger.summary('root', roots, now, 24, undefined, 90)
+  assert.equal(summary.fastSupport.filesAfterProduct, null)
   assert.equal(summary.dropped, 1)
   assert.equal(summary.lastProductAt, new Date(now - 5 * hour).toISOString())
   assert.equal(summary.noProductHours, null)

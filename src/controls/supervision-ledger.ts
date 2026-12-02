@@ -40,6 +40,8 @@ export interface SupervisionLedgerSummary {
   readonly supportFiles: readonly string[]
   /** Distinct support writes newer than the last proved product write; null when that gap is unknown. */
   readonly supportFilesAfterProduct: number | null
+  /** Requested short window, independent of the 24h aggregates and preview. */
+  readonly fastSupport?: { readonly minutes: number; readonly filesAfterProduct: number | null }
   readonly lastProductAt: string | null
   readonly noProductHours: number | null
   readonly supportOnly: boolean
@@ -138,7 +140,7 @@ export class SupervisionLedger {
     }
   }
 
-  summary(ownerSessionId: string, roots: SupervisionLedgerRoots, now = Date.now(), windowHours = 24, scope?: SupervisionTicketRef | { readonly sessionId: string }): SupervisionLedgerSummary {
+  summary(ownerSessionId: string, roots: SupervisionLedgerRoots, now = Date.now(), windowHours = 24, scope?: SupervisionTicketRef | { readonly sessionId: string }, fastWindowMinutes?: number): SupervisionLedgerSummary {
     const owner = this.owners.get(ownerSessionId)
     const cutoff = now - windowHours * 60 * 60 * 1000
     const events = (owner?.events ?? []).filter(event => event.at >= cutoff && event.at <= now && (scope === undefined
@@ -181,16 +183,23 @@ export class SupervisionLedger {
       supportOnly: stat.supportWrites > 0 && stat.productWrites === 0,
       lastActivityAt: new Date(stat.lastActivityAt).toISOString(),
     }))
+    // A dropped later write could have been product work. Retained timestamps alone are insufficient.
+    const provedProductAt = lastProductAt === null || mayHaveLostLaterWrite(lastProductAt) ? null : lastProductAt
+    let supportFilesAfterProduct = 0, fastSupportFiles = 0
+    const fastCutoff = fastWindowMinutes === undefined ? null : now - fastWindowMinutes * 60_000
+    if (provedProductAt !== null) for (const at of supportFiles.values()) {
+      if (at <= provedProductAt) continue
+      supportFilesAfterProduct++
+      if (fastCutoff !== null && at >= fastCutoff) fastSupportFiles++
+    }
     return Object.freeze({
       windowHours, events: events.length, sessions: owner?.sessions.size ?? 0, dropped: owner?.dropped ?? 0,
       productWrites, supportWrites, otherWrites,
       productFiles: Object.freeze([...productFiles].sort()), supportFiles: Object.freeze([...supportFiles.keys()].sort()),
-      // An out-of-order retained stream can lose newer writes before older ones. Do not infer a
-      // quiet interval across a dropped write that might have been product work.
-      supportFilesAfterProduct: lastProductAt === null || mayHaveLostLaterWrite(lastProductAt)
-        ? null : [...supportFiles.values()].filter(at => at > lastProductAt).length,
+      supportFilesAfterProduct: provedProductAt === null ? null : supportFilesAfterProduct,
+      ...(fastWindowMinutes === undefined ? {} : { fastSupport: Object.freeze({ minutes: fastWindowMinutes, filesAfterProduct: provedProductAt === null ? null : fastSupportFiles }) }),
       lastProductAt: lastProductAt === null ? null : new Date(lastProductAt).toISOString(),
-      noProductHours: lastProductAt === null || mayHaveLostLaterWrite(lastProductAt) ? null : Math.round((now - lastProductAt) / 36_000) / 100,
+      noProductHours: provedProductAt === null ? null : Math.round((now - provedProductAt) / 36_000) / 100,
       supportOnly: supportWrites > 0 && productWrites === 0,
       rootsConfigured: roots.deliverableRoots.length > 0 || roots.supportRoots.length > 0,
       tickets: Object.freeze(tickets), unattributedWrites, recent: Object.freeze(recent),

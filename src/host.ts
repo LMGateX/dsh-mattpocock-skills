@@ -50,7 +50,7 @@ import { INITIAL_SUPERVISION_CONFIG, parseSupervisionConfigDocument, parseSuperv
 import type { SupervisionConfigIntent, SupervisionConfigSnapshot } from './controls/supervision-config.js'
 import { SupervisionLedger } from './controls/supervision-ledger.js'
 import type { SupervisionTicketRef } from './controls/supervision-ledger.js'
-import { decideSupervisionTrigger, deterministicReview, hasSupervisionSupportSurge, initialSupervisionDocument, makeSupervisionEpisode, parseSupervisionDocument, supervisionAgentText, withSupervisionEpisode } from './controls/supervision-audit.js'
+import { decideSupervisionTrigger, deterministicReview, hasSupervisionDeliveryEvidence, initialSupervisionDocument, makeSupervisionEpisode, parseSupervisionDocument, supervisionAgentText, withSupervisionEpisode } from './controls/supervision-audit.js'
 import type { SupervisionDocument, SupervisionEpisode, SupervisionReview } from './controls/supervision-audit.js'
 import { createDomainWindowStorage, parseWindowDocument, parseTicketWindowCommand } from './controls/windows.js'
 import type { NativeRunningDepth, NativeSubagentActivity, WindowStorage, TicketWindowCommand } from './controls/windows.js'
@@ -2650,15 +2650,16 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // Do not combine one lane's last product write with another lane's support activity.
       const evidenceScope = ticketContext.id === null ? (agent.id === ownerSessionId ? { sessionId: agent.id } : undefined)
         : { workflowId: markedTicket?.workflowId ?? view.assignment?.workflowId ?? null, ticketId: ticketContext.id }
-      const suspicionEvidence = evidenceScope === undefined || view.ticketModes === null || ownerSummary.supportFiles.length < settings.delivery.alertMinSupportFiles
-        ? null : supervisionLedger.summary(ownerSessionId, roots, now, 24, evidenceScope)
-      const trigger = decideSupervisionTrigger(document, settings, ownerSummary, now, ticketSuspicionMode, suspicionEvidence)
+      const minimumSupportFiles = Math.min(settings.supportWriteThreshold, settings.delivery.alertMinSupportFiles)
+      const laneEvidence = evidenceScope === undefined || view.ticketModes === null || ownerSummary.supportFiles.length < minimumSupportFiles
+        ? null : supervisionLedger.summary(ownerSessionId, roots, now, 24, evidenceScope, settings.fastWindowMinutes)
+      const trigger = decideSupervisionTrigger(document, settings, ownerSummary, now, ticketSuspicionMode, laneEvidence)
       if (trigger === null) return
-      const summary = trigger === 'suspicion' && suspicionEvidence !== null ? suspicionEvidence : ownerSummary
+      const summary = trigger === 'suspicion' && laneEvidence !== null ? laneEvidence : ownerSummary
       const reviewed = settings.dryRun ? { review: deterministicReview(trigger, summary), tokens: 0 } : await llmReview(ownerSessionId, settings, trigger, summary, ticketContext, signal)
       if (reviewed === null || !await canSupervise(agent) || assignmentCache !== cacheAtRead) return
       const review = reviewed.review
-      const gate = suspicionEvidence !== null && hasSupervisionSupportSurge(suspicionEvidence, settings, now)
+      const gate = settings.delivery.alert === 'card+agent-check' && laneEvidence !== null && hasSupervisionDeliveryEvidence(laneEvidence, settings, now)
       const ownerAgent = ctx.agents.get(SessionId(ownerSessionId))
       const delivery = settings.dryRun ? 'none' : review.severity === 'alert' && gate && ownerAgent ? 'card+agent' : review.severity === 'info' ? 'none' : 'card'
       const episode = makeSupervisionEpisode({ document, trigger, review, summary, now, delivery, ticketId: ticketContext.id, research: ticketContext.research })
