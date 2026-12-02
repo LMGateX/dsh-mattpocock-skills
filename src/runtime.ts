@@ -377,7 +377,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       ...doc.nativeExecutions.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'native-execution',recordId:row.executionId,version:doc.revision,snapshot:row,domain:'runtime'}))],signal)
     if(captured)marks.runtime=doc.revision
   }
-  const readCaptureSource=async<T>(fallback:T, source:(()=>CaptureSource<T>)|undefined, read:(opened:T)=>Promise<unknown>,signal?:AbortSignal)=>{
+  const readCaptureSource=async<T,R>(fallback:T, source:(()=>CaptureSource<T>)|undefined, read:(opened:T)=>Promise<R>,signal?:AbortSignal):Promise<R>=>{
     signal?.throwIfAborted()
     try{
       if(signal===undefined||source===undefined)return await read(fallback)

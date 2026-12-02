@@ -243,11 +243,21 @@ export interface OwnerNotificationResult {
     readonly status: 'accepted' | 'offline' | 'unavailable';
     readonly messageId: string | null;
 }
+/** @internal The opened handle proves that a read no longer starts or awaits storage initialization. */
+export type CaptureSource<T> = {
+    readonly opened: T;
+} | {
+    readonly opening: Promise<T>;
+};
 export interface HostPorts {
     readonly controlsStorage: ControlsStorage;
     readonly instrumentStorage: InstrumentStorage;
     readonly windowStorage: WindowStorage;
     readonly resourceStorage: ResourceStorage;
+    /** @internal History catch-up only. A pending/failed open is not a pure read. */
+    captureWindowStorage?(): CaptureSource<WindowStorage>;
+    /** @internal History catch-up only. A pending/failed open is not a pure read. */
+    captureResourceStorage?(): CaptureSource<ResourceStorage>;
     readonly authority: ControlsAuthority;
     /** Resolve the trusted root policy without opening or creating an instrument instance. */
     readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>;

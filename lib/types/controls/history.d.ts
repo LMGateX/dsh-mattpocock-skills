@@ -139,6 +139,7 @@ export declare class SessionHistory {
     capture(input: readonly HistoryObservationInput[], options?: {
         readonly losslessHostJson?: true;
         readonly signal?: AbortSignal;
+        readonly verifyPrepared?: () => Promise<void>;
     }): Promise<{
         readonly revision: number;
     }>;
