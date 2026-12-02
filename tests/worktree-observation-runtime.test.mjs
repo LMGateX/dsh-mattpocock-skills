@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { test } from 'node:test'
 import { fixture, actualAgent, caller, policy, signal, deferred } from './fixtures/runtime-host.mjs'
 
@@ -207,6 +208,88 @@ test('replay reports a true PTC creation conflict without adopting it or droppin
   const view = await f.read()
   assert.deepEqual(view.worktreeObservations.map(({ value }) => value.path).sort(), ['/trees/A', '/trees/B'])
   assert.equal(view.health.find(h => h.scope === 'worktree-observations')?.status, 'unknown')
+})
+
+for (const [scenario, description] of [
+  ['restart', 'restart replay cannot supersede an already-recorded later same-path generation'],
+  ['captured', 'a captured replay suffix cannot supersede a fresh live same-path generation'],
+  ['pending', 'replay cannot claim an older creation while a fresh live same-path creation awaits admission'],
+]) test(description, { timeout: 3500 }, async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('replay-order-child', { parent: 'root', managed: true })
+  await f.created(child)
+  const later = 'b'.repeat(40)
+  const [descriptor] = child.session.ownEvents()
+  const value = (baseCommit, path = '/trees/A') => success({ created: true, path, baseCommit })
+  const ptc = (subCallId, result) => ({ type: 'tool/ptc-dispatch', data: {
+    rootCallId: 'outer', parentCallId: 'outer', subCallId, name: 'enter_worktree', isError: false,
+    content: [{ type: 'text', text: JSON.stringify(result.value) }],
+  } })
+  const requestedPaths = []
+  f.setRunner(() => ({ ...gitRunner({ head: later }), async authorize(request) { requestedPaths.push(...request.paths) } }))
+  let nativeRevision
+  const appendLater = async () => {
+    const exec = worktreeExec(child, 'outer:ptc:2', { rootCallId: 'outer', name: 'enter_worktree' })
+    await f.runtime.postExecute(caller(child.id), exec, value(later), '5:2')
+    await until(async () => (await f.read()).worktreeObservations.some(r => r.value.path === '/trees/A' && r.value.check.state === 'verified'))
+    nativeRevision = (await f.read()).worktreeObservations.find(r => r.value.path === '/trees/A').revision
+  }
+  // Leave the first successful tool result solely in native history (e.g. interrupted
+  // observation), and use an independent missing call as the replay completion marker.
+  const log = [descriptor, ptc('outer:ptc:1', value(oid)),
+    ...(scenario === 'restart' ? [ptc('outer:ptc:2', value(later))] : []), ptc('outer:ptc:3', value(oid, '/trees/marker'))]
+  if (scenario === 'restart') await appendLater()
+  child.session.ownEvents = () => log
+  const entered = deferred(), release = deferred(), facts = f.ports.sessionFacts.bind(f.ports)
+  if (scenario === 'captured') f.ports.sessionFacts = async (id, control) => {
+    const captured = await facts(id, control)
+    if (id === child.id) { entered.resolve(); await release.promise }
+    return captured
+  }
+  const liveObservation = new AsyncLocalStorage()
+  if (scenario === 'pending') {
+    const authorize = f.ports.authorizeCaller.bind(f.ports)
+    f.ports.authorizeCaller = async (...args) => {
+      if (liveObservation.getStore()) { entered.resolve(); await release.promise }
+      return authorize(...args)
+    }
+  }
+  await f.reopen()
+  let pending
+  try {
+    if (scenario === 'pending') { pending = liveObservation.run(true, appendLater); await entered.promise }
+    await f.read()
+    if (scenario === 'captured') { await entered.promise; await appendLater(); release.resolve() }
+    await until(async () => (await f.read()).worktreeObservations.some(r => r.value.path === '/trees/marker'))
+    if (scenario === 'pending') assert.equal((await f.read()).worktreeObservations.some(r => r.value.path === '/trees/A'), false)
+  } finally { release.resolve(); await pending }
+  const view = await f.read()
+  const row = view.worktreeObservations.find(r => r.value.path === '/trees/A')
+  assert.deepEqual([row.value.callId, row.value.check.facts?.headOid], ['outer:ptc:2', later])
+  assert.equal(row.revision, nativeRevision, 'replay neither appends to nor rewrites the verified generation')
+  assert.equal(requestedPaths.filter(path => path === '/trees/A').length, 1, 'only the native generation may probe the reused path')
+  assert.equal(view.health.find(h => h.scope === 'worktree-observations')?.status, 'unknown', 'the missing creation remains an explicit coverage gap')
+})
+
+test('ordered missing same-path creations backfill, but only the last captured creation gets a Git probe', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('ascending-replay', { parent: 'root', managed: true })
+  const replacement = 'b'.repeat(40)
+  const [descriptor] = child.session.ownEvents()
+  child.session.ownEvents = () => [descriptor, ...[oid, replacement].flatMap((baseCommit, step) => [
+    { type: 'tool/call', data: { turn: 5, step, callId: 'generation-' + step, name: 'enter_worktree' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'generation-' + step, content: [{
+      type: 'text', text: JSON.stringify(success({ baseCommit, created: true }).value),
+    }] } } },
+  ])]
+  f.setRunner(() => gitRunner({ head: replacement }))
+  await f.created(child)
+  await until(async () => (await f.read()).worktreeObservations.some(r => r.value.callId === 'generation-1' && r.value.check.state === 'verified'))
+  assert.equal(f.gitCalls.length, 1, 'the late Git snapshot is not applied to the older historical call')
+  const unit = [...f.units].find(([name]) => name.startsWith('worktree_observations_'))[1]
+  assert.deepEqual((await unit.read()).rows[0].history.map(v => [v.value.callId, v.value.check.state]), [
+    ['generation-0', 'unverified'], ['generation-1', 'unverified'], ['generation-1', 'verified'],
+  ])
 })
 
 test('a PTC sub-dispatch keeps its own call identity inside the outer call', async t => {

@@ -118,9 +118,14 @@ export interface WorktreeObservationBusinessUpdate {
   readonly state: 'open' | 'cleaned'
   readonly notes?: string
 }
+/** Ordering evidence from one authorized, captured native creator log suffix. */
+export interface WorktreeReplayOrder {
+  readonly earlier: (callId: string) => WorktreeObservationInput | undefined
+  readonly stillCurrent: () => boolean
+}
 export interface WorktreeObservations {
-  observe(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationInput, source: 'program' | 'replay'): Promise<{ readonly recorded: boolean; readonly row: WorktreeObservationRow }>
-  check(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationCheckInput): Promise<WorktreeObservationRow>
+  observe(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationInput, source: 'program' | 'replay', order?: WorktreeReplayOrder): Promise<{ readonly recorded: boolean; readonly row: WorktreeObservationRow }>
+  check(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationCheckInput, stillCurrent?: () => boolean): Promise<WorktreeObservationRow>
   updateBusiness(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeObservationBusinessUpdate): Promise<WorktreeObservationRow>
   readCurrent(owner: InstrumentInstance): Promise<WorktreeObservationsCurrentSnapshot>
   query(owner: InstrumentInstance): Promise<WorktreeObservationsSnapshot>
@@ -287,7 +292,7 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
     throw new ControlsError('concurrent-update', 'observation registry changed repeatedly; reload before retrying')
   }
   const observations: WorktreeObservations = {
-    async observe(ownerInput, authorInput, inputInput, source) {
+    async observe(ownerInput, authorInput, inputInput, source, order) {
       const owner = parseOwner(ownerInput), author = parseAuthor(authorInput), input = parseInput(inputInput)
       if (author.kind === 'agent' && author.sessionId !== input.creatorSessionId) throw new ControlsError('access-denied', 'observed creator must match the actual program author')
       const recordedAt = revision(now(), 'recordedAt')
@@ -301,8 +306,20 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
           if (!sameCreation(observed, input, source)) throw new ControlsError('operation-conflict', 'observed call already belongs to another creation payload')
           return freeze({ recorded: false, row: sameCall })
         }
+        // A live creation may arrive while replay is opening or retrying storage. Do not
+        // assign old log evidence to the same checkout during that uncommitted generation.
+        if (order?.stillCurrent() === false)
+          throw new ControlsError('revision-conflict', 'worktree replay source changed before the observation could be ordered')
         const samePath = document.rows.find(row => row.value.creatorSessionId === input.creatorSessionId && row.value.path === input.path)
         if (samePath) {
+          if (source === 'replay') {
+            const earlier = order?.earlier(samePath.value.callId)
+            const current = samePath.history.find(version => version.event === 'observed' && version.value.callId === samePath.value.callId)!
+            // The last observed version is the current creation. A truncated suffix,
+            // contradictory evidence, or an older unrecorded creation cannot advance it.
+            if (earlier === undefined || !sameCreation(current, earlier, 'replay'))
+              throw new ControlsError('revision-conflict', 'worktree replay does not prove a newer creation than the current observation')
+          }
           const value: WorktreeObservationValue = { ...input, check: { state: 'unverified', checkedAt: null, diagnostic: null, facts: null }, business: samePath.value.business }
           const nextRevision = increment(document.revision)
           const nextRow: WorktreeObservationRow = { ...samePath, revision: nextRevision, value, history: [...samePath.history, { revision: nextRevision, recordedAt, event: 'observed', source, author, value }] }
@@ -318,7 +335,7 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
       }
       throw new ControlsError('concurrent-update', 'observation registry changed repeatedly; reload before retrying')
     },
-    async check(ownerInput, authorInput, inputInput) {
+    async check(ownerInput, authorInput, inputInput, stillCurrent = () => true) {
       const owner = parseOwner(ownerInput), author = parseAuthor(authorInput)
       const r = record(inputInput, 'observation check input')
       const observationId = id(r.observationId, 'observationId'), expectedCallId = id(r.expectedCallId, 'expectedCallId')
@@ -326,7 +343,7 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
       // load, including CAS retries; business-only revisions do not replace the creation.
       const commitCheck = (event: WorktreeObservationVersion['event'], check: (row: WorktreeObservationRow) => WorktreeObservationCheck) =>
         change(owner, row => row.observationId === observationId, author, event, 'program', row =>
-          row.value.callId === expectedCallId ? { ...row.value, check: check(row) } : null)
+          row.value.callId === expectedCallId && stillCurrent() ? { ...row.value, check: check(row) } : null)
       if (r.kind === 'facts') {
         const facts = parseFacts(r.facts)
         return commitCheck('verified', () => ({ state: 'verified', checkedAt: revision(now(), 'checkedAt'), diagnostic: null, facts }))

@@ -1128,6 +1128,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // An observation failure never replaces the native tool result.
   const observationLifetime=new AbortController()
   const observationFailures=new Map<string,string>(),failedObservationSessions=new Set<string>()
+  const nativeWorktreeKey=(creator:string,path:string)=>JSON.stringify([creator,path])
+  const pendingNativeWorktrees=new Map<string,number>()
   // A replay permit is retained for deduplication and revoked on collaboration loss. A
   // later enable may start a fresh replay, but cannot revive this permit or its Git check.
   const observationReplays=new Map<string,{workspaceId:string;controller:AbortController}>()
@@ -1306,30 +1308,31 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const parts=stepKey.split(':'),turn=Number(parts[0]),step=Number(parts[1])
     return {turn:Number.isSafeInteger(turn)?turn:null,step:Number.isSafeInteger(step)?step:null}
   }
-  const applyObservationCheck=async(view:SessionControlsView,creator:string,input:WorktreeObservationCheckInput,signal:AbortSignal):Promise<void>=>{
-    if(signal.aborted)return
+  const applyObservationCheck=async(view:SessionControlsView,creator:string,input:WorktreeObservationCheckInput,signal:AbortSignal,stillCurrent:()=>boolean):Promise<void>=>{
+    if(signal.aborted||!stillCurrent())return
     await track(view.instance.instrumentInstanceId,async()=>{
       if(signal.aborted||!await allowsView(view,creator,signal))return
       const registry=await openObservations(view)
-      if(!signal.aborted&&await allowsView(view,creator,signal))await registry.check(view.instance,programAuthor,input)
+      if(!signal.aborted&&await allowsView(view,creator,signal))await registry.check(view.instance,programAuthor,input,()=>!signal.aborted&&stillCurrent())
     })
   }
   /** E2: prove the checkout with the authorized Git runner anchored at the owner session. A
    * creator child may already be disposed; the owner is the live anchor, and inspect carries no
    * workspace-write containment. Unknown stays unknown: no failure is reported as success. */
-  const verifyWorktreeObservation=async(view:SessionControlsView,row:WorktreeObservationRow,signal=observationLifetime.signal):Promise<void>=>{
-    if(signal.aborted)return
+  const verifyWorktreeObservation=async(view:SessionControlsView,row:WorktreeObservationRow,signal=observationLifetime.signal,stillCurrent=()=>true):Promise<void>=>{
+    if(signal.aborted||!stillCurrent())return
     const {observationId,value:{creatorSessionId:creator,path,callId:expectedCallId}}=row
     const generation={observationId,expectedCallId}
     try{
-      if(!await allowsView(view,creator,signal)||signal.aborted)return
+      if(!await allowsView(view,creator,signal)||signal.aborted||!stillCurrent())return
       const probe=await probeWorktree(ports.gitRunnerForSession(view.instance.ownerSessionId,signal),path,signal)
-      if(!probe.exists){await applyObservationCheck(view,creator,{...generation,kind:'absent'},signal);return}
+      if(!stillCurrent())return
+      if(!probe.exists){await applyObservationCheck(view,creator,{...generation,kind:'absent'},signal,stillCurrent);return}
       if(probe.repositoryPath===null||probe.gitCommonDir===null||probe.gitDir===null||probe.pathIdentity===null||probe.headOid===null)throw new ControlsError('invalid-state','probe returned an incomplete identity')
-      await applyObservationCheck(view,creator,{...generation,kind:'facts',facts:{repositoryPath:probe.repositoryPath,gitCommonDir:probe.gitCommonDir,gitDir:probe.gitDir,pathIdentity:probe.pathIdentity,branchRef:probe.branchRef,branchOid:probe.branchOid,headOid:probe.headOid}},signal)
+      await applyObservationCheck(view,creator,{...generation,kind:'facts',facts:{repositoryPath:probe.repositoryPath,gitCommonDir:probe.gitCommonDir,gitDir:probe.gitDir,pathIdentity:probe.pathIdentity,branchRef:probe.branchRef,branchOid:probe.branchOid,headOid:probe.headOid}},signal,stillCurrent)
     }catch(error){
-      if(signal.aborted)return
-      try{await applyObservationCheck(view,creator,{...generation,kind:'failed',diagnostic:String(error).slice(0,1024)},signal)}
+      if(signal.aborted||!stillCurrent())return
+      try{await applyObservationCheck(view,creator,{...generation,kind:'failed',diagnostic:String(error).slice(0,1024)},signal,stillCurrent)}
       catch(writeError){if(!signal.aborted)markObservationFailure(view,writeError)}
     }
   }
@@ -1341,9 +1344,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const creation=worktreeCreationFromValue(exec.name,result.value)
     if(creation===null)return
     const creator=caller.sessionId,position=stepPosition(stepKey)
-    if(!await allowsCollaboration(creator))return
-    const input:WorktreeObservationInput={creatorSessionId:creator,callId:String(exec.callId),rootCallId:String(exec.rootCallId),turn:position.turn,step:position.step,...creation}
+    const pendingKey=nativeWorktreeKey(creator,creation.path)
+    pendingNativeWorktrees.set(pendingKey,(pendingNativeWorktrees.get(pendingKey)??0)+1)
     try{
+      if(!await allowsCollaboration(creator))return
+      const input:WorktreeObservationInput={creatorSessionId:creator,callId:String(exec.callId),rootCallId:String(exec.rootCallId),turn:position.turn,step:position.step,...creation}
       const view=await identity(caller,creator)
       if(ports.readSessionPolicy===undefined&&!view.policy.extensionEnabled)return
       const observation=await track(view.instance.instrumentInstanceId,async()=>{
@@ -1360,6 +1365,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         failedObservationSessions.add(creator)
         observationFailures.set(known===undefined?'session:'+creator:known,String(error).slice(0,1024))
       }
+    }finally{
+      const remaining=pendingNativeWorktrees.get(pendingKey)!-1
+      if(remaining===0)pendingNativeWorktrees.delete(pendingKey);else pendingNativeWorktrees.set(pendingKey,remaining)
     }
   }
   /** E4: reconstruct missing rows from durable session events of live descendant sessions. The
@@ -1390,23 +1398,40 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if(child===undefined||child.instance.instrumentInstanceId!==key||!await canObserveCreator()||signal.aborted)continue
         const facts=await ports.sessionFacts(creatorSessionId,signal)
         if(!await eligible()||!await canObserveCreator())continue
-        for(const input of scanObservedCreations(facts.events,creatorSessionId)){
+        const creations=scanObservedCreations(facts.events,creatorSessionId)
+        const uniqueCalls=new Map<string,{readonly input:WorktreeObservationInput;readonly position:number}|null>(),lastPath=new Map<string,number>()
+        for(const [position,input] of creations.entries()){
+          uniqueCalls.set(input.callId,uniqueCalls.has(input.callId)?null:{input,position})
+          lastPath.set(input.path,position)
+        }
+        for(const [position,input] of creations.entries()){
           if(signal.aborted)return
+          const pendingKey=nativeWorktreeKey(creatorSessionId,input.path)
+          const stillCurrent=()=>!signal.aborted&&ports.liveAgent(creatorSessionId)===agent&&!pendingNativeWorktrees.has(pendingKey)
+          const earlier=(callId:string)=>{
+            const prior=uniqueCalls.get(callId)
+            return prior&&uniqueCalls.get(input.callId)&&prior.position<position?prior.input:undefined
+          }
           // The snapshot never awaits replay. Queue admission here so a policy save cannot
           // slip between eligibility and starting the observation's durable append.
           const observation=await queue.run(async()=>{
             if(!await eligible()||!await canObserveCreator())return
             const registry=await openObservations(view)
             if(!await canObserveCreator())return
-            try{return await registry.observe(view.instance,programAuthor,input,'replay')}
+            try{return await registry.observe(view.instance,programAuthor,input,'replay',{earlier,stillCurrent})}
             catch(error){
               // A conflicting entry cannot be replayed, but it does not invalidate
               // an independent creation later in the same authorized event suffix.
-              if(!(error instanceof ControlsError)||error.code!=='operation-conflict')throw error
+              if(!(error instanceof ControlsError)||!['operation-conflict','revision-conflict'].includes(error.code))throw error
               if(await canObserveCreator()&&!signal.aborted)markObservationFailure(view,error)
             }
           })
-          if(observation?.recorded){touchState(key);void verifyWorktreeObservation(view,observation.row,signal)}
+          if(observation?.recorded){
+            touchState(key)
+            // An older creation can be retained unverified, but a probe of today’s
+            // checkout cannot prove a pre-replacement generation.
+            if(lastPath.get(input.path)===position)void verifyWorktreeObservation(view,observation.row,signal,stillCurrent)
+          }
         }
       }
     }catch(error){
