@@ -32,6 +32,11 @@ export interface SupervisionLedgerSummary {
     readonly supportFiles: readonly string[];
     /** Distinct support writes newer than the last proved product write; null when that gap is unknown. */
     readonly supportFilesAfterProduct: number | null;
+    /** Requested short window, independent of the 24h aggregates and preview. */
+    readonly fastSupport?: {
+        readonly minutes: number;
+        readonly filesAfterProduct: number | null;
+    };
     readonly lastProductAt: string | null;
     readonly noProductHours: number | null;
     readonly supportOnly: boolean;
@@ -69,7 +74,7 @@ export declare class SupervisionLedger {
     }): void;
     summary(ownerSessionId: string, roots: SupervisionLedgerRoots, now?: number, windowHours?: number, scope?: SupervisionTicketRef | {
         readonly sessionId: string;
-    }): SupervisionLedgerSummary;
+    }, fastWindowMinutes?: number): SupervisionLedgerSummary;
     /** Attach an observed assignment to one session's not-yet-attributed events. */
     tagSession(ownerSessionId: string, sessionId: string, tickets: readonly SupervisionTicketRef[]): void;
     clear(): void;

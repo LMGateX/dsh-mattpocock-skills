@@ -45,6 +45,10 @@ export interface ModelCurrent extends ModelIdentity {
 export declare function sourceKey(domain: string, ...ids: readonly unknown[]): string;
 export declare function sourceVersion(value: unknown): string;
 export declare function modelSource(domain: string, ids: readonly unknown[], version: number | string, value: unknown): ModelSource;
+/** A persisted program diagnostic can contain arbitrary backend text; do not inspect its
+ * wording or redact authored fields on the surrounding record. */
+export declare function modelBackendDiagnostic<T extends object>(value: T): T;
+export declare function modelObservationDiagnostic<T extends object>(value: T): T;
 /** One model adapter per Host mount; all tools share these stateless authenticated selectors. */
 export declare function createModelTools(runtime: RuntimeFacade): {
     identity: (caller: HostCaller, signal: AbortSignal) => Promise<ModelIdentity>;

@@ -59,8 +59,8 @@ export interface SupervisionDocument {
 }
 export declare function initialSupervisionDocument(ownerSessionId: string, workspaceId: string, now: number): SupervisionDocument;
 export declare function parseSupervisionDocument(value: unknown): SupervisionDocument;
-/** A 24h support-only rollup and a proved recent gap are different facts. */
-export declare function hasSupervisionSupportSurge(summary: SupervisionLedgerSummary, settings: SupervisionSettings, now: number): boolean;
+/** A short support surge is not authority to push an alert into the owner's input. */
+export declare function hasSupervisionDeliveryEvidence(summary: SupervisionLedgerSummary, settings: SupervisionSettings, now: number): boolean;
 export declare function decideSupervisionTrigger(document: SupervisionDocument, settings: SupervisionSettings, summary: SupervisionLedgerSummary, now: number, ticketSuspicionMode?: 'auto' | 'off', suspicionEvidence?: SupervisionLedgerSummary | null): SupervisionTrigger | null;
 export declare function deterministicReview(trigger: SupervisionTrigger, summary: SupervisionLedgerSummary): SupervisionReview;
 export declare function makeSupervisionEpisode(input: {

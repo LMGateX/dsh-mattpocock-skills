@@ -80,7 +80,7 @@ export declare function canonicalJson(value: unknown, signal?: AbortSignal): str
 export declare function sourceKey(domain: string, recordId: string): string;
 type ModelSourceIdentity = Pick<ModelSource, 'domain' | 'key' | 'sourceVersion'>;
 /** One instance per plugin mount, shared by every model tool and record.detail.
- * Bounded encoded selected bodies are useful only after fresh resolution of the exact
+ * Bounded encoded bodies or byte indexes are useful only after fresh resolution of the exact
  * previously verified immutable source object. No source object is retained or authorized by this cache. */
 export declare function createModelOutput(options?: {
     secret?: Uint8Array;

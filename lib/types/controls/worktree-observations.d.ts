@@ -124,12 +124,17 @@ export interface WorktreeObservationBusinessUpdate {
     readonly state: 'open' | 'cleaned';
     readonly notes?: string;
 }
+/** Ordering evidence from one authorized, captured native creator log suffix. */
+export interface WorktreeReplayOrder {
+    readonly earlier: (callId: string) => WorktreeObservationInput | undefined;
+    readonly stillCurrent: () => boolean;
+}
 export interface WorktreeObservations {
-    observe(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationInput, source: 'program' | 'replay'): Promise<{
+    observe(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationInput, source: 'program' | 'replay', order?: WorktreeReplayOrder): Promise<{
         readonly recorded: boolean;
         readonly row: WorktreeObservationRow;
     }>;
-    check(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationCheckInput): Promise<WorktreeObservationRow>;
+    check(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, input: WorktreeObservationCheckInput, stillCurrent?: () => boolean): Promise<WorktreeObservationRow>;
     updateBusiness(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeObservationBusinessUpdate): Promise<WorktreeObservationRow>;
     readCurrent(owner: InstrumentInstance): Promise<WorktreeObservationsCurrentSnapshot>;
     query(owner: InstrumentInstance): Promise<WorktreeObservationsSnapshot>;
