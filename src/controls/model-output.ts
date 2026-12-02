@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { setImmediate as yieldToCaller } from 'node:timers/promises'
+import { types } from 'node:util'
 
 /** Model-facing output only. Adapters select authorized domain facts before calling. */
 export interface ModelBinding {
@@ -116,7 +117,7 @@ function* stringParts(text: string): Generator<string> {
   }
   yield '"'
 }
-function* canonicalParts(value: unknown, signal?: AbortSignal): Generator<string> {
+function* canonicalParts(value: unknown, signal?: AbortSignal, observeObject?: (value: object) => void): Generator<string> {
   const ancestors = new Set<object>()
   function* encode(item: unknown, depth: number): Generator<string> {
     signal?.throwIfAborted()
@@ -127,6 +128,7 @@ function* canonicalParts(value: unknown, signal?: AbortSignal): Generator<string
     if (typeof item !== 'object' || ancestors.has(item)) throw new ModelOutputError('invalid-content', 'Selected content must be acyclic JSON data')
     const prototype = Object.getPrototypeOf(item)
     if (!Array.isArray(item) && prototype !== Object.prototype && prototype !== null) throw new ModelOutputError('invalid-content', 'Selected content must contain only JSON objects')
+    observeObject?.(item)
     ancestors.add(item)
     try {
       if (Array.isArray(item)) {
@@ -158,12 +160,15 @@ function* canonicalParts(value: unknown, signal?: AbortSignal): Generator<string
   yield* encode(value, 0)
 }
 
-/** Awaited cooperative encoding, not a timer loop, background worker or retained cache. */
-async function selectedContent(value: unknown, signal?: AbortSignal): Promise<{ bytes: Buffer; contentHash: string }> {
+/** Awaited cooperative encoding, with immutability verified during the canonical walk. */
+async function selectedContent(value: unknown, signal?: AbortSignal) {
   const chunks: Buffer[] = []
   const hash = createHash('sha256')
+  let reusable = value !== null && typeof value === 'object'
   let sinceYield = 0
-  for (const part of canonicalParts(value, signal)) {
+  for (const part of canonicalParts(value, signal, item => {
+    if (reusable && (types.isProxy(item) || !Object.isFrozen(item))) reusable = false
+  })) {
     signal?.throwIfAborted()
     const bytes = Buffer.from(part, 'utf8')
     chunks.push(bytes)
@@ -176,7 +181,7 @@ async function selectedContent(value: unknown, signal?: AbortSignal): Promise<{ 
     }
   }
   signal?.throwIfAborted()
-  return { bytes: Buffer.concat(chunks), contentHash: hash.digest('hex') }
+  return { bytes: Buffer.concat(chunks), contentHash: hash.digest('hex'), reusable }
 }
 
 export function sourceKey(domain: string, recordId: string): string {
@@ -187,7 +192,8 @@ const SOURCE_DOMAINS: readonly string[] = ['records', 'windows', 'assignment', '
 const TOKEN_LIMIT = 4096
 const REPRESENTATION_VERSION = 2
 function digest(value: unknown): string { return createHash('sha256').update(canonicalJson(value)).digest('hex') }
-function validSource(source: ModelSource): void {
+type ModelSourceIdentity = Pick<ModelSource, 'domain' | 'key' | 'sourceVersion'>
+function validSource(source: ModelSourceIdentity): void {
   if (!SOURCE_DOMAINS.includes(source.domain) || typeof source.key !== 'string' || !source.key || Buffer.byteLength(source.key) > 1024
     || (typeof source.sourceVersion !== 'string' && typeof source.sourceVersion !== 'number')
     || (typeof source.sourceVersion === 'number' && !Number.isFinite(source.sourceVersion))
@@ -196,18 +202,36 @@ function validSource(source: ModelSource): void {
   }
 }
 interface ContentSelector { domain: ModelSourceDomain; key: string; version: string; hash: string }
+const CONTENT_CACHE_BYTES = 4 * 1024 * 1024
+const CONTENT_CACHE_ENTRIES = 8
+interface VerifiedContent { readonly source: WeakRef<object>; readonly bytes: Buffer; readonly contentHash: string }
 
 /** One instance per plugin mount, shared by every model tool and record.detail.
- * Only cryptographic configuration is retained: no body, row, locator or old-version cache.
- * Caller authorization and FIFO/cancellation remain the domain Adapter's responsibility. */
+ * Bounded encoded selected bodies are useful only after fresh resolution of the exact
+ * previously verified immutable source object. No source object is retained or authorized by this cache. */
 export function createModelOutput(options: { secret?: Uint8Array; mountEpoch?: string; representationVersion?: number } = {}) {
   const secret = options.secret === undefined ? randomBytes(32) : Buffer.from(options.secret)
   if (secret.length !== 32) throw new ModelOutputError('invalid-configuration', 'Model output secret must contain 32 bytes')
   const mount = digest(options.mountEpoch ?? randomBytes(32).toString('hex'))
   const representation = options.representationVersion ?? REPRESENTATION_VERSION
   if (!Number.isSafeInteger(representation) || representation < 1) throw new ModelOutputError('invalid-configuration', 'Representation version must be a positive integer')
+  const verified = new Map<string, VerifiedContent>()
+  let verifiedBytes = 0
+  function forget(key: string) {
+    const prior = verified.get(key)
+    if (prior !== undefined) { verifiedBytes -= prior.bytes.length; verified.delete(key) }
+  }
+  function remember(key: string, entry: VerifiedContent) {
+    forget(key)
+    verified.set(key, entry)
+    verifiedBytes += entry.bytes.length
+    while (verified.size > CONTENT_CACHE_ENTRIES || verifiedBytes > CONTENT_CACHE_BYTES) forget(verified.keys().next().value!)
+  }
+  function selectorPayload(type: 'content' | 'page', binding: ModelBinding, fields: object): string {
+    return canonicalJson({ schema: 2, representation, mount, binding: digest(binding), type, ...fields })
+  }
   function seal(type: 'content' | 'page', binding: ModelBinding, fields: object): string {
-    const payload = canonicalJson({ schema: 2, representation, mount, binding: digest(binding), type, ...fields })
+    const payload = selectorPayload(type, binding, fields)
     const iv = randomBytes(12)
     const cipher = createCipheriv('aes-256-gcm', secret, iv)
     cipher.setAAD(Buffer.from('mattpocock-model-output-v2'))
@@ -260,20 +284,52 @@ export function createModelOutput(options: { secret?: Uint8Array; mountEpoch?: s
     },
     locator(binding: ModelBinding, source: ModelSource): string {
       validSource(source)
-      return seal('content', binding, { domain: source.domain, key: source.key, version: digest(source.sourceVersion), hash: createHash('sha256').update(canonicalJson(source.value)).digest('hex') })
+      const hash = createHash('sha256')
+      for (const part of canonicalParts(source.value)) hash.update(part)
+      return seal('content', binding, { domain: source.domain, key: source.key, version: digest(source.sourceVersion), hash: hash.digest('hex') })
+    },
+    /** Size the exact wire token with no body access. Every digest is 64 ASCII bytes,
+     * GCM preserves payload length and adds a 12-byte IV and 16-byte tag. */
+    locatorPlaceholder(binding: ModelBinding, source: ModelSourceIdentity): string {
+      validSource(source)
+      const payload = selectorPayload('content', binding, { domain: source.domain, key: source.key, version: digest(source.sourceVersion), hash: '0'.repeat(64) })
+      const size = 3 + Math.ceil((Buffer.byteLength(payload) + 28) * 4 / 3)
+      if (size > TOKEN_LIMIT) throw new ModelOutputError('invalid-selector', 'Selected locator identity exceeds its bounded representation')
+      return 'x'.repeat(size)
     },
     async readContent(binding: ModelBinding, request: { locator: string; offset?: number }, resolve: AuthorizedSourceResolver, signal?: AbortSignal) {
       signal?.throwIfAborted()
       const selector = contentSelector(binding, request.locator)
+      const cacheKey = canonicalJson([digest(binding), selector.domain, selector.key, selector.version, selector.hash])
       const source = await resolve({ domain: selector.domain, key: selector.key }, signal)
       signal?.throwIfAborted()
-      if (source === null) throw new ModelOutputError('unavailable', 'Selected source is unavailable in current authorized coverage')
+      if (source === null) {
+        forget(cacheKey)
+        throw new ModelOutputError('unavailable', 'Selected source is unavailable in current authorized coverage')
+      }
       validSource(source)
       if (source.domain !== selector.domain || source.key !== selector.key || digest(source.sourceVersion) !== selector.version) {
+        forget(cacheKey)
         throw new ModelOutputError('revision-conflict', 'Selected content changed; reopen its current view before reading', 'content-version-changed')
       }
-      const { bytes, contentHash } = await selectedContent(source.value, signal)
-      if (contentHash !== selector.hash) throw new ModelOutputError('revision-conflict', 'Selected content changed; reopen its current view before reading', 'content-version-changed')
+      const value = source.value
+      let encoded: { bytes: Buffer; contentHash: string }
+      const prior = verified.get(cacheKey)
+      if (prior !== undefined && value !== null && typeof value === 'object' && prior.source.deref() === value) {
+        // Same object, not just the same id, version, or a caller-supplied hash.
+        verified.delete(cacheKey)
+        verified.set(cacheKey, prior)
+        encoded = prior
+      } else {
+        forget(cacheKey)
+        const fresh = await selectedContent(value, signal)
+        if (fresh.contentHash !== selector.hash) throw new ModelOutputError('revision-conflict', 'Selected content changed; reopen its current view before reading', 'content-version-changed')
+        if (fresh.reusable && fresh.bytes.length <= CONTENT_CACHE_BYTES && value !== null && typeof value === 'object') {
+          remember(cacheKey, { source: new WeakRef(value), bytes: fresh.bytes, contentHash: fresh.contentHash })
+        }
+        encoded = fresh
+      }
+      const { bytes, contentHash } = encoded
       const totalBytes = bytes.length
       const offset = request.offset ?? 0
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > totalBytes || (offset < totalBytes && (bytes[offset]! & 0xc0) === 0x80)) {

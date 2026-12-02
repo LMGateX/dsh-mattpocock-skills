@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, Hash } from 'node:crypto'
 import { test } from 'node:test'
-import { caller, mountedFixture, policy, signal, workflow } from './fixtures/runtime-host.mjs'
+import { caller, mountedFixture, operator, policy, signal, workflow } from './fixtures/runtime-host.mjs'
 
 // Approved public seam: mounted SDK execution/render plus RuntimeFacade's authorized full detail.
-// No production profile, private projector, monkey-patched serializer, or live session evidence.
+// Counters at the retained storage and crypto boundaries; only synthetic bodies are observed.
 const bytes = value => Buffer.byteLength(JSON.stringify(value))
 async function read(f, name, request, agent = f.root) {
   const result = await f.execute(name, { request }, agent)
@@ -40,7 +40,29 @@ async function body(f, locator) {
 }
 
 test('large history pages advance from the emitted row; detail distinguishes missing, deferred and purged bodies', async t => {
-  const f = await mountedFixture(t)
+  let sourceReads = 0, historyReads = 0, countWork = false
+  const encodedBodies = []
+  const update = Hash.prototype.update
+  t.mock.method(Hash.prototype, 'update', function (data, ...args) {
+    if (countWork) {
+      const text = typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : ''
+      for (const matched of text.matchAll(/Synthetic-History-Body-(\d+)-/g)) encodedBodies.push(Number(matched[1]))
+    }
+    return update.call(this, data, ...args)
+  })
+  const f = await mountedFixture(t, { runtimeCreated(runtime, ports) {
+    const readSource = runtime.readModelSource.bind(runtime)
+    runtime.readModelSource = (...args) => {
+      if (countWork && args[2].domain === 'history') sourceReads++
+      return readSource(...args)
+    }
+    const open = ports.openUnitStorage.bind(ports)
+    ports.openUnitStorage = async (name, ...args) => {
+      const store = await open(name, ...args)
+      if (!name.startsWith('history_')) return store
+      return { read() { if (countWork) historyReads++; return store.read() }, compareAndSwap: store.compareAndSwap.bind(store) }
+    }
+  } })
   await f.saveEnabledFixturePolicy(policy())
   // Tracer fails on the old model contract before creating the large fixture.
   await read(f, 'mattpocock_record', { action: 'read' })
@@ -51,12 +73,19 @@ test('large history pages advance from the emitted row; detail distinguishes mis
     operationId: 'history-decision-' + index, expectedRevision: index + 1, workflowId: 'flow',
     action: 'put-decision', decisionId: 'D' + '\\'.repeat(64) + index, value: {
       question: 'Question-' + index + ' ' + '\n'.repeat(9000), status: 'pending', pending: true,
-      result: 'Canonical body ' + index + ' 漢😀\\"' } }, signal())
+      result: 'Synthetic-History-Body-' + index + '-' + ' 漢😀\\"' } }, signal())
   const ids = [], sequences = []
   let next = { tool: 'mattpocock_history', request: { action: 'query', query: { kind: 'decision', limit: 100 } } }, pages = 0
   do {
+    countWork = pages === 0
     const page = await read(f, next.tool, next.request)
-    if (pages === 0) t.diagnostic(JSON.stringify({ firstPageRows: page.rows.length, firstPageBytes: bytes(page), firstPageHasLocator: Boolean(page.rows[0]?.detail?.locator) }))
+    countWork = false
+    if (pages === 0) {
+      t.diagnostic(JSON.stringify({ firstPageRows: page.rows.length, firstPageBytes: bytes(page), historyReads, sourceReads, bodyHashes: encodedBodies.length }))
+      assert.equal(sourceReads, 0, 'a page must not independently authorize/resolve each history row')
+      assert.ok(historyReads <= 4, 'capture plus page selection may read retained storage a constant number of times')
+      assert.deepEqual(encodedBodies, page.rows.map(row => Number(JSON.parse(row.recordId)[1].match(/\d+$/)[0])), 'only emitted bodies pay the full locator hash cost')
+    }
     assert.ok(page.rows.length > 0, 'nonempty retained query makes progress')
     for (const row of page.rows) { ids.push(row.historyId); sequences.push(row.sequence) }
     if (page.nextCursor !== null) assert.equal(page.nextCursor.after, page.rows.at(-1).sequence)
@@ -112,4 +141,74 @@ test('large history pages advance from the emitted row; detail distinguishes mis
   const childBody = await f.execute('mattpocock_record', { request: { action: 'detail', locator: detail.rows.at(-1).detail.locator } }, f.child)
   assert.equal(childBody.isError, true, 'a locator is not an access grant')
   t.diagnostic(JSON.stringify({ retainedDecisions: count, queryPages: pages, maximumReadBytes: 65536 }))
+})
+
+test('warm history continuation reauthorizes and rereads its source without hashing the unchanged body', async t => {
+  const marker = 'Synthetic-Continuation-Marker'
+  let hashUpdates = 0, reads = 0
+  const update = Hash.prototype.update
+  t.mock.method(Hash.prototype, 'update', function (data, ...args) {
+    if ((typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : '').includes(marker)) hashUpdates++
+    return update.call(this, data, ...args)
+  })
+  const f = await mountedFixture(t, { runtimeCreated(_runtime, ports) {
+    const open = ports.openUnitStorage.bind(ports)
+    ports.openUnitStorage = async (name, ...args) => {
+      const store = await open(name, ...args)
+      if (!name.startsWith('history_')) return store
+      return { read() { reads++; return store.read() }, compareAndSwap: store.compareAndSwap.bind(store) }
+    }
+  } })
+  await f.saveEnabledFixturePolicy(policy())
+  await read(f, 'mattpocock_record', { action: 'apply', command: { action: 'put-workflow', operationId: 'content-flow', expectedRevision: 0, workflowId: 'flow', value: workflow } })
+  await read(f, 'mattpocock_record', { action: 'apply', command: { action: 'put-decision', operationId: 'content-decision', expectedRevision: 1, workflowId: 'flow', decisionId: 'D', value: { question: 'Question?', status: 'pending', pending: true, result: marker + '漢😀\"'.repeat(12000), context: '文字\\'.repeat(12000) } } })
+  const page = await read(f, 'mattpocock_history', { action: 'query', query: { kind: 'decision' } })
+  const row = page.rows[0], locator = row.detail.locator
+  const first = await read(f, 'mattpocock_record', { action: 'detail', locator })
+  assert.equal(first.done, false)
+  reads = hashUpdates = 0
+  const next = await read(f, first.next.tool, first.next.request)
+  assert.equal(next.contentHash, first.contentHash)
+  assert.equal(next.offset, first.nextOffset)
+  assert.equal(reads, 1, 'continuation still proves current storage availability')
+  t.diagnostic(JSON.stringify({ selectedBodyBytes: first.totalBytes, nextEnvelopeBytes: bytes(next), rereads: reads, hashUpdates }))
+  assert.equal(hashUpdates, 0, 'the already verified exact source must not be re-encoded or hashed')
+  const otherCaller = await f.execute(first.next.tool, { request: first.next.request }, f.child)
+  assert.equal(otherCaller.isError, true, 'a warm owner locator grants nothing to another session')
+  await read(f, 'mattpocock_history', { action: 'purge', historyIds: [row.historyId] })
+  const removed = await f.execute(first.next.tool, { request: first.next.request })
+  assert.equal(removed.isError, true, 'a warm cache cannot retain access after purge')
+})
+
+test('a warm history locator cannot continue after collaboration policy revocation', async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  await read(f, 'mattpocock_record', { action: 'apply', command: { action: 'put-workflow', operationId: 'revoked-flow', expectedRevision: 0, workflowId: 'flow', value: workflow } })
+  const page = await read(f, 'mattpocock_history', { action: 'query', query: { kind: 'workflow' } })
+  const request = { action: 'detail', locator: page.rows[0].detail.locator }
+  await read(f, 'mattpocock_record', request)
+  await f.runtime.savePolicy(operator, { ...policy(), extensionEnabled: false }, 1, signal())
+  const denied = await f.execute('mattpocock_record', { request })
+  assert.equal(denied.isError, true, 'a warm encoded result cannot bypass current collaboration policy')
+})
+
+test('mounted history reports a safe source refresh failure without changing the operator result', async t => {
+  const marker = 'SYNTHETIC_HISTORY_BACKEND_DETAIL'
+  let failing = false
+  const f = await mountedFixture(t, { runtimeCreated(_runtime, ports) {
+    const read = ports.instrumentStorage.read.bind(ports.instrumentStorage)
+    ports.instrumentStorage.read = (...args) => {
+      if (failing) throw new Error(marker)
+      return read(...args)
+    }
+  } })
+  await f.saveEnabledFixturePolicy(policy())
+  failing = true
+  const request = { action: 'query', query: { kind: 'workflow' } }
+  const model = await read(f, 'mattpocock_history', request)
+  assert.equal(model.sourceRefresh.status, 'unknown')
+  assert.ok(model.sourceRefresh.failures.includes('records: unavailable'))
+  assert.ok(!JSON.stringify(model).includes(marker))
+  const operatorRead = await f.runtime.historyAction(operator, 'root', request, signal())
+  assert.ok(operatorRead.sourceRefresh.failures.some(stage => stage.includes(marker)))
 })

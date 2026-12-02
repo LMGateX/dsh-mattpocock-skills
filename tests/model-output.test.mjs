@@ -173,6 +173,23 @@ test('source version fences reject before attempting to encode replacement conte
   await assert.rejects(model.readContent(binding, { locator }, () => ({ ...source, sourceVersion: 4, value: { unsupported: Infinity } })), { code: 'revision-conflict', reason: 'content-version-changed' })
 })
 
+test('warm verified content never substitutes for current resolution or a different exact source', async () => {
+  const model = output.createModelOutput()
+  const source = selected(Object.freeze({ body: Object.freeze({ text: 'selection' }) }))
+  const locator = model.locator(binding, source)
+  const initial = await model.readContent(binding, { locator }, () => source)
+  const late = new AbortController(), cancellation = new Error('cancel warm read')
+  await assert.rejects(model.readContent(binding, { locator }, () => { late.abort(cancellation); return source }, late.signal), error => error === cancellation)
+  const denied = new Error('current resolver denied')
+  await assert.rejects(model.readContent(binding, { locator }, () => { throw denied }), error => error === denied)
+  const sameVersionOtherContent = selected(Object.freeze({ body: Object.freeze({ text: 'replacement' }) }))
+  await assert.rejects(model.readContent(binding, { locator }, () => sameVersionOtherContent), { code: 'revision-conflict', reason: 'content-version-changed' })
+  const shallow = selected(Object.freeze({ body: { text: 'selection' } }))
+  assert.deepEqual(await model.readContent(binding, { locator }, () => shallow), initial)
+  shallow.value.body.text = 'mutation under a frozen wrapper'
+  await assert.rejects(model.readContent(binding, { locator }, () => shallow), { code: 'revision-conflict', reason: 'content-version-changed' })
+})
+
 test('final budget edges cannot be relaxed above the fixed read or receipt maximum', () => {
   const base = output.jsonBytes(output.modelEnvelope('current', {}, { data: '' }))
   assert.equal(output.jsonBytes(output.modelEnvelope('current', {}, { data: 'x'.repeat(65536 - base) })), 65536)

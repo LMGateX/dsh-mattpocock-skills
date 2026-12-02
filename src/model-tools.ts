@@ -6,6 +6,7 @@ import { ControlsError, record } from './controls/validation.js'
 import type { InstrumentScope } from './controls/instruments.js'
 import type { InstrumentInstance } from './controls/state.js'
 import type { HostCaller } from './controls/remote-contract.js'
+import type { HistoryRow } from './controls/history.js'
 
 /** Plugin-private model seam. Sources contain one authorized current object, never a document. */
 export interface ModelIdentity {
@@ -14,6 +15,8 @@ export interface ModelIdentity {
   readonly sessionId: string
   readonly scope: InstrumentScope
 }
+/** Called inside the runtime history effect, after reauthorizing the scoped immutable cut. */
+export type ModelHistoryProjector = (identity: ModelIdentity, result: unknown, sources: readonly HistoryRow[]) => unknown
 export interface ModelSource {
   readonly domain: string
   readonly key: string
@@ -162,28 +165,38 @@ export function createModelTools(runtime: RuntimeFacade) {
     if(raw.query!==undefined)return page(who,sources[q.kind??'workspace']!,q,'mattpocock_controls',q.kind??'workspace',extra)
     return modelEnvelope('current',identityFields(who),{...extra,collections:Object.fromEntries(Object.entries(sources).map(([kind,c])=>[kind,{shown:0,total:c.rows.length,more:c.rows.length>0,query:{tool:'mattpocock_controls',action:'read',query:{kind,limit:20}}}]))})
   }
-  const history=async(who:ModelIdentity,raw:Record<string,unknown>,result:unknown,signal:AbortSignal)=>{
+  const history=(who:ModelIdentity,raw:Record<string,unknown>,result:unknown,sources:readonly HistoryRow[],signal:AbortSignal)=>{
     const data=object(result)
-    if(raw.action!=='query'&&raw.action!=='detail')return receipt('mattpocock_history',who,raw,data)
-    const rows=[] as {source:Record<string,unknown>;value:Record<string,unknown>}[]
-    for(const entry of list(data.rows)){
-      signal.throwIfAborted();const row=object(entry)
-      let locator:string|null=null
-      if(row.purged!==true){
-        const source=raw.action==='detail'?modelSource('history',[row.historyId],String(row.version),row):(await runtime.readModelSource!(who.caller,who.sessionId,{domain:'history',key:sourceKey('history',row.historyId)},signal)).source
-        if(source)locator=output.locator(binding(who),contentSource(source))
-      }
-      rows.push({source:row,value:{historyId:row.historyId,sequence:row.sequence,kind:row.kind,recordId:row.recordId,version:row.version,purged:row.purged,sourceDomain:row.sourceDomain,...previewFields({summary:row.summary??null},192),...(locator===null?{coverage:row.purged?'purged':'unavailable'}:{detail:{tool:'mattpocock_record',action:'detail',locator}})}})
+    const rows=list(data.rows).map(object),bound=binding(who),query=object(raw.query),isQuery=raw.action==='query'
+    const identity=identityFields(who),sourceRefresh=previewFields(object(data.sourceRefresh))
+    const historyIds=list(raw.historyIds),missingIds=new Set(list(data.missingHistoryIds))
+    if(rows.length!==sources.length)throw new ControlsError('feature-disabled','verified history projection capability unavailable')
+    const staged: {value:Record<string,unknown>;source:ContentSource|null}[]=[]
+    const stage=(row:Record<string,unknown>,index:number)=>{
+      const selected=sources[index]!
+      signal.throwIfAborted()
+      if(selected.historyId!==row.historyId||selected.version!==row.version||selected.purged!==row.purged)throw new ControlsError('revision-conflict','history publication cut changed')
+      const source=selected.purged?null:contentSource(modelSource('history',[selected.historyId],selected.version,selected))
+      const value={historyId:row.historyId,sequence:row.sequence,kind:row.kind,recordId:row.recordId,version:row.version,purged:row.purged,sourceDomain:row.sourceDomain,...previewFields({summary:row.summary??null},192),...(
+        source===null?{coverage:'purged'}:{detail:{tool:'mattpocock_record',action:'detail',locator:output.locatorPlaceholder(bound,source)}})}
+      return {value,source}
     }
-    return packModelRows({rows,limit:100,makeEnvelope:(emitted,index,more)=>{
-      const last=index<0?null:rows[index]!.source,query=object(raw.query)
+    const packed=packModelRows({rows,limit:100,makeEnvelope:(emitted,index,more)=>{
+      const last=rows[index]
       // Freeze the original cut but advance only to the last sequence actually delivered.
-      const cursor=raw.action!=='query'?null:more&&last?{...who.instance,cut:data.cut,after:last.sequence,kind:query.kind??null,recordId:query.recordId??null}:data.nextCursor??null
-      const emittedIds=new Set(emitted.map(row=>row.source.historyId))
-      const remainingHistoryIds=list(raw.historyIds).filter(id=>!emittedIds.has(id)&&!list(data.missingHistoryIds).includes(id))
-      const next=raw.action==='query'?(cursor===null?null:{tool:'mattpocock_history',request:{action:'query',query:{...query,cursor}}}):remainingHistoryIds.length?{tool:'mattpocock_history',request:{action:'detail',historyIds:remainingHistoryIds}}:null
-      return modelEnvelope(raw.action==='query'?'page':'detail',identityFields(who),{revision:data.revision,coverage:data.coverage,notRecorded:data.notRecorded,sourceRevisions:data.sourceRevisions,sourceRefresh:previewFields(object(data.sourceRefresh)),rows:emitted.map(row=>row.value),shown:emitted.length,next,...(raw.action==='query'?{cut:data.cut,total:data.total,more:more||cursor!==null,nextCursor:cursor}:{missingHistoryIds:data.missingHistoryIds,remainingHistoryIds})})
+      const cursor=!isQuery?null:more&&last?{...who.instance,cut:data.cut,after:last.sequence,kind:query.kind??null,recordId:query.recordId??null}:data.nextCursor??null
+      const emittedIds=isQuery?null:new Set(emitted.map(row=>row.historyId))
+      const remainingHistoryIds=emittedIds===null?[]:historyIds.filter(id=>!emittedIds.has(id)&&!missingIds.has(id))
+      const next=isQuery?(cursor===null?null:{tool:'mattpocock_history',request:{action:'query',query:{...query,cursor}}}):remainingHistoryIds.length?{tool:'mattpocock_history',request:{action:'detail',historyIds:remainingHistoryIds}}:null
+      return modelEnvelope(isQuery?'page':'detail',identity,{revision:data.revision,coverage:data.coverage,notRecorded:data.notRecorded,sourceRevisions:data.sourceRevisions,sourceRefresh,rows:emitted.map((row,i)=>(staged[i]??=stage(row,i)).value),shown:emitted.length,next,...(isQuery?{cut:data.cut,total:data.total,more:more||cursor!==null,nextCursor:cursor}:{missingHistoryIds:data.missingHistoryIds,remainingHistoryIds})})
     }})
+    // Placeholder and locator have exactly the same JSON byte cost. Only delivered
+    // rows pay for canonical body encoding/hash or authenticated token encryption.
+    return {...packed,rows:packed.rows.map((row,i)=>{
+      signal.throwIfAborted()
+      const source=staged[i]!.source
+      return source===null?row:{...row,detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(bound,source)}}
+    })}
   }
   const mutationOutcome=(result:unknown)=>{const outcome=runtime.modelMutationOutcome?.(result);return outcome?{historyCapture:{status:outcome.historyCapture.status,diagnostic:outcome.historyCapture.diagnostic===null?null:previewText(outcome.historyCapture.diagnostic,384).text}}:{}}
   const recommendationFacts=(data:Record<string,unknown>,command:Record<string,unknown>):Record<string,unknown>=>{
@@ -233,7 +246,7 @@ export function createModelTools(runtime: RuntimeFacade) {
     const data=object(result)
     if(data.schemaVersion===2)return result
     if(name==='mattpocock_controls')return policy(who,raw,result)
-    if(name==='mattpocock_history')return history(who,raw,result,signal)
+    if(name==='mattpocock_history')return raw.action==='query'||raw.action==='detail'?history(who,raw,result,[],signal):receipt(name,who,raw,data)
     if(name==='mattpocock_resource'){
       const actual=object(data.actualCanRetire),facts=object(actual.facts)
       const durable=Object.fromEntries(Object.entries(data).filter(([key])=>key!=='actualCanRetire'))
@@ -275,5 +288,5 @@ export function createModelTools(runtime: RuntimeFacade) {
     if(name==='mattpocock_assign'){delete facts.revision;const target=list(data.assignments).map(object).find(row=>row.sessionId===raw.sessionId&&row.parentSessionId===who.sessionId&&row.instrumentInstanceId===who.instance.instrumentInstanceId);facts.sessionId=raw.sessionId;facts.assignment=target===undefined?'unknown':'granted';if(target)Object.assign(facts,{parentSessionId:target.parentSessionId,workflowId:target.workflowId,ticketCount:list(target.ticketIds).length})}
     return modelReceipt(identityFields(who),facts)
   }
-  return {identity,current,detail,worktrees,project,audit,finish,projectionFailure,setAuditReader(reader:typeof auditReader){auditReader=reader}}
+  return {identity,current,detail,worktrees,history,project,audit,finish,projectionFailure,setAuditReader(reader:typeof auditReader){auditReader=reader}}
 }

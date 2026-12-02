@@ -883,9 +883,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if(row)source=modelSource(domain,[row.resourceId],data!.revision,row)
       }else{
         // Pure retained history read. Never call historyAction/captureBusiness/captureOthers here.
-        const history=await historyFor(view),store=await historyStores.get(view.instance.instrumentInstanceId)!,raw=await store.read()
-        if(raw!==undefined){const data=memoized(raw,parseHistoryDocument),row=data.rows.find(row=>sourceKey(domain,row.historyId)===key);if(row&&!row.purged)source=modelSource(domain,[row.historyId],row.version,row)}
-        void history
+        const history=await historyFor(view),row=await history.selectBody(row=>sourceKey(domain,row.historyId)===key)
+        if(row)source=modelSource(domain,[row.historyId],row.version,row)
       }
     }else throw new ControlsError('invalid-input','unsupported detail source domain')
     await validateModelIdentity(caller,sessionId,who,signal)
@@ -1766,16 +1765,30 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     },
     async postExecute(caller,exec,result,stepKey){await recordWorktreeObservation(caller,exec,result,stepKey)},
     context(caller){return caller.sessionId!==null&&cachedSessions.has(caller.sessionId)?'Collaboration instruments: use mattpocock_record for current records, mattpocock_history for scoped history, mattpocock_worktree for recorded bindings. Re-read with mattpocock_record when the injected snapshot is missing or stale.':''},
-    async historyAction(caller,sessionId,input,signal){
+    async historyAction(caller,sessionId,input,signal,projectRead){
       const r=record(input,'history action'),view=await identity(caller,sessionId,signal)
       if((await scope(caller.principalId,sessionId,view)).kind!=='coordinator')denied('session history requires actual owner coordinator')
       return track(view.instance.instrumentInstanceId,async()=>{
         await check(caller,sessionId,signal)
+        const publishRead=async(result:unknown,sources:readonly import('./controls/history.js').HistoryRow[])=>{
+          if(!projectRead)return result
+          const {identity:who}=await modelIdentity(caller,sessionId,signal)
+          if(who.scope.kind!=='coordinator')denied('session history requires actual owner coordinator')
+          if(canonical(who.instance)!==canonical(view.instance))throw new ControlsError('revision-conflict','history authorization cut changed')
+          signal.throwIfAborted()
+          // Hold the same effects permit through publication. No per-row authority
+          // reads and no re-entry into the effect queue while building locators.
+          return projectRead(who,result,sources)
+        }
         let records:RuntimeSnapshot['records']=null
         const sourceRefreshFailures:string[]=[]
-        try{records=await instruments.read(caller.principalId,sessionId,{},signal);signal.throwIfAborted();await captureBusiness(view,records,signal)}catch(error){signal.throwIfAborted();sourceRefreshFailures.push('records: '+String(error))}
+        const sourceFailure=(stage:'records'|'other-sources'|'windows revision'|'worktrees revision',error:unknown)=>{
+          signal.throwIfAborted()
+          sourceRefreshFailures.push(stage+': '+(projectRead?'unavailable':String(error)))
+        }
+        try{records=await instruments.read(caller.principalId,sessionId,{},signal);signal.throwIfAborted();await captureBusiness(view,records,signal)}catch(error){sourceFailure('records',error)}
         signal.throwIfAborted()
-        try{await captureOthers(view,caller,signal);signal.throwIfAborted()}catch(error){signal.throwIfAborted();sourceRefreshFailures.push('other-sources: '+String(error))}
+        try{await captureOthers(view,caller,signal);signal.throwIfAborted()}catch(error){sourceFailure('other-sources',error)}
         const history=await historyFor(view)
         signal.throwIfAborted()
         if(r.action==='compact-source'||r.action==='purge-source'){
@@ -1869,8 +1882,22 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           try{await save({result:receipt})}catch(error){return {...record(receipt,'cleanup receipt'),receiptRecording:'failed-or-uncertain',error:String(error)}}
           return receipt
         }
-        if(r.action==='query'){record(input,'history query action',['action','query']);if(record(r.query,'history query').kind==='viewer')throw new ResourceError('unsupported','personal viewer history is not exposed by shared owner history; use the original instrument personal view read');const page=await history.query(r.query as unknown as HistoryQuery);let windowRevision:number|null=null,worktreeRevision:number|null=null;try{const raw=await ports.windowStorage.read(view.instance.instrumentInstanceId);windowRevision=raw===undefined?0:memoized(raw,parseWindowDocument).revision}catch(error){signal.throwIfAborted();sourceRefreshFailures.push('windows revision: '+String(error))}try{worktreeRevision=(await (await openWorktrees(view)).query(view.instance)).revision}catch(error){signal.throwIfAborted();sourceRefreshFailures.push('worktrees revision: '+String(error))}signal.throwIfAborted();return {...page,sourceRevisions:{records:records?.revision??null,windows:windowRevision,worktrees:worktreeRevision},sourceRefresh:{status:sourceRefreshFailures.length?'unknown':'current',failures:sourceRefreshFailures}}}
-        if(r.action==='detail'){record(input,'history detail action',['action','historyIds']);const detail=await history.detail(array(r.historyIds,'historyIds').map(value=>id(value,'historyId')));signal.throwIfAborted();return {...detail,sourceRefresh:{status:sourceRefreshFailures.length?'unknown':'current',failures:sourceRefreshFailures}}}
+        if(r.action==='query'){
+          record(input,'history query action',['action','query'])
+          if(record(r.query,'history query').kind==='viewer')throw new ResourceError('unsupported','personal viewer history is not exposed by shared owner history; use the original instrument personal view read')
+          const {page,rows}=await history.queryWithSources(r.query as unknown as HistoryQuery)
+          let windowRevision:number|null=null,worktreeRevision:number|null=null
+          try{const raw=await ports.windowStorage.read(view.instance.instrumentInstanceId);windowRevision=raw===undefined?0:memoized(raw,parseWindowDocument).revision}catch(error){sourceFailure('windows revision',error)}
+          try{worktreeRevision=(await (await openWorktrees(view)).query(view.instance)).revision}catch(error){sourceFailure('worktrees revision',error)}
+          signal.throwIfAborted()
+          return publishRead({...page,sourceRevisions:{records:records?.revision??null,windows:windowRevision,worktrees:worktreeRevision},sourceRefresh:{status:sourceRefreshFailures.length?'unknown':'current',failures:sourceRefreshFailures}},rows)
+        }
+        if(r.action==='detail'){
+          record(input,'history detail action',['action','historyIds'])
+          const detail=await history.detail(array(r.historyIds,'historyIds').map(value=>id(value,'historyId')))
+          signal.throwIfAborted()
+          return publishRead({...detail,sourceRefresh:{status:sourceRefreshFailures.length?'unknown':'current',failures:sourceRefreshFailures}},detail.rows)
+        }
         if(r.action==='compact'){record(input,'history compact action',['action']);return history.compact()}
         if(r.action==='set-context'||r.action==='purge'){
           const result=await history.apply(input as unknown as HistoryAction,{kind:'authored',domain:'history-actions',author:parseHostJson(caller),recordedAt:null,coverage:'recorded-history'},signal)

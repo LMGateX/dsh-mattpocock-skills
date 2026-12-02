@@ -347,6 +347,10 @@ export class SessionHistory {
   /** Aggregate documents already are lossless materializations, not destructive event replay. */
   async compact(): Promise<{readonly revision:number}> { const d=await this.load();return freeze({revision:d.revision}) }
   async query(input: HistoryQuery = {}): Promise<HistoryPage> {
+    return (await this.queryWithSources(input)).page
+  }
+  /** Internal model projection: the summaries and bodies are from one scoped immutable load. */
+  async queryWithSources(input: HistoryQuery): Promise<{ readonly page: HistoryPage; readonly rows: readonly HistoryRow[] }> {
     const q=record(input,'history query',['kind','recordId','limit','cursor'])
     const kind=q.kind===undefined ? null : id(q.kind,'kind'), recordId=q.recordId===undefined ? null : historyRecordKey(q.recordId,'recordId')
     const limit=q.limit===undefined ? 50 : revision(q.limit,'limit')
@@ -364,7 +368,13 @@ export class SessionHistory {
     const last=rows.at(-1)
     const nextCursor=last && selected.some(row=>row.sequence>last.sequence) ? {...this.instance,cut,after:last.sequence,kind,recordId} : null
     const cov=coverage(selected)
-    return freeze({instance:this.instance,revision:d.revision,cut,total:selected.length,rows:rows.map(({snapshot:_snapshot,...summary})=>summary),nextCursor,coverage:cov,notRecorded:cov.notRecorded})
+    const page=freeze({instance:this.instance,revision:d.revision,cut,total:selected.length,rows:rows.map(({snapshot:_snapshot,...summary})=>summary),nextCursor,coverage:cov,notRecorded:cov.notRecorded})
+    return {page,rows:Object.freeze(rows)}
+  }
+  /** Current body selection only, from the scoped validated store; tombstones are not bodies. */
+  async selectBody(matches: (row: HistoryRow) => boolean): Promise<HistoryRow | null> {
+    const cut=await this.load()
+    return cut.rows.find(row=>!row.purged&&matches(row))??null
   }
   async detail(historyIds: readonly string[]): Promise<HistoryDetail> {
     const ids=array(historyIds,'historyIds').map(value=>id(value,'historyId'))
@@ -372,6 +382,8 @@ export class SessionHistory {
     if(new Set(ids).size!==ids.length) invalid('history detail IDs must be unique')
     const d=await this.load(), rows=ids.flatMap(historyId=>{const row=d.rows.find(row=>row.historyId===historyId);return row ? [row] : []})
     const missingHistoryIds=ids.filter(historyId=>!rows.some(row=>row.historyId===historyId)), cov=coverage(rows,missingHistoryIds.length>0)
-    return freeze({revision:d.revision,rows,missingHistoryIds,coverage:cov,notRecorded:cov.notRecorded})
+    // The scoped document already deeply froze every row. Freeze only the new
+    // containers rather than revisiting bodies that the model budget may defer.
+    return Object.freeze({revision:d.revision,rows:Object.freeze(rows),missingHistoryIds:Object.freeze(missingHistoryIds),coverage:cov,notRecorded:cov.notRecorded})
   }
 }
