@@ -261,7 +261,7 @@ export interface WindowOptions {
     readonly newLeaseId?: () => string;
 }
 export declare function parseTicketWindowCommand(value: unknown): TicketWindowCommand;
-export declare function parseWindowDocument(value: unknown): WindowDocument;
+export declare const parseWindowDocument: (value: unknown) => WindowDocument;
 export declare function initialWindowDocument(instance: InstrumentInstance): WindowDocument;
 /** Explicit non-durable helper, NEVER a fallback for storage errors. */
 export declare class MemoryWindowStorage implements WindowStorage {

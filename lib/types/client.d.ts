@@ -54,6 +54,8 @@ export declare class SessionObserver {
     readonly sessionId: string;
     private readonly read;
     private readonly intervalMs;
+    private readonly takeReadSlot;
+    private readonly waitForReadSlot?;
     private state;
     private readonly listeners;
     private holds;
@@ -62,13 +64,19 @@ export declare class SessionObserver {
     private closed;
     private controller;
     private lastPolicy;
+    private deadline;
+    private inFlight;
+    private cancelSlotRetry;
+    get pending(): number;
     getDisplay: () => EffectivePolicy["display"] | undefined;
-    constructor(sessionId: string, read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number);
+    constructor(sessionId: string, read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, takeReadSlot?: () => (() => void) | undefined, waitForReadSlot?: ((retry: () => void) => () => void) | undefined);
     getSnapshot: () => Observation<ClientSessionSnapshot>;
     subscribe: (listener: () => void) => (() => void);
     retain: () => (() => void);
     refresh: (invalidate?: boolean) => Promise<void>;
     dispose(): void;
+    private clearSlotRetry;
+    private arm;
     private clearTimer;
     private publish;
 }
@@ -84,6 +92,10 @@ export declare class SessionObserverCache {
     private readonly maxIdle;
     private readonly entries;
     private closed;
+    private pending;
+    private readonly waiting;
+    private takeReadSlot;
+    private waitForReadSlot;
     constructor(read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, idleTtlMs?: number, maxIdle?: number);
     get size(): number;
     observe(sessionId: string): SessionObservation;

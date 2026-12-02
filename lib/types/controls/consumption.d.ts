@@ -81,8 +81,31 @@ export interface ConsumptionSnapshot {
 export interface ConsumptionProgramPort {
     trackCommit(instrumentInstanceId: string, commit: Promise<unknown>): void;
 }
+/** Mechanical phase markers for the program-owned read, not model input. */
+export interface ConsumptionReadTiming {
+    enterQueue(): void;
+    finishProjection(): void;
+}
+export type ConsumptionTiming = {
+    readonly mode: 'prepared-cache';
+    readonly outcome: 'current' | 'degraded';
+} | {
+    readonly mode: 'refresh';
+    readonly stage: 'frontier' | 'queue' | 'projection' | 'reader' | 'verify' | 'render';
+    readonly outcome: 'current' | 'degraded' | 'timeout' | 'cancelled' | 'superseded';
+    readonly elapsedMs: number;
+    readonly frontierWaitMs: number;
+    readonly queueWaitMs: number | null;
+    readonly projectionMs: number | null;
+    readonly readMs: number | null;
+    readonly verifyMs: number | null;
+    readonly renderMs: number | null;
+    readonly overBudgetMs: number;
+    readonly budgetTimerLatenessMs: number | null;
+};
 export interface ConsumptionOptions {
-    readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal) => Promise<ConsumptionSnapshot>;
+    readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal, timing: ConsumptionReadTiming) => Promise<ConsumptionSnapshot>;
+    readonly onTiming?: (sample: ConsumptionTiming) => void;
     readonly timeoutMs?: number;
     readonly maxPendingCommits?: number;
     readonly bindProgram?: (program: ConsumptionProgramPort) => void;

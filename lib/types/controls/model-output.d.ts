@@ -78,9 +78,10 @@ export declare function packModelRows<T, E>(options: {
 /** Deterministic JSON for ONE selected authorized source, never a complete runtime result. */
 export declare function canonicalJson(value: unknown, signal?: AbortSignal): string;
 export declare function sourceKey(domain: string, recordId: string): string;
+type ModelSourceIdentity = Pick<ModelSource, 'domain' | 'key' | 'sourceVersion'>;
 /** One instance per plugin mount, shared by every model tool and record.detail.
- * Only cryptographic configuration is retained: no body, row, locator or old-version cache.
- * Caller authorization and FIFO/cancellation remain the domain Adapter's responsibility. */
+ * Bounded encoded selected bodies are useful only after fresh resolution of the exact
+ * previously verified immutable source object. No source object is retained or authorized by this cache. */
 export declare function createModelOutput(options?: {
     secret?: Uint8Array;
     mountEpoch?: string;
@@ -89,6 +90,9 @@ export declare function createModelOutput(options?: {
     pageCursor(binding: ModelBinding, query: unknown, sourceVersion: unknown, lastKey: string): string;
     readPageCursor(binding: ModelBinding, query: unknown, sourceVersion: unknown, cursor: string): string;
     locator(binding: ModelBinding, source: ModelSource): string;
+    /** Size the exact wire token with no body access. Every digest is 64 ASCII bytes,
+     * GCM preserves payload length and adds a 12-byte IV and 16-byte tag. */
+    locatorPlaceholder(binding: ModelBinding, source: ModelSourceIdentity): string;
     readContent(binding: ModelBinding, request: {
         locator: string;
         offset?: number;
@@ -129,3 +133,4 @@ export declare function modelEnvelope<I extends object, P extends object>(kind: 
     representationVersion: number;
     kind: ModelKind;
 };
+export {};

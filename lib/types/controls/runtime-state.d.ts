@@ -35,4 +35,4 @@ export interface RuntimeDocument {
 }
 export type RuntimeStorage = VersionedStorage<RuntimeDocument>;
 export declare const INITIAL_RUNTIME_DOCUMENT: RuntimeDocument;
-export declare function parseRuntimeDocument(value: unknown): RuntimeDocument;
+export declare const parseRuntimeDocument: (value: unknown) => RuntimeDocument;

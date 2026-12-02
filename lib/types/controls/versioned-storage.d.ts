@@ -2,6 +2,12 @@ type VersionedDocument = {
     readonly revision: number;
 };
 type ParseDocument<T extends VersionedDocument> = (value: unknown) => T;
+/** Internal opt-in: the parser must validate and rebuild detached JSON, then deep
+ * freeze its entire result. Only its exact outputs earn trust, never caller-owned
+ * frozen values or a different parser’s outputs. The host’s domain retains its
+ * schema transform output by identity, including inside the CAS callback.
+ */
+export declare function immutableDocumentParser<T extends VersionedDocument>(parse: ParseDocument<T>): ParseDocument<T>;
 /** Atomic and durable CAS; an absent record has revision 0. Explicitly owned by
  * trusted plugin code, not exposed as a model tool. A rejected write may have
  * committed: reads/writes must stop until a fresh domain/table handle is opened.

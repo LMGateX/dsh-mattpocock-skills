@@ -146,6 +146,9 @@ export declare class SessionInstruments {
     read(principal: string, sessionId: string, filter?: InstrumentFilter, signal?: AbortSignal): Promise<InstrumentSnapshot>;
     readCurrent(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentCurrentSnapshot>;
     readSummary(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentSummary>;
+    /** @internal Projection of one freshly authorized read cut. The Runtime owns both
+     * authorization barriers; this source method has no Remote or model tool entry point. */
+    readSummaryAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal?: AbortSignal): Promise<InstrumentSummary>;
     apply(principal: string, sessionId: string, input: InstrumentCommand): Promise<InstrumentApplyResult>;
     compact(principal: string, sessionId: string, input: InstrumentCompactInput, signal?: AbortSignal): Promise<InstrumentCleanupResult>;
     purgeHistory(principal: string, sessionId: string, input: InstrumentPurgeHistoryInput, signal?: AbortSignal): Promise<InstrumentCleanupResult>;

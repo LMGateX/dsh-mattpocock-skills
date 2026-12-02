@@ -2,6 +2,10 @@ import type { RuntimeFacade } from './host.js';
 import type { InstrumentScope } from './controls/instruments.js';
 import type { InstrumentInstance } from './controls/state.js';
 import type { HostCaller } from './controls/remote-contract.js';
+import type { HistoryRow } from './controls/history.js';
+export declare function modelDiagnosticCode(error: unknown, fallback: string): string;
+/** Only use for errors crossing a plugin model tool boundary, after checking the exact signal. */
+export declare function modelAdapterError(error: unknown): Error;
 /** Plugin-private model seam. Sources contain one authorized current object, never a document. */
 export interface ModelIdentity {
     readonly instance: InstrumentInstance;
@@ -9,6 +13,8 @@ export interface ModelIdentity {
     readonly sessionId: string;
     readonly scope: InstrumentScope;
 }
+/** Called inside the runtime history effect, after reauthorizing the scoped immutable cut. */
+export type ModelHistoryProjector = (identity: ModelIdentity, result: unknown, sources: readonly HistoryRow[]) => unknown;
 export interface ModelSource {
     readonly domain: string;
     readonly key: string;
@@ -301,6 +307,89 @@ export declare function createModelTools(runtime: RuntimeFacade): {
         representationVersion: number;
         kind: import("./controls/model-output.js").ModelKind;
     })>;
+    history: (who: ModelIdentity, raw: Record<string, unknown>, result: unknown, sources: readonly HistoryRow[], signal: AbortSignal) => {
+        rows: Record<string, unknown>[];
+        instance: InstrumentInstance;
+        sessionId: string;
+        scope: {
+            readonly kind: "coordinator";
+        } | {
+            kind: "assigned";
+            workflowId: string | null;
+            ticketCount: number;
+            fingerprint: string;
+        };
+        cut: unknown;
+        total: unknown;
+        more: boolean;
+        nextCursor: {} | null;
+        revision: unknown;
+        coverage: unknown;
+        notRecorded: unknown;
+        sourceRevisions: unknown;
+        sourceRefresh: Record<string, unknown>;
+        shown: number;
+        next: {
+            tool: string;
+            request: {
+                action: string;
+                query: {
+                    cursor: {};
+                };
+                historyIds?: never;
+            };
+        } | {
+            tool: string;
+            request: {
+                action: string;
+                historyIds: unknown[];
+                query?: never;
+            };
+        } | null;
+        schemaVersion: 2;
+        representationVersion: number;
+        kind: import("./controls/model-output.js").ModelKind;
+    } | {
+        rows: Record<string, unknown>[];
+        instance: InstrumentInstance;
+        sessionId: string;
+        scope: {
+            readonly kind: "coordinator";
+        } | {
+            kind: "assigned";
+            workflowId: string | null;
+            ticketCount: number;
+            fingerprint: string;
+        };
+        missingHistoryIds: unknown;
+        remainingHistoryIds: unknown[];
+        revision: unknown;
+        coverage: unknown;
+        notRecorded: unknown;
+        sourceRevisions: unknown;
+        sourceRefresh: Record<string, unknown>;
+        shown: number;
+        next: {
+            tool: string;
+            request: {
+                action: string;
+                query: {
+                    cursor: {};
+                };
+                historyIds?: never;
+            };
+        } | {
+            tool: string;
+            request: {
+                action: string;
+                historyIds: unknown[];
+                query?: never;
+            };
+        } | null;
+        schemaVersion: 2;
+        representationVersion: number;
+        kind: import("./controls/model-output.js").ModelKind;
+    };
     project: (name: string, who: ModelIdentity, raw: Record<string, unknown>, result: unknown, signal: AbortSignal) => Promise<unknown>;
     audit: (caller: HostCaller, rawQuery: unknown, result: unknown, signal: AbortSignal) => Promise<({
         instance: InstrumentInstance;

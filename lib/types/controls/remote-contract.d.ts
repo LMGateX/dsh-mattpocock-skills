@@ -180,7 +180,7 @@ export interface ControlsRemote {
     savePolicy(intent: PolicyIntent, expectedRevision: number): Promise<PolicySnapshot>;
     readSupervisionConfig(): Promise<SupervisionConfigSnapshot>;
     saveSupervisionConfig(intent: SupervisionConfigIntent, expectedRevision: number): Promise<SupervisionConfigSnapshot>;
-    readSupervision(sessionId: string): Promise<HostJson>;
+    readSupervision(sessionId: string, signal?: AbortSignal): Promise<HostJson>;
     listWorkspaces(): Promise<readonly WorkspaceRow[]>;
     readSession(sessionId: string, signal?: AbortSignal): Promise<HostJson>;
     readSummaries(request: SessionSummaryRequest, signal?: AbortSignal): Promise<SessionSummaryBatch>;

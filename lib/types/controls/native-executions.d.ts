@@ -75,6 +75,12 @@ export type NativeExecutionEvent = (NativeExecutionEventBase & {
     readonly kind: 'end';
     readonly outcome: string;
     readonly runId: string | null;
+    /** A matching start at native ingress, whose authorization/write has not necessarily settled. */
+    readonly pairedStart?: {
+        readonly runId: string;
+        readonly provider: string;
+        readonly observedAt: number;
+    };
 }) | (NativeExecutionEventBase & {
     readonly kind: 'disposed';
 });
@@ -85,9 +91,9 @@ export type NativeExecutionEvent = (NativeExecutionEventBase & {
  *
  * An end edge is fenced by host run identity. When both the stored row and the event name a
  * run they must agree; when the event omits the run while the row belongs to one, the outcome
- * cannot be attributed and is rejected instead of guessed from arrival order. A row that never
- * learned a run id may learn it from the end edge. Repeated end of the same run/outcome is
- * equivalent and writes no revision.
+ * cannot be attributed and is rejected instead of guessed from write order. The exception is
+ * a paired newer start witnessed by the native ingress observer. A row that never learned a
+ * run id may learn it from end alone. Repeated end of the same run/outcome writes no revision.
  */
 export declare function applyNativeExecutionEvent(existing: NativeExecutionFact | undefined, event: NativeExecutionEvent, at: number): NativeExecutionFact | null;
 /** Latest rows first; ties use the stable execution id so a snapshot is deterministic. */

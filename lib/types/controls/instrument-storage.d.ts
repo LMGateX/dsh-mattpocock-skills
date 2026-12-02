@@ -5,6 +5,9 @@ import type { VersionedTable } from './versioned-storage.js';
  * Domain adapters share a table-wide indeterminate-write latch across instances.
  */
 export interface InstrumentStorage {
+    /** Await optional handle initialization separately; it cannot be abandoned under the permission FIFO. */
+    prepareRead?(): Promise<void>;
+    /** Pure source read once prepared. Reads without a prepare step must already be safe to abandon. */
     read(instanceId: string): Promise<unknown | undefined>;
     compareAndSwap(instanceId: string, expectedRevision: number, next: InstrumentDocument): Promise<boolean>;
 }

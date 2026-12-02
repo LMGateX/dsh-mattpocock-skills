@@ -24,6 +24,12 @@ export interface HistoryObservation {
     };
     readonly summary?: string;
 }
+export type HistoryObservationInput = Omit<HistoryObservation, 'snapshot' | 'source'> & {
+    readonly snapshot: unknown;
+    readonly source: Omit<HistorySource, 'author'> & {
+        readonly author: unknown;
+    };
+};
 export interface HistoryRow extends Omit<HistoryObservation, 'source'> {
     readonly source: HistorySource | null;
     readonly sourceDomain: string;
@@ -118,7 +124,7 @@ export interface HistoryDetail {
     readonly notRecorded: boolean;
 }
 export declare function initialHistoryDocument(instance: InstrumentInstance): HistoryDocument;
-export declare function parseHistoryDocument(value: unknown): HistoryDocument;
+export declare const parseHistoryDocument: (value: unknown) => HistoryDocument;
 export declare class MemoryHistoryStorage extends MemoryVersionedStorage<HistoryDocument> {
     constructor(instance: InstrumentInstance, seed?: unknown);
 }
@@ -130,7 +136,9 @@ export declare class SessionHistory {
     private readonly instance;
     constructor(instance: InstrumentInstance, storage: HistoryStorage, now?: () => number);
     private load;
-    capture(input: readonly HistoryObservation[]): Promise<{
+    capture(input: readonly HistoryObservationInput[], options?: {
+        readonly losslessHostJson: true;
+    }): Promise<{
         readonly revision: number;
     }>;
     activeContext(): Promise<readonly HistorySummary[]>;
@@ -140,5 +148,12 @@ export declare class SessionHistory {
         readonly revision: number;
     }>;
     query(input?: HistoryQuery): Promise<HistoryPage>;
+    /** Internal model projection: the summaries and bodies are from one scoped immutable load. */
+    queryWithSources(input: HistoryQuery): Promise<{
+        readonly page: HistoryPage;
+        readonly rows: readonly HistoryRow[];
+    }>;
+    /** Current body selection only, from the scoped validated store; tombstones are not bodies. */
+    selectBody(matches: (row: HistoryRow) => boolean): Promise<HistoryRow | null>;
     detail(historyIds: readonly string[]): Promise<HistoryDetail>;
 }

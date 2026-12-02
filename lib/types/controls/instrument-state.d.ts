@@ -260,5 +260,5 @@ export declare function parseInstrumentCommand(value: unknown): InstrumentComman
 export declare function parseInstrumentHistoryTarget(value: unknown): InstrumentHistoryTarget;
 export declare function projectInstrumentDocument(document: InstrumentDocument): InstrumentState;
 export declare function initialInstrumentDocument(instance: InstrumentInstance): InstrumentDocument;
-export declare function parseInstrumentDocument(value: unknown): InstrumentDocument;
+export declare const parseInstrumentDocument: (value: unknown) => InstrumentDocument;
 export {};

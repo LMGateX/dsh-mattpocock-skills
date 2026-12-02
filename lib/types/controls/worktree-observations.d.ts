@@ -106,16 +106,16 @@ export interface WorktreeObservationsSnapshot {
 /** Program-only checks. A failed check keeps the unknown explicit instead of reporting success. */
 export type WorktreeObservationCheckInput = {
     readonly observationId: string;
+    readonly expectedCallId: string;
+} & ({
     readonly kind: 'facts';
     readonly facts: WorktreeObservationFacts;
 } | {
-    readonly observationId: string;
     readonly kind: 'absent';
 } | {
-    readonly observationId: string;
     readonly kind: 'failed';
     readonly diagnostic: string;
-};
+});
 export interface WorktreeObservationBusinessUpdate {
     readonly operationId: string;
     readonly observationId: string;

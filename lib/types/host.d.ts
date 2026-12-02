@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { ConsumptionTiming } from './controls/consumption.js';
 import type { AuthorizedGitRunner } from './controls/git-worktrees.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session';
@@ -16,7 +17,7 @@ import type { NativeSubagentActivity, WindowStorage, TicketWindowCommand } from 
 import type { ResourceLifecycle, ResourceStorage } from './controls/resources.js';
 import type { VersionedStorage } from './controls/versioned-storage.js';
 import type { OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySnapshot, OwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js';
-import type { HostCaller, HostJson, PolicyGrants, ResourceAction, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch } from './controls/remote-contract.js';
+import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch } from './controls/remote-contract.js';
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
         'mattpocock-controls-notification': {
@@ -168,8 +169,20 @@ export type HostEvent = ({
 }) & {
     readonly actualAgent?: Agent;
 };
+export interface SupervisionFacts {
+    readonly instance: RuntimeSnapshot['instance'];
+    readonly policy: RuntimeSnapshot['policy'];
+    readonly assignment?: RuntimeSnapshot['assignment'];
+    /** Current authorized legacy tickets only; null means the source was unavailable. */
+    readonly ticketModes: readonly {
+        readonly workflowId: string;
+        readonly localTicketId: string;
+        readonly suspicionMode?: 'auto' | 'off';
+    }[] | null;
+}
 /** The core is supplied by the package composition, not fabricated by this adapter. */
 export interface RuntimeFacade {
+    readSupervisionFacts?(caller: HostCaller, sessionId: string, includeTicketModes: boolean, signal: AbortSignal): Promise<SupervisionFacts>;
     /** Plugin-only read permit: callback must perform only model reads. Holds permission ordering through encoding. */
     withModelRead?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, effect: () => Promise<T>): Promise<T>;
     /** Small model-only side-effect diagnostics attached by result identity; Remote results stay complete and unchanged. */
@@ -195,10 +208,12 @@ export interface RuntimeFacade {
     saveOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, request: OwnerDecisionPolicySaveRequest, signal: AbortSignal): Promise<OwnerDecisionPolicySaveResult>;
     readSession(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<unknown>;
     readSummaries(caller: HostCaller, request: SessionSummaryRequest, signal: AbortSignal): Promise<SessionSummaryBatch>;
+    /** Operator-only audited owner read; callback must only read the audit source. */
+    withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>;
     applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>;
     applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>;
     resourceAction(caller: HostCaller, sessionId: string, request: ResourceAction, signal: AbortSignal): Promise<unknown>;
-    historyAction?(caller: HostCaller, sessionId: string, input: HostJson, signal: AbortSignal): Promise<unknown>;
+    historyAction?(caller: HostCaller, sessionId: string, input: HostJson, signal: AbortSignal, projectRead?: import('./model-tools.js').ModelHistoryProjector): Promise<unknown>;
     worktreeAction?(caller: HostCaller, sessionId: string, input: HostJson, signal: AbortSignal): Promise<unknown>;
     delegate?(caller: HostCaller, input: HostJson, exec: ToolRunContext): Promise<unknown>;
     /** Trusted launch configuration for the model-facing guidance; the runtime stores no cwd inference. */
@@ -245,6 +260,8 @@ export interface HostPorts {
     makeSnapshotMessage(text: string): UserMessage;
     /** Program-only proof on the exact live model surface; preparation/log existence is not visibility. */
     snapshotVisible?(caller: HostCaller, actualAgent: Agent, message: UserMessage): boolean;
+    /** Process-local mechanical measurements; no sessions, paths or payloads. */
+    reportConsumptionTiming?(sample: ConsumptionTiming): void;
     notifyOwner(input: OwnerNotificationInput, signal: AbortSignal): Promise<OwnerNotificationResult>;
     /** Technical scope preflight before runtime records intent; creates no native child or durable facts. */
     authorizeInitialChildCwd?(exec: ToolRunContext, cwd: string): Promise<void>;
@@ -344,7 +361,7 @@ export declare class MattPocockControlsService extends TypertRemoteService {
     readPolicy(): Promise<PolicySnapshot>;
     readSupervisionConfig(): Promise<SupervisionConfigSnapshot>;
     saveSupervisionConfig(intent: unknown, expectedRevision: unknown): Promise<SupervisionConfigSnapshot>;
-    readSupervision(sessionId: unknown): Promise<HostJson>;
+    readSupervision(sessionId: unknown, suppliedSignal?: AbortSignal): Promise<HostJson>;
     savePolicy(intent: unknown, expectedRevision: unknown): Promise<PolicySnapshot>;
     listWorkspaces(): Promise<readonly WorkspaceRow[]>;
     readSession(sessionId: unknown, suppliedSignal?: AbortSignal): Promise<HostJson>;
