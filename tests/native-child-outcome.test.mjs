@@ -80,6 +80,32 @@ test('an error turn/end on a lost counted child opens one item with the publishe
   assert.deepEqual(turnReads, ['worker'])
 })
 
+test('plugin-owned model health and admitted snapshots omit raw native failures, not native input', async t => {
+  const code = 'SYNTHETIC-NATIVE-CODE', message = 'SYNTHETIC-NATIVE-BACKEND-TEXT'
+  const { f, notices, read } = await outcomeFixture(t, { logs: new Map([['worker', errorLog(3, code, message)]]) })
+  f.root.session = sessionSdk.Session.create(f.root.id, [], f.root.session.header)
+  lose(f)
+  await waitFor(() => notices.length === 1, 'native failure was observed')
+  const remote = await read()
+  assert.equal(remote.nativeStops[0].diagnostic, `${code}: ${message}`)
+  assert.match(remote.health.find(row => row.scope === 'native-subagent-outcome').reason, /SYNTHETIC-NATIVE/i)
+  const query = async kind => {
+    const result = await f.execute('mattpocock_record', { request: { action: 'read', query: { kind } } })
+    assert.notEqual(result.isError, true, result.error?.message)
+    return result
+  }
+  const health = await query('health'), stops = await query('native-stop')
+  assert.match(health.value.rows.find(row => row.scope === 'native-subagent-outcome').reason, /worker turn 3 turn failed/)
+  assert.equal(stops.value.rows[0].outcome, 'error')
+  assert.equal(stops.value.rows[0].observed, 'turn/end: error')
+  const native = (await loadSDK('@deepseek-ai/dsh-llm')).createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: message }] })
+  const decision = await f.ctx.waterfall('agent/pre-step', { agent: f.root, messages: [native], turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages: [native] }))
+  assert.equal(decision.messages[0], native)
+  const owned = decision.messages.find(row => row.source.kind === 'mattpocock-controls')?.content[0]?.text
+  assert.match(owned, /worker turn 3 turn failed/)
+  for (const wire of [JSON.stringify(health), JSON.stringify(stops), owned]) assert.doesNotMatch(wire, /SYNTHETIC-NATIVE/i)
+})
+
 test('an interrupted turn/end reports that the turn never ended normally', async t => {
   const logs = new Map([['worker', turnLog(2, { kind: 'interrupted' })]])
   const { f, notices, read } = await outcomeFixture(t, { logs })

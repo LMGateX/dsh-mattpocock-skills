@@ -117,12 +117,20 @@ test('a cleaned observation receipt still resolves its real creation provenance 
   const observations=module.createWorktreeObservations(()=>store)
   const author={kind:'agent',principalId:'agent:root',sessionId:'root'}
   const observed=await observations.observe(who.instance,author,{creatorSessionId:'root',callId:'observed-one',rootCallId:'observed-one',turn:1,step:1,path:'/trees/A',branch:'branch-A',baseCommit:'a'.repeat(40),repositoryRoot:'/repo'},'replay')
-  const receipt=value(await f.execute('mattpocock_worktree',{request:{action:'update-observation',command:{operationId:'clean',observationId:observed.row.observationId,expectedRevision:observed.row.revision,state:'cleaned',notes:'authored cleanup'}}}))
+  const check={observationId:observed.row.observationId,expectedCallId:'observed-one'}
+  const gitFacts={repositoryPath:'/repo',gitCommonDir:'/repo/.git',gitDir:'/repo/.git/worktrees/A',pathIdentity:'tree',branchRef:'refs/heads/branch-A',branchOid:'a'.repeat(40),headOid:'a'.repeat(40)}
+  await observations.check(who.instance,author,{...check,kind:'facts',facts:gitFacts})
+  const failed=await observations.check(who.instance,author,{...check,kind:'failed',diagnostic:'SYNTHETIC-GIT-STDERR'})
+  const receipt=value(await f.execute('mattpocock_worktree',{request:{action:'update-observation',command:{operationId:'clean',observationId:observed.row.observationId,expectedRevision:failed.revision,state:'cleaned',notes:'authored cleanup'}}}))
   assert.equal(receipt.kind,'receipt')
   const body=await content(f,receipt.detail.locator)
   assert.equal(body.source,'replay','an authored cleanup must not upgrade the creation evidence')
   assert.equal(body.value.business.state,'cleaned')
   assert.equal(body.value.business.notes,'authored cleanup')
+  assert.equal(body.value.check.state,'failed')
+  assert.deepEqual(body.value.check.facts,gitFacts,'last verified facts survive a later failed check')
+  assert.doesNotMatch(JSON.stringify(body),/SYNTHETIC-GIT-STDERR/)
+  assert.equal((await store.read()).rows[0].value.check.diagnostic,'SYNTHETIC-GIT-STDERR')
   assert.equal(body.provenance.source,'agent')
   const page=value(await f.execute('mattpocock_worktree',{request:{action:'read',query:{kind:'observation'}}}))
   assert.equal(page.total,1,'cleaned observations remain explicitly queryable')
@@ -330,6 +338,39 @@ test('long status-count dimensions are recoverable as exact authorized stable cu
   const body=await content(f,page.rows[0].detail.locator)
   assert.equal(body.statuses.length,64)
   assert.deepEqual(body.statuses.map(row=>[row.statusKey,row.label,row.count]),statuses.map((row,index)=>[row.statusKey,row.label,index===63?1:0]))
+})
+
+test('resource failure detail is redacted in current, historical and admitted model projections only', async t => {
+  const {Session}=await loadSDK('@deepseek-ai/dsh-session')
+  const f=await mountedFixture(t,{configureBeforeMount({root}){root.session=Session.create(root.id,[],root.session.header)}})
+  await enableWorkspace(f)
+  const who=await f.runtime.readModelIdentity(caller('root'),'root',signal())
+  const {createResourceModule}=await import('../src/controls/resources.ts')
+  const marker='SYNTHETIC-RESOURCE-BACKEND', failure=new Error(marker), resourceId='failed-tree'
+  const {resources}=createResourceModule({storage:f.mounted.ports.resourceStorage,authority:{async authorize(){return {controlWorkspaceId:'W',instrumentInstanceId:who.instance.instrumentInstanceId,authorId:'agent:root'}}},
+    git:{async planCreate(){return {repositoryPath:'/fixture/repo',root:'/fixture',path:'/fixture/tree',gitCommonDir:'/fixture/repo/.git',gitCommonDirIdentity:'common',gitDir:null,gitDirIdentity:null,pathIdentity:null,rootIdentity:'root',branchRef:'refs/heads/tree',branchOwned:true,ownership:'owned',baseOid:'a'.repeat(40)}},async create(){throw failure}},
+    lifecycle:f.mounted.ports.resourceLifecycle,newId:()=>resourceId})
+  await assert.rejects(resources.create('agent:root',{repositoryPath:'/fixture/repo',root:'/fixture',name:'tree',startPoint:'HEAD'},signal()),error=>error===failure)
+  await resources.updateBusiness('agent:root',resourceId,{status:'authored resource label'})
+  const read=async (tool,request)=>value(await f.execute(tool,{request}))
+  const direct=await read('mattpocock_resource',{action:'read',resourceId})
+  assert.ok(direct.actualCanRetire.reasons.includes('quarantined'))
+  assert.equal(direct.actualCanRetire.facts,null)
+  const current=await read('mattpocock_record',{action:'read',query:{kind:'resource'}})
+  const history=await read('mattpocock_history',{action:'query',query:{kind:'resource',recordId:resourceId}})
+  const decision=await f.ctx.waterfall('agent/pre-step',{agent:f.root,messages:[],turn:1,step:1,signal:signal()},async()=>({kind:'enter',messages:[]}))
+  const owned=decision.messages.find(row=>row.source.kind==='mattpocock-controls')?.content[0]?.text
+  assert.match(owned,/authored resource label/)
+  const [directBody,currentBody,historyBody]=await Promise.all([direct.detail,current.rows[0].detail,history.rows[0].detail].map(detail=>content(f,detail.locator)))
+  for(const body of [directBody,currentBody,historyBody.snapshot]){
+    assert.equal(body.status,'quarantined')
+    assert.equal(body.business.status,'authored resource label')
+  }
+  const remote=await f.runtime.readSession(caller('root'),'root',signal())
+  assert.equal(remote.resources[0].diagnostic,String(failure))
+  assert.equal((await f.mounted.ports.resourceStorage.read()).resources[0].diagnostic,String(failure))
+  assert.deepEqual([directBody.diagnostic,currentBody.diagnostic,historyBody.snapshot.diagnostic],Array(3).fill('diagnostic-detail-unavailable'))
+  assert.ok(!owned.includes(marker),'raw resource diagnostic reached admitted plugin-owned context')
 })
 
 test('all seven tools plus optional delegate and standalone audit bound direct and genuinely nested typed values', async t => {
@@ -571,6 +612,32 @@ test('binding update receipts resolve exact current header provenance without em
   assert.deepEqual(await content(f,page.rows[0].detail.locator),selected)
   const denied=await f.execute('mattpocock_record',{request:{action:'detail',locator:receipt.detail.locator}},f.child)
   assert.equal(denied.isError,true)
+})
+
+test('legacy failed binding diagnostics are not replayed through model snapshot or detail', async t => {
+  const {Session}=await loadSDK('@deepseek-ai/dsh-session')
+  const f=await mountedFixture(t,{configureBeforeMount({root}){root.session=Session.create(root.id,[],root.session.header)}})
+  await enableWorkspace(f)
+  const {instance}=await f.runtime.readModelIdentity(caller('root'),'root',signal())
+  const {createWorktreeBindings,parseWorktreeBindingsDocument}=await import('../src/controls/worktree-bindings.ts')
+  const store=await f.mounted.ports.openUnitStorage('worktrees_'+createHash('sha256').update(instance.instrumentInstanceId).digest('hex').slice(0,48),parseWorktreeBindingsDocument)
+  const bindings=createWorktreeBindings(()=>store),author=caller('root'),diagnostic='SYNTHETIC-BINDING-BACKEND'
+  const {row}=await bindings.registerIntent(instance,author,{operationId:'bind-failure',parentSessionId:'root',plannedChildSessionId:'child',requestedCwd:'/fixture',task:'authored binding label'})
+  const failure=await bindings.recordOutcome(instance,'bind-failure',{acceptance:'unknown',outcome:'failed',diagnostic},author)
+  const receipt=value(await f.execute('mattpocock_worktree',{request:{action:'update',command:{operationId:'discard-failed',bindingId:row.bindingId,expectedRevision:failure.revision,state:'discarded',notes:'authored disposition'}}}))
+  const current=await content(f,receipt.detail.locator)
+  assert.deepEqual(current.value.business,{state:'discarded',notes:'authored disposition'})
+  assert.equal(current.value.outcome,'failed')
+  assert.equal(current.value.diagnostic,'diagnostic-detail-unavailable')
+  const history=value(await f.execute('mattpocock_history',{request:{action:'query',query:{kind:'worktree',recordId:row.bindingId}}}))
+  const historical=await content(f,history.rows.find(entry=>entry.version===failure.revision).detail.locator)
+  assert.equal(historical.snapshot.diagnostic,'diagnostic-detail-unavailable')
+  assert.equal(historical.snapshot.task,'authored binding label')
+  const decision=await f.ctx.waterfall('agent/pre-step',{agent:f.root,messages:[],turn:1,step:1,signal:signal()},async()=>({kind:'enter',messages:[]}))
+  const owned=decision.messages.find(row=>row.source.kind==='mattpocock-controls')?.content[0]?.text
+  assert.match(owned,/authored binding label/)
+  assert.ok(!owned.includes(diagnostic))
+  assert.equal((await bindings.query(instance)).current[0].value.diagnostic,diagnostic)
 })
 
 test('binding cleanup observation changes invalidate record and worktree cursors without changing durable content', async t => {

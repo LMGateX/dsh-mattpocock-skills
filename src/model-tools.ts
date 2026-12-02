@@ -117,7 +117,15 @@ export function modelSource(domain: string, ids: readonly unknown[], version: nu
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 const list = (value: unknown): readonly unknown[] => Array.isArray(value) ? value : []
-const contentSource = (source: ModelSource): ContentSource => ({...source,domain:source.domain as ModelSourceDomain})
+/** A persisted program diagnostic can contain arbitrary backend text; do not inspect its
+ * wording or redact authored fields on the surrounding record. */
+export function modelBackendDiagnostic<T extends object>(value: T): T {
+  return 'diagnostic' in value && value.diagnostic != null ? Object.freeze({...value,diagnostic:'diagnostic-detail-unavailable'}) : value
+}
+export function modelObservationDiagnostic<T extends object>(value: T): T {
+  const check=object('check' in value ? value.check : undefined),projected=modelBackendDiagnostic(check)
+  return projected===check ? value : Object.freeze({...value,check:projected})
+}
 function binding(identity: ModelIdentity): ModelBinding {
   return { instanceId: identity.instance.instrumentInstanceId, workspaceId: identity.instance.controlWorkspaceId,
     callerSessionId: identity.sessionId, principal: identity.caller.principalId, scopeFingerprint: sourceVersion(identity.scope) }
@@ -159,6 +167,33 @@ function parseQuery(value: unknown, kinds: readonly string[], allowTarget=false)
 /** One model adapter per Host mount; all tools share these stateless authenticated selectors. */
 export function createModelTools(runtime: RuntimeFacade) {
   const output=createModelOutput()
+  const projectedHistory=new WeakMap<object, object>()
+  // All locator issuers and the authorized detail resolver must hash the same safe body.
+  const contentSource=(source:ModelSource):ContentSource=>{
+    const row=object(source.value)
+    let value=source.value
+    if(source.domain==='resource') {
+      const safe=modelBackendDiagnostic(row)
+      if(safe!==row)value=safe
+    }else if(source.domain==='worktree-binding'||source.domain==='observation'){
+      const current=object(row.value),safe=source.domain==='observation'?modelObservationDiagnostic(current):modelBackendDiagnostic(current)
+      if(safe!==current)value=Object.freeze({...row,value:safe})
+    }else if(source.domain==='history'&&(row.sourceDomain==='resources'||row.sourceDomain==='worktree-bindings')){
+      // Only authorized retained source rows reach this branch. Reuse a redacted immutable
+      // row by exact object identity so chunk reads retain the verified byte cache.
+      const prior=projectedHistory.get(row)
+      if(prior!==undefined)value=prior
+      else {
+        const snapshot=object(row.snapshot),safe=modelBackendDiagnostic(snapshot)
+        if(safe!==snapshot){
+          const body=Object.freeze({...row,snapshot:safe})
+          if(Object.isFrozen(row)&&Object.isFrozen(snapshot))projectedHistory.set(row,body)
+          value=body
+        }
+      }
+    }
+    return {...source,domain:source.domain as ModelSourceDomain,value}
+  }
   let auditReader: ((caller:HostCaller,signal:AbortSignal)=>Promise<unknown>)|undefined
   const requireReads=()=>{if(!runtime.readModelIdentity||!runtime.readModelCurrent||!runtime.readModelSource)throw new ControlsError('feature-disabled','current-only model read capability unavailable; full snapshot fallback is not supported')}
   const identity=async(caller:HostCaller,signal:AbortSignal)=>{requireReads();return runtime.readModelIdentity!(caller,caller.sessionId!,signal)}

@@ -13,7 +13,7 @@ import { OwnerDecisionPolicyStore, ownerDecisionPolicyTableName, parseOwnerDecis
 import { evaluateOwnerDecisionPolicy, parseOwnerDecisionPolicySaveRequest } from './controls/recommendation-contract.js'
 import type { OwnerDecisionPolicyState, OwnerDecisionPolicySnapshot, OwnerDecisionPolicyPublic } from './controls/recommendation-contract.js'
 import type { InstrumentAuthority, InstrumentScope, InstrumentCurrentSnapshot } from './controls/instruments.js'
-import { modelDiagnosticCode, modelSource, sourceKey, sourceVersion } from './model-tools.js'
+import { modelBackendDiagnostic, modelDiagnosticCode, modelObservationDiagnostic, modelSource, sourceKey, sourceVersion } from './model-tools.js'
 import type { ModelIdentity, ModelSource, ModelRow, ModelCollection, ModelCurrent } from './model-tools.js'
 import { SessionWindows, parseWindowDocument } from './controls/windows.js'
 import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest } from './controls/windows.js'
@@ -85,6 +85,13 @@ interface Dispatch {
 }
 const NATIVE_TOOLS = new Set(['subagent','subagent_fork','send_message'])
 const PLUGIN_HEALTH_SCOPES = new Set(['records','windows','resources','worktree-bindings','worktree-observations','native-executions','notifications','history'])
+/** An error observation names the native event, not the provider's arbitrary code/message. */
+function modelNativeStop<T extends NonNullable<RuntimeSnapshot['nativeStops']>[number]>(stop:T):T {
+  if(stop.outcome!=='error')return stop
+  const observed=stop.observed.startsWith('turn/end:')?'turn/end: error':stop.observed.startsWith('subagent/end:')?'subagent/end: error':'error'
+  const safe=modelBackendDiagnostic(stop)
+  return safe.observed===observed?safe:{...safe,observed}
+}
 function denied(message: string): never { throw new ControlsError('access-denied',message) }
 /** This admission read failed before any write; keep the source unknown without inventing
  * an unacknowledged runtime mutation in the consumption durability frontier. */
@@ -845,7 +852,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion([records?.revision,windowView?.revision]),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),[records?.revision,windowView?.revision],records===null||windowView===null?'unknown':'current')
     const stops=windowView===null||!coordinator?[]:(ports.nativeSubagentStops?.(view.instance.ownerSessionId)??[]).map(stop=>{
       const managed=managedExecutions.get(stop.sessionId),binding=runtime.bindings.find(row=>row.sessionId===stop.sessionId&&!row.released),lease=binding===undefined?undefined:windowView!.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
-      return {...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.ticketIds.length===1?managed.ticketIds[0]!:null}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))}
+      return modelNativeStop({...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.ticketIds.length===1?managed.ticketIds[0]!:null}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))})
     })
     add('native-stop',stops.map((row,index)=>({...modelSource('native-stop',[row.sessionId,index],sourceVersion(row),row),recordId:row.sessionId,durable:false,preview:{...row}})),stops,windowView===null?'unknown':'current')
     const notificationRows=runtime.notifications.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId),pending=notificationRows.filter(row=>row.state==='pending').length,accepted=notificationRows.filter(row=>row.state==='accepted').length
@@ -976,7 +983,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const assignment=assignments.find(item=>item.sessionId===row.value.creatorSessionId)
           const binding=bindingRows.find(item=>item.value.plannedChildSessionId===row.value.creatorSessionId||item.value.actualChildSessionId===row.value.creatorSessionId)
           const lane=assignment===undefined&&binding===undefined?null:{workflowId:assignment?.workflowId??null,ticketIds:assignment?.ticketIds??binding?.value.ticketIds??[],task:binding?.value.task??null,source:'inferred' as const}
-          return {...row,creatorActivity:agent===undefined?'gone':(agent as unknown as {status?:string}).status==='running'?'running':'idle',lane,
+          return {...row,value:currentOnly?modelObservationDiagnostic(row.value):row.value,creatorActivity:agent===undefined?'gone':(agent as unknown as {status?:string}).status==='running'?'running':'idle',lane,
             nativeChildren:nativeChildrenForObservation(row.value.creatorSessionId,ownerFacts)}
         })
         // Only sessions that actually recorded a failure are visited: the previous scan built an
@@ -1044,7 +1051,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const lane=managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.ticketIds.length===1?managed.ticketIds[0]!:null}
             :lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId}
           const created=observedByCreator.get(stop.sessionId)
-          return {...stop,lane,...(created===undefined?{}:{createdWorktrees:created})}
+          const row={...stop,lane,...(created===undefined?{}:{createdWorktrees:created})}
+          return currentOnly?modelNativeStop(row):row
         })
         for(const stop of nativeStops)health.push({scope:'native-subagent-outcome',status:'unsupported',reason:nativeOutcomeText(stop)})
       }
@@ -1057,6 +1065,12 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     // End the wait on abort without abandoning accepted writes or publishing a late cut.
     const grants=await waitForAbort(signal,()=>ports.readPolicyGrants());signal.throwIfAborted()
     const managed=new Set([view.instance.ownerSessionId,...runtimeDocument.assignments.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId).map(row=>row.sessionId)])
+    // Cache only the redacted program diagnostics on the separate automatic model cut.
+    // Raw source history capture and the full Remote cut above remain unchanged.
+    if(currentOnly){
+      resources=resources.map(modelBackendDiagnostic)
+      worktreeBindings=worktreeBindings.map(row=>({...row,value:modelBackendDiagnostic(row.value)}))
+    }
     const value=freeze({sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),
       capabilities:Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null})),health})
     await validateProjection(caller,value,permission,signal)
