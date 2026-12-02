@@ -190,6 +190,27 @@ test('warm verified content never substitutes for current resolution or a differ
   await assert.rejects(model.readContent(binding, { locator }, () => shallow), { code: 'revision-conflict', reason: 'content-version-changed' })
 })
 
+test('indexed content can seek through many canonical parts and preserves warm cancellation', async () => {
+  const values = Object.freeze(Array.from({ length: 4800 }, (_, index) => index + '漢😀"\�'.repeat(83 + index % 53)))
+  const source = selected(values), expected = Buffer.from(JSON.stringify(values))
+  assert.ok(expected.length > 4 * 1024 * 1024)
+  const model = output.createModelOutput(), locator = model.locator(binding, source)
+  const first = await model.readContent(binding, { locator }, () => source)
+  assert.equal(first.contentHash, createHash('sha256').update(expected).digest('hex'))
+  const far = expected.lastIndexOf(Buffer.from('漢'), expected.length - 126)
+  for (const offset of [far, first.nextOffset, 0, expected.length]) {
+    const next = await model.readContent(binding, { locator, offset }, () => source)
+    assert.ok(output.jsonBytes(next) <= 65536)
+    assert.equal(next.data, expected.toString('utf8', offset, next.nextOffset))
+    assert.equal(next.contentHash, first.contentHash)
+  }
+  const control = new AbortController(), reason = new Error('stop indexed seek')
+  await assert.rejects(model.readContent(binding, { locator, offset: far }, () => {
+    setImmediate(() => control.abort(reason))
+    return source
+  }, control.signal), error => error === reason)
+})
+
 test('final budget edges cannot be relaxed above the fixed read or receipt maximum', () => {
   const base = output.jsonBytes(output.modelEnvelope('current', {}, { data: '' }))
   assert.equal(output.jsonBytes(output.modelEnvelope('current', {}, { data: 'x'.repeat(65536 - base) })), 65536)

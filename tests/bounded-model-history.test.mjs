@@ -216,6 +216,48 @@ test('a warm history locator cannot continue after collaboration policy revocati
   assert.equal(denied.isError, true, 'a warm encoded result cannot bypass current collaboration policy')
 })
 
+test('an oversized immutable history body encodes only the requested range on warm seeks', async t => {
+  const marker = 'SyntheticIndexedMeaning'
+  const text = (marker + '漢😀\"').repeat(2600).slice(0, 65_000)
+  const statuses = Array.from({ length: 64 }, (_, index) => ({ statusKey: 's' + index, label: 'Status ' + index, meaning: text }))
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  await f.runtime.applyInstrument(caller('root'), 'root', { operationId: 'large-workflow', expectedRevision: 0, workflowId: 'flow', action: 'put-workflow', value: { ...workflow, axes: [{ ...workflow.axes[0], statuses }] } }, signal())
+  const page = await read(f, 'mattpocock_history', { action: 'query', query: { kind: 'workflow' } })
+  const row = page.rows[0], locator = row.detail.locator
+  const source = await f.runtime.historyAction(caller('root'), 'root', { action: 'detail', historyIds: [row.historyId] }, signal())
+  const wire = Buffer.from(JSON.stringify(source.rows[0], (_key, value) => value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value))
+  assert.ok(wire.length > 4 * 1024 * 1024, 'legal source exceeds the strong UTF-8 cache')
+  const begin = await read(f, 'mattpocock_record', { action: 'detail', locator })
+  assert.equal(begin.totalBytes, wire.length)
+  assert.equal(begin.contentHash, createHash('sha256').update(wire).digest('hex'))
+  const far = wire.lastIndexOf(Buffer.from('漢'), wire.length - 20_000)
+  assert.ok(far > 4 * 1024 * 1024)
+  let bodyHashParts = 0, encodedBodyBytes = 0
+  const update = Hash.prototype.update, from = Buffer.from
+  t.mock.method(Hash.prototype, 'update', function (data, ...args) {
+    if ((typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : '').includes(marker)) bodyHashParts++
+    return update.call(this, data, ...args)
+  })
+  t.mock.method(Buffer, 'from', function (data, ...args) {
+    if (typeof data === 'string' && data.includes(marker)) encodedBodyBytes += Buffer.byteLength(data)
+    return from.call(this, data, ...args)
+  })
+  const requested = [far, begin.nextOffset, wire.length]
+  for (const offset of requested) {
+    const piece = await read(f, 'mattpocock_record', { action: 'detail', locator, offset })
+    assert.equal(piece.contentHash, begin.contentHash)
+    assert.equal(piece.totalBytes, wire.length)
+    assert.equal(piece.data, wire.toString('utf8', offset, piece.nextOffset))
+    assert.equal(piece.done, piece.nextOffset === wire.length)
+  }
+  const midCodePoint = await f.execute('mattpocock_record', { request: { action: 'detail', locator, offset: far + 1 } })
+  assert.equal(midCodePoint.isError, true)
+  t.diagnostic(JSON.stringify({ totalBytes: wire.length, warmRequests: requested.length + 1, bodyHashParts, encodedBodyBytes }))
+  assert.equal(bodyHashParts, 0, 'unchanged oversized bodies must not be hashed again')
+  assert.ok(encodedBodyBytes < 4 * 65536, 'only canonical parts touching the byte windows need encoding')
+})
+
 test('mounted history reports a safe source refresh failure without changing the operator result', async t => {
   const marker = 'SYNTHETIC_HISTORY_BACKEND_DETAIL'
   let failing = false
