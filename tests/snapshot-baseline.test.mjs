@@ -4,8 +4,8 @@ import { fixture, mountedFixture, loadSDK, caller, signal, policy, workflow, tic
 
 const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
-async function ready(t, configure = () => {}) {
-  const f = await mountedFixture(t, { futureNativeActivityKnown: true,
+async function ready(t, configure = () => {}, runtimeCreated) {
+  const f = await mountedFixture(t, { futureNativeActivityKnown: true, runtimeCreated,
     configureBeforeMount(state) {
       state.root.session = Session.create(state.root.id, [], state.root.session.header)
       configure(state)
@@ -303,4 +303,69 @@ test('native compaction replacing a visible snapshot reinstalls fresh bounded st
   assert.ok(body(retry[0]).length <= 24000)
   f.root.session.append('user/message', retry[0], { surfaceOp: 'append' })
   assert.equal(snapshots(await propose(f, signal(), [], 2)).length, 0)
+})
+
+test('only a committed recovery can supersede the latest effective warning', async t => {
+  const f = await ready(t)
+  const storage = f.mounted.ports.instrumentStorage, original = storage.read.bind(storage)
+  const fail = async () => { storage.read = async () => { throw new Error('synthetic read outage') }; await f.runtime.serializePolicyPermission(async () => {}) }
+  const recover = async () => { storage.read = original; await f.runtime.serializePolicyPermission(async () => {}) }
+  const append = message => f.root.session.append('user/message', message, { surfaceOp: 'append' })
+  const step = async n => snapshots(await propose(f, signal(), [], n))
+  let rejected
+  outerPreStep(t, f, async ({ step: n }, next) => {
+    const decision = await next()
+    if (n !== 3) return decision
+    rejected = snapshots(decision)[0]
+    return { kind: 'reject' }
+  })
+  const [initial] = await step(1)
+  append(initial)
+  await fail()
+  const [warning] = await step(2)
+  assert.match(body(warning), /^Instrument state stale: snapshot-read-failed/)
+  append(warning)
+  await recover()
+  assert.equal((await propose(f, signal(), [], 3)).kind, 'reject')
+  assert.equal(body(rejected), body(initial))
+  assert.equal(f.root.session.deriveMessages().at(-1).id, warning.id)
+  await fail()
+  assert.deepEqual(await step(4), [], 'an aborted recovery did not supersede the still-effective warning')
+  await recover()
+  const [current] = await step(5)
+  assert.equal(body(current), body(initial))
+  append(current)
+  await fail()
+  const [newWarning] = await step(6)
+  assert.equal(body(newWarning), body(warning))
+  assert.notEqual(newWarning.id, warning.id, 'a real new failure must supersede the committed recovery')
+})
+
+test('append-only growth preserves a proven immutable native surface without walking it again', async t => {
+  const f = await ready(t)
+  const [first] = snapshots(await propose(f))
+  const session = f.root.session, nativeDerive = session.deriveMessages.bind(session)
+  let materializations = 0
+  session.deriveMessages = () => { materializations++; return nativeDerive() }
+  session.append('user/message', first, { surfaceOp: 'append' })
+  const visible = () => f.mounted.ports.snapshotVisible(caller('root'), f.root, first)
+  assert.equal(visible(), true)
+  assert.equal(materializations, 1)
+  for (let i = 0; i < 100; i++) {
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'other native message' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    assert.equal(visible(), true)
+  }
+  assert.equal(materializations, 1, 'positive proof survives pure append, not replacements or projections')
+})
+
+test('a prepared-cache hit is counted separately and does not report a second timed refresh', async t => {
+  const samples = []
+  const f = await ready(t, undefined, (_runtime, ports) => { ports.reportConsumptionTiming = sample => samples.push(sample) })
+  const [initial] = snapshots(await propose(f))
+  f.root.session.append('user/message', initial, { surfaceOp: 'append' })
+  assert.deepEqual(snapshots(await propose(f, signal(), [], 2)), [])
+  assert.deepEqual(samples.map(({ mode, outcome }) => [mode, outcome]), [['refresh', 'current'], ['prepared-cache', 'current']])
+  const [refresh] = samples
+  for (const value of [refresh.frontierWaitMs, refresh.queueWaitMs, refresh.projectionMs, refresh.readMs, refresh.verifyMs, refresh.renderMs]) assert.ok(typeof value === 'number' && value >= 0)
+  assert.equal(refresh.budgetTimerLatenessMs, null, 'no firing is not a zero-latency timer measurement')
 })

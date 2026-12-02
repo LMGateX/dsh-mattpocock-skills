@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
 import { lstat, readlink } from 'node:fs/promises'
 import { isAbsolute, normalize } from 'node:path'
+import type { ConsumptionTiming } from './controls/consumption.js'
 import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
@@ -75,9 +76,12 @@ function snapshotContent(value: unknown): string {
   return '{' + Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     .map(([key, entry]) => JSON.stringify(key) + ':' + snapshotContent(entry)).join(',') + '}'
 }
+const immutableSnapshots = new WeakSet<UserMessage>()
 export function makeSnapshotMessage(text: string): UserMessage {
   if (typeof text !== 'string' || text.length > 262144 || text.includes('\0')) throw new ControlsError('invalid-input', 'snapshot must be bounded text')
-  return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text }] } })
+  const message = freeze(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text }] } }))
+  immutableSnapshots.add(message)
+  return message
 }
 /** Recognize only this plugin’s exact former tool-deferred snapshot shape, not notices or peer input. */
 function isOwnedSnapshot(message: UserMessage): boolean {
@@ -1411,6 +1415,8 @@ export interface HostPorts {
   makeSnapshotMessage(text: string): UserMessage
   /** Program-only proof on the exact live model surface; preparation/log existence is not visibility. */
   snapshotVisible?(caller: HostCaller, actualAgent: Agent, message: UserMessage): boolean
+  /** Process-local mechanical measurements; no sessions, paths or payloads. */
+  reportConsumptionTiming?(sample: ConsumptionTiming): void
   notifyOwner(input: OwnerNotificationInput, signal: AbortSignal): Promise<OwnerNotificationResult>
   /** Technical scope preflight before runtime records intent; creates no native child or durable facts. */
   authorizeInitialChildCwd?(exec: ToolRunContext, cwd: string): Promise<void>
@@ -2154,20 +2160,51 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       toolNames.add(definition.name)
       return () => { unregister(); toolNames.delete(definition.name) }
     }
+    const snapshotProofs = new WeakMap<UserMessage, { readonly agent: Agent; readonly session: Session; readonly generation: number; readonly size: number; readonly visible: boolean }>()
+    // At most one line per fixed problem class in 30 seconds per mount. No timer,
+    // per-session counters, retained identities or caller-provided error text.
+    const consumptionLog = new Map<string, number>()
+    let cachedConsumptions = 0, degradedCacheHits = 0
     const ports: HostPorts = {
       controlsStorage, instrumentStorage, windowStorage, resourceStorage, ...identity, readSessionPolicy,
       capabilities: freeze({ ...HOST_CAPABILITIES,
         get nativeInitialChildCwd(): HostCapabilities['nativeInitialChildCwd'] { return hasNativeInitialChildCwd(ctx) ? 'supported' : 'unsupported' },
         get allNativeWakeAdmission(): HostCapabilities['allNativeWakeAdmission'] { return nativeSubagentLister(ctx) === undefined ? 'unsupported' : 'supported' } }),
       makeSnapshotMessage, notificationObserverReady,
+      reportConsumptionTiming(sample) {
+        if (closing) return
+        if (sample.mode === 'prepared-cache') {
+          cachedConsumptions = Math.min(1_000_000, cachedConsumptions + 1)
+          if (sample.outcome === 'degraded') degradedCacheHits = Math.min(1_000_000, degradedCacheHits + 1)
+          return
+        }
+        if (sample.outcome === 'cancelled' || sample.outcome === 'superseded' || (sample.outcome === 'current' && sample.elapsedMs < 250)) return
+        const key = sample.outcome === 'current' ? 'slow' : sample.outcome + '/' + sample.stage
+        const now = performance.now()
+        if (now < (consumptionLog.get(key) ?? -Infinity)) return
+        consumptionLog.set(key, now + 30_000)
+        const metrics = { ...sample, cachedConsumptions, degradedCacheHits }
+        cachedConsumptions = degradedCacheHits = 0
+        ctx.logger('mattpocock-controls').warn('instrument consumption timing: %s', JSON.stringify(metrics))
+      },
       snapshotVisible(caller, actualAgent, message) {
         try {
           const actual = agentCaller(ctx, actualAgent)
           if (closing || caller.kind !== actual.kind || caller.principalId !== actual.principalId || caller.sessionId !== actual.sessionId
             || message.source.kind !== 'mattpocock-controls' || message.source.form !== 'snapshot') return false
+          const session = actualAgent.session
+          // SDK SessionSurface generations advance on replacements and content projections,
+          // but a pure append cannot remove or rewrite an already visible frozen message.
+          const surface = session instanceof Session && immutableSnapshots.has(message) ? session.surface : undefined
+          const generation = surface?.contentGeneration, size = surface?.nodes.length
+          const proof = surface === undefined ? undefined : snapshotProofs.get(message)
+          if (proof?.agent === actualAgent && proof.session === session && proof.generation === generation
+            && (proof.visible || proof.size === size)) return proof.visible
           const expected = snapshotContent({ source: message.source, content: message.content })
-          return actualAgent.session.deriveMessages().some(visible => visible.role === 'user' && visible.id === message.id
-            && snapshotContent({ source: visible.source, content: visible.content }) === expected)
+          const visible = session.deriveMessages().some(candidate => candidate.role === 'user' && candidate.id === message.id
+            && snapshotContent({ source: candidate.source, content: candidate.content }) === expected)
+          if (generation !== undefined && size !== undefined) snapshotProofs.set(message, { agent: actualAgent, session, generation, size, visible })
+          return visible
         } catch { return false }
       },
       async notifyOwner(input, signal) {

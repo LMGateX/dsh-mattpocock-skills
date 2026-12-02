@@ -57,8 +57,18 @@ export interface ConsumptionSnapshot {
 export interface ConsumptionProgramPort {
   trackCommit(instrumentInstanceId: string, commit: Promise<unknown>): void
 }
+/** Mechanical phase markers for the program-owned read, not model input. */
+export interface ConsumptionReadTiming { enterQueue(): void; finishProjection(): void }
+export type ConsumptionTiming =
+  | { readonly mode: 'prepared-cache'; readonly outcome: 'current' | 'degraded' }
+  | { readonly mode: 'refresh'; readonly stage: 'frontier' | 'queue' | 'projection' | 'reader' | 'verify' | 'render';
+      readonly outcome: 'current' | 'degraded' | 'timeout' | 'cancelled' | 'superseded';
+      readonly elapsedMs: number; readonly frontierWaitMs: number; readonly queueWaitMs: number | null;
+      readonly projectionMs: number | null; readonly readMs: number | null; readonly verifyMs: number | null; readonly renderMs: number | null;
+      readonly overBudgetMs: number; readonly budgetTimerLatenessMs: number | null }
 export interface ConsumptionOptions {
-  readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal) => Promise<ConsumptionSnapshot>
+  readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal, timing: ConsumptionReadTiming) => Promise<ConsumptionSnapshot>
+  readonly onTiming?: (sample: ConsumptionTiming) => void
   readonly timeoutMs?: number
   readonly maxPendingCommits?: number
   readonly bindProgram?: (program: ConsumptionProgramPort) => void
@@ -608,12 +618,21 @@ export class InstrumentConsumption {
     const frontier = [...(this.#commits.get(identity.instrumentInstanceId) ?? [])]
     const overflow = this.#overflow.has(identity.instrumentInstanceId)
     const controller = new AbortController()
+    const started = performance.now()
+    let stage: Extract<ConsumptionTiming, { mode: 'refresh' }>['stage'] = 'frontier'
+    let outcome: Extract<ConsumptionTiming, { mode: 'refresh' }>['outcome'] = 'degraded'
+    let frontierEnd: number | undefined, entered: number | undefined, projected: number | undefined, readEnd: number | undefined, verified: number | undefined, budgetFired: number | undefined
+    const timing: ConsumptionReadTiming = {
+      enterQueue: () => { if (!controller.signal.aborted) { entered ??= performance.now(); stage = 'projection' } },
+      finishProjection: () => { if (!controller.signal.aborted) { projected ??= performance.now(); stage = 'reader' } },
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     let rejectStop: (reason: unknown) => void = () => {}
     const stopped = new Promise<never>((_, reject) => { rejectStop = reject })
     const onAbort = (): void => { controller.abort(signal?.reason); rejectStop(signal?.reason) }
     signal?.addEventListener('abort', onAbort, { once: true })
     timer = setTimeout(() => {
+      budgetFired = performance.now()
       const error = new ConsumptionFailure('consumption-timeout')
       controller.abort(error); rejectStop(error)
     }, this.#timeoutMs)
@@ -622,11 +641,15 @@ export class InstrumentConsumption {
       controller.signal.throwIfAborted()
       if (overflow) throw new ConsumptionFailure('commit-frontier-overflow')
       if (frontier.some(commit => commit.failed)) throw new ConsumptionFailure('durability-commit-failed')
+      frontierEnd = performance.now()
+      stage = 'queue'
       // The runtime builds a deeply frozen snapshot and no consumer mutates it, so the read is
       // detached by construction: cloning 100+ KB of rows on every assembly pass bought nothing.
-      const snapshot = await this.#options.readSnapshot(identity, controller.signal)
+      const snapshot = await this.#options.readSnapshot(identity, controller.signal, timing)
       controller.signal.throwIfAborted()
+      readEnd = performance.now(); stage = 'verify'
       verify(snapshot, identity)
+      verified = performance.now()
       return snapshot
     }
     try {
@@ -634,6 +657,7 @@ export class InstrumentConsumption {
       signal?.throwIfAborted()
       const previous = this.#cache.get(key)
       if (sequence !== flight.latest) throw new ConsumptionFailure('superseded-read')
+      stage = 'render'
       // The projection is built here with fixed key order and deterministic row sorting, so a plain
       // stringify is a stable fingerprint; the previous canonical (recursively sorted) walk cost
       // several milliseconds per assembly pass for the same bytes.
@@ -648,11 +672,14 @@ export class InstrumentConsumption {
       // A late older read cannot regress a newer projection/cache. Unknown details are
       // still returned, but a degraded snapshot cannot be replayed as fresh context.
       this.#store(key, { text, captured: true, valid: !unhealthy, failed: false })
+      outcome = unhealthy ? 'degraded' : 'current'
       return { text: changed ? text : null, snapshot, freshness: unhealthy ? 'stale' : 'current', ...(unhealthy ? { reason: 'snapshot-health-degraded' } : {}) }
     } catch (error) {
+      if (signal?.aborted) outcome = 'cancelled'
       signal?.throwIfAborted() // exact caller reason; never convert cancellation into a diagnostic
-      if (sequence !== flight.latest) return { text: diagnostic('superseded-read', false), freshness: 'unavailable', reason: 'superseded-read' }
+      if (sequence !== flight.latest) { outcome = 'superseded'; return { text: diagnostic('superseded-read', false), freshness: 'unavailable', reason: 'superseded-read' } }
       const reason = error instanceof ConsumptionFailure ? error.reason : 'snapshot-read-failed'
+      if (reason === 'consumption-timeout') outcome = 'timeout'
       const captured = this.#cache.get(key)?.captured === true
       // A short diagnostic replaces the prior body. Never duplicate old facts, and invalidate
       // the entry so a successful retry can re-establish the current baseline.
@@ -669,6 +696,20 @@ export class InstrumentConsumption {
       if (--flight.active === 0) this.#flights.delete(key)
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
+      if (this.#options.onTiming) {
+        const ended = performance.now(), ms = (duration: number) => Math.max(0, Math.round(duration))
+        const span = (from: number | undefined, to?: number) => from === undefined ? null : ms((to ?? ended) - from)
+        const elapsedMs = ms(ended - started), budgetWall = budgetFired ?? verified ?? ended
+        const sample: ConsumptionTiming = {
+          mode: 'refresh', stage, outcome, elapsedMs, frontierWaitMs: ms((frontierEnd ?? ended) - started),
+          queueWaitMs: span(frontierEnd, entered ?? readEnd), projectionMs: span(entered, projected ?? readEnd),
+          readMs: span(projected, readEnd), verifyMs: span(readEnd, verified),
+          renderMs: stage === 'render' ? span(verified) : null,
+          overBudgetMs: ms(budgetWall - started - this.#timeoutMs),
+          budgetTimerLatenessMs: budgetFired === undefined ? null : ms(budgetFired - started - this.#timeoutMs),
+        }
+        try { this.#options.onTiming(sample) } catch { /* Diagnostics never change delivery. */ }
+      }
     }
   }
 }

@@ -18,7 +18,7 @@ import type { ModelIdentity, ModelSource, ModelRow, ModelCollection, ModelCurren
 import { SessionWindows, parseWindowDocument } from './controls/windows.js'
 import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest } from './controls/windows.js'
 import { InstrumentConsumption } from './controls/consumption.js'
-import type { ConsumptionIdentity, ConsumptionProgramPort, ConsumptionSnapshot } from './controls/consumption.js'
+import type { ConsumptionIdentity, ConsumptionProgramPort, ConsumptionReadTiming, ConsumptionSnapshot } from './controls/consumption.js'
 import { createResourceModule, ResourceError, parseResourceDocument } from './controls/resources.js'
 import { concreteGitAdapter, probeWorktree } from './controls/git-worktrees.js'
 import { INITIAL_RUNTIME_DOCUMENT, parseRuntimeDocument } from './controls/runtime-state.js'
@@ -904,8 +904,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     assertProjectionScope(value,permission)
   }
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly?:false):Promise<RuntimeSnapshot>
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true):Promise<CurrentRuntimeSnapshot>
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true,timing?:ConsumptionReadTiming):Promise<CurrentRuntimeSnapshot>
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false,timing?:ConsumptionReadTiming):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
+    timing?.enterQueue()
     // Native count establishment/background reconciliation may change its generation mid-read.
     // Rebuild once under this same FIFO permit; never stamp B onto the discarded A body.
     for(let attempt=0;attempt<2;attempt++){
@@ -1052,8 +1053,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     throw new ControlsError('revision-conflict','live projection sources did not stabilize')
   }).catch(error=>{signal.throwIfAborted();throw error})}
-  const activeSnapshot=async(caller:HostCaller,signal:AbortSignal):Promise<ConsumptionSnapshot>=>{
-    const current=await snapshot(caller,caller.sessionId!,signal,true),view=await identity(caller,caller.sessionId!,signal,false)
+  const activeSnapshot=async(caller:HostCaller,signal:AbortSignal,timing:ConsumptionReadTiming):Promise<ConsumptionSnapshot>=>{
+    const current=await snapshot(caller,caller.sessionId!,signal,true,timing)
+    timing.finishProjection()
+    const view=await identity(caller,caller.sessionId!,signal,false)
     const records=current.records
     if(!records||current.health.some(row=>row.scope==='history'&&row.status==='unknown'))return current
     try{
@@ -1071,8 +1074,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }catch(error){signal.throwIfAborted();return {...current,health:[...current.health,{scope:'active-context',status:'unknown',reason:String(error)}]}}
   }
   const consumption=new InstrumentConsumption({...(options.consumptionTimeoutMs===undefined?{}:{timeoutMs:options.consumptionTimeoutMs}),
-    bindProgram:port=>{consumptionProgram=port},readSnapshot:async(caller,signal)=>{
-      const actual=callerFor(caller.principalId,caller.sessionId,ports.operatorPrincipal),value=await activeSnapshot(actual,signal)
+    onTiming:sample=>ports.reportConsumptionTiming?.(sample),
+    bindProgram:port=>{consumptionProgram=port},readSnapshot:async(caller,signal,timing)=>{
+      const actual=callerFor(caller.principalId,caller.sessionId,ports.operatorPrincipal),value=await activeSnapshot(actual,signal,timing)
       const current=(await modelIdentity(actual,caller.sessionId,signal)).identity
       if(current.instance.instrumentInstanceId!==caller.instrumentInstanceId||current.instance.ownerSessionId!==caller.ownerSessionId||canonical(current.instance)!==canonical(value.instance)||caller.scopeFingerprint!==sourceVersion(current.scope))throw new ControlsError('revision-conflict','consumption authorization binding changed')
       if(caller.sourceToken!==sourceVersion(value.ownerDecisionPolicy))throw new ControlsError('revision-conflict','owner policy source changed before consumption')
@@ -1410,8 +1414,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     await update(old=>old.notifications.some(n=>n.notificationId===notificationId)?old:{...old,notifications:[...old.notifications,{notificationId,instrumentInstanceId:view.instance.instrumentInstanceId,ownerSessionId:view.instance.ownerSessionId,businessRevision:view.documentRevision,authorPrincipalId:'program:native-outcome',state:'pending',messageId:null}]},eligible)
     if(observationStillAdmitted())scheduleNotification(event.ownerSessionId)
   })
-  // Keep only the latest scope baseline per caller identity, never one large body per grant.
-  const baselines=new Map<string,{readonly scopeKey:string;readonly agent:Agent;readonly session:Agent['session'];readonly message:UserMessage;readonly text:string}>()
+  interface SnapshotCandidate { readonly message:UserMessage; readonly text:string }
+  // Keep one proved baseline and at most one pending candidate per exact identity/scope.
+  // Outer admission can reject, cancel or rewrite the candidate after prepare returns.
+  interface SnapshotPresentation { readonly scopeKey:string; readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate }
+  const baselines=new Map<string,SnapshotPresentation>()
   // A publication slot belongs to an exact Agent/Session and a monotonically admitted position.
   let stepSerial=0
   interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number } }
@@ -1442,15 +1449,26 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       signal.throwIfAborted()
       if(!stillCurrent())return []
       const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId)};step.published=true}
-      const prior=baselines.get(identityKey),baseline=prior?.scopeKey===baselineKey?prior:undefined
-      if(prior!==undefined&&baseline===undefined)baselines.delete(identityKey)
-      if(baseline&&baseline.text===text&&baseline.agent===agent&&baseline.session===session){
-        if(acceptedMessages.some(message=>sameSnapshot(message,baseline.message))){approve(baseline.message);return []}
-        try{if(ports.snapshotVisible?.(caller,agent,baseline.message)===true)return []}catch{/* Unavailable visibility never proves delivery. */}
+      const prior=baselines.get(identityKey)
+      const presentation:SnapshotPresentation=prior?.scopeKey===baselineKey&&prior.agent===agent&&prior.session===session?prior:{scopeKey:baselineKey,agent,session}
+      if(prior!==undefined&&prior!==presentation)baselines.delete(identityKey)
+      const onSurface=(candidate:SnapshotCandidate):boolean=>{
+        try{return ports.snapshotVisible?.(caller,agent,candidate.message)===true}catch{return false}
       }
+      const pending=presentation.pending
+      const promoted=pending!==undefined&&onSurface(pending)
+      if(promoted){presentation.visible=pending;delete presentation.pending}
+      // An exact candidate already in this assembly may be retained, but it is not
+      // yet proof of delivery. Never resurrect an earlier visible body after a different
+      // accepted current body has superseded it.
+      const supplied=pending?.text===text?pending:presentation.visible?.text===text?presentation.visible:undefined
+      if(supplied&&acceptedMessages.some(message=>sameSnapshot(message,supplied.message))){approve(supplied.message);return []}
+      const visible=presentation.visible
+      if(visible?.text===text&&(promoted||onSurface(visible)))return []
       if(step.published)return []
       const message=ports.makeSnapshotMessage(text)
-      baselines.set(identityKey,{scopeKey:baselineKey,agent,session,message,text})
+      presentation.pending={message,text}
+      baselines.set(identityKey,presentation)
       approve(message)
       return [message]
     }
@@ -1487,6 +1505,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const refreshKey=JSON.stringify([caller.principalId,sessionId,view.documentRevision,savedPolicy.revision,key.scopeFingerprint,key.sourceToken])
     const refreshEpoch=refresh.epoch(instanceId)
     const held=!historyFailures.has(instanceId)&&!refresh.shouldRefresh(refreshKey,instanceId)?consumption.prepared(key):null
+    if(held!==null){try{ports.reportConsumptionTiming?.({mode:'prepared-cache',outcome:held.fresh?'current':'degraded'})}catch{/* Reporting cannot fence publication. */}}
     const result=held===null?await consumption.readForConsumption(key,signal):null
     if(result?.reason==='superseded-read'||!stillCurrent())return []
     const failed=result===null?held!.failed:result.snapshot===undefined

@@ -23,6 +23,28 @@ const { InstrumentConsumption } = await import(sourceURL.href)
 const identity = Object.freeze({ principalId: 'parent-agent', sessionId: 'parent', instrumentInstanceId: 'instance-A', ownerSessionId: 'parent' })
 const instance = { instrumentInstanceId: identity.instrumentInstanceId, ownerSessionId: identity.ownerSessionId, controlWorkspaceId: 'workspace' }
 function deferred() { return Promise.withResolvers() }
+
+test('a stopped refresh reports only mechanical timing at the stage actually reached', async () => {
+  const samples = [], causal = deferred()
+  const { feed } = fixture({ timeoutMs: 15, onTiming: value => samples.push(value), readSnapshot: (_who, _signal, timing) => {
+    timing.enterQueue(); timing.finishProjection()
+    return causal.promise
+  } })
+  const result = await feed.readForConsumption(identity)
+  assert.equal(result.reason, 'consumption-timeout')
+  assert.doesNotMatch(result.text, /queueWaitMs|budgetTimerLatenessMs/)
+  assert.equal(samples.length, 1)
+  const [sample] = samples
+  assert.equal(sample.mode, 'refresh')
+  assert.equal(sample.stage, 'reader')
+  assert.equal(sample.outcome, 'timeout')
+  assert.ok(sample.readMs >= 0 && sample.queueWaitMs >= 0 && sample.budgetTimerLatenessMs >= 0)
+  assert.ok(sample.elapsedMs >= sample.frontierWaitMs)
+  assert.doesNotMatch(JSON.stringify(sample), /parent-agent|instance-A|workspace/)
+  causal.reject(new Error('late synthetic source error'))
+  await new Promise(resolve => queueMicrotask(resolve))
+  assert.equal(samples.length, 1, 'late settlement cannot rewrite the sample')
+})
 function snapshot() {
   const value = { title: 'Ticket A', statuses: { progress: ['partial'] }, disposition: 'partial delivery' }
   const author = { kind: 'agent', principalId: 'child-author', sessionId: 'child' }
