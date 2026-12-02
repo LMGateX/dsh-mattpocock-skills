@@ -4,6 +4,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDomainWindowStorage, parseWindowDocument } from '../lib/controls/windows.js'
+import { parseInstrumentDocument } from '../lib/controls/instrument-state.js'
+import { createDomainInstrumentStorage } from '../lib/controls/instrument-storage.js'
 import { createDomainVersionedStorage } from '../lib/controls/versioned-storage.js'
 import { loadStorageSdk } from './fixtures/storage-sdk.mjs'
 import { windowTickets } from './fixtures/parser-work-fixtures.mjs'
@@ -49,6 +51,37 @@ test('a generic unproven parser result still requires detached deep freeze', asy
   raw.nested.value = 'changed'
   assert.deepEqual(saved.nested, { value: 'original' })
   assert(Object.isFrozen(saved.nested))
+})
+
+test('a native instruments row retains exact parsed identity and cannot retain a caller-owned mutable command', { skip: !hostRoot }, async () => {
+  const { DomainFacility, defineDomain, domainTable, JsonStorageBackend, z } = await loadStorageSdk(hostRoot)
+  const root = await mkdtemp(join(tmpdir(), 'mattpocock-instrument-bridge-'))
+  const name = 'mattpocock_instrument_bridge', instanceId = 'fixture-instance', sid = 'fixture-owner'
+  const backend = new JsonStorageBackend(root)
+  const host = new DomainFacility({ storage: { backend: { get: () => backend } }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'json' })
+  const spec = defineDomain({ name, version: 1, tables: { records: domainTable(z.unknown().transform(parseInstrumentDocument)) } })
+  const raw = { schemaVersion: 1, revision: 1, instrumentInstanceId: instanceId, ownerSessionId: sid, controlWorkspaceId: 'fixture-workspace',
+    events: [{ revision: 1, recordedAt: 1, author: { kind: 'agent', principalId: sid, sessionId: sid }, command: {
+      operationId: 'open-workflow', expectedRevision: 0, workflowId: 'flow', action: 'put-workflow', value: { title: 'Original', axes: [] },
+    } }] }
+  try {
+    const table = (await host.open(spec)).table('records'), adapter = createDomainInstrumentStorage(table)
+    const next = parseInstrumentDocument(Object.freeze(raw))
+    raw.events[0].command.value.title = 'Mutation must not escape caller'
+    assert.equal(await adapter.compareAndSwap(instanceId, 0, next), true)
+    assert.equal(await adapter.read(instanceId), next)
+    assert.equal(table.get(instanceId), next)
+    assert.equal(next.events[0].command.value.title, 'Original')
+    assert.throws(() => adapter.compareAndSwap('foreign-key', 0, next), { code: 'association-conflict' })
+    await host.closeAll()
+    const reopened = (await host.open(spec)).table('records')
+    assert.equal(await createDomainInstrumentStorage(reopened).read(instanceId), reopened.get(instanceId))
+    assert.deepEqual(reopened.get(instanceId), next)
+  } finally {
+    await host.closeAll()
+    await backend.close()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test('merely freezing an input does not make it a validated window document', () => {

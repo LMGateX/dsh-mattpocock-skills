@@ -4,6 +4,7 @@ import { parseDecisionResult } from './decision-result.js'
 import type { DecisionPolicyBinding, DecisionPolicySelection, DecisionPolicyEventEffect } from './recommendation-contract.js'
 import { parseDecisionPolicyBinding, parseDecisionPolicySelection, parseDecisionPolicyEventEffect } from './recommendation-contract.js'
 import { array, boolean, boundedArray, ControlsError, freeze, id, invalid, record, revision } from './validation.js'
+import { immutableDocumentParser } from './versioned-storage.js'
 
 export interface InstrumentAuthor { readonly kind: 'agent' | 'user'; readonly principalId: string; readonly sessionId: string | null }
 export interface StatusDefinition { readonly statusKey: string; readonly label: string; readonly meaning?: string | null; readonly summaryPriority?: number; readonly terminal?: boolean }
@@ -544,7 +545,9 @@ export function projectInstrumentDocument(document: InstrumentDocument): Instrum
 export function initialInstrumentDocument(instance: InstrumentInstance): InstrumentDocument {
   return parseInstrumentDocument({ ...instance, schemaVersion: 1, revision: 0, events: [] })
 }
-export function parseInstrumentDocument(value: unknown): InstrumentDocument {
+// The validated event/state fold builds detached records and freezes the entire
+// returned document; retain that exact proof through the scoped storage adapter.
+export const parseInstrumentDocument = immutableDocumentParser((value: unknown): InstrumentDocument => {
   if (value !== null && typeof value === 'object') {
     const known = validatedDocuments.get(value)
     if (known) return known.document
@@ -586,4 +589,4 @@ export function parseInstrumentDocument(value: unknown): InstrumentDocument {
     if (value !== null && typeof value === 'object' && deeplyFrozenData(value)) validatedDocuments.set(value, entry)
     return document
   } catch(error) {if(error instanceof ControlsError && error.code==='invalid-input') throw new ControlsError('invalid-state',error.message);throw error}
-}
+})
