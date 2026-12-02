@@ -327,7 +327,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:h.policySelection===undefined?h.value:{...h.value,policySelection:h.policySelection,references:h.references},source:{kind:'authored',domain:'instruments',author:h.author,recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
       }
     }
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations,{losslessHostJson:true})}
+    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations,{losslessHostJson:true,...(signal===undefined?{}:{signal})})}
     marks.business.delete(consumer);marks.business.set(consumer,version)
     while(marks.business.size>64)marks.business.delete(marks.business.keys().next().value as string)
   }
@@ -341,7 +341,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     await requireCapturePolicy(view,signal)
     const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
     const store=await historyStores.get(view.instance.instrumentInstanceId)!;signal?.throwIfAborted()
-    const raw=await store.read().catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
+    const readPrior=()=>store.read()
+    const raw=await (signal===undefined?readPrior():waitForAbort(signal,readPrior));signal?.throwIfAborted()
     const prior=raw===undefined?[]:memoized(raw,parseHistoryDocument).rows
     // One latest-row index per call: the previous linear filter per item made a capture with
     // many rows and many items quadratic.
@@ -355,7 +356,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     signal?.throwIfAborted()
     await requireCapturePolicy(view,signal)
-    await history.capture(observations)
+    await history.capture(observations,signal===undefined?undefined:{signal})
     return true
   }
   const captureRuntime=async(view:SessionControlsView,doc:RuntimeDocument,signal?:AbortSignal)=>{
@@ -379,7 +380,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     let capturedThrough=windowCaptureRevisions.get(key)??0,windowRevision:number|null=null
     const raw=await ports.windowStorage.read(key).catch(error=>{signal?.throwIfAborted();throw error})
     signal?.throwIfAborted()
-    if(raw===undefined)marks.windows=0
+    if(raw===undefined)windowRevision=0
     else{
       const stored=storedRevision(raw)
       if(stored===null||marks.windows!==stored){
@@ -396,10 +397,12 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       }
     }
     const registryModule=await openWorktrees(view).catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
-    const registry=await registryModule.query(view.instance).catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
+    // The opener may initialize storage; only the query on the opened handle is a pure read.
+    const queryRegistry=()=>registryModule.query(view.instance)
+    const registry=await (signal===undefined?queryRegistry():waitForAbort(signal,queryRegistry));signal?.throwIfAborted()
     const worktreeRevision=registry.revision,worktreePending=marks.worktrees!==worktreeRevision
     if(worktreePending)for(const row of registry.rows){for(const h of row.history)observations.push({kind:'worktree',recordId:row.bindingId,recordKey:h.operationId,version:h.revision,snapshot:parseHostJson(h.value),source:{kind:h.source==='program'?'program':'authored',domain:'worktree-bindings',author:parseHostJson(h.author),recordedAt:h.recordedAt,coverage:'recorded-history'},flags:{cleanedWorktree:h.value.business.state==='cleaned'}})}
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations)}
+    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations,signal===undefined?undefined:{signal})}
     if(windowRevision!==null)marks.windows=windowRevision
     if(worktreePending)marks.worktrees=worktreeRevision
     windowCaptureRevisions.set(key,capturedThrough)

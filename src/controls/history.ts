@@ -1,3 +1,4 @@
+import { waitForAbort } from './read-wait.js'
 import type { InstrumentInstance } from './state.js'
 import { array, ControlsError, freeze, id, increment, invalid, record, revision , memoized } from './validation.js'
 import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage } from './versioned-storage.js'
@@ -270,18 +271,22 @@ export class SessionHistory {
     const d = initialHistoryDocument(instance)
     this.instance = freeze({instrumentInstanceId:d.instrumentInstanceId,ownerSessionId:d.ownerSessionId,controlWorkspaceId:d.controlWorkspaceId})
   }
-  private async load(): Promise<HistoryDocument> {
-    const value = await this.storage.read()
+  private async load(signal?: AbortSignal): Promise<HistoryDocument> {
+    const read = () => this.storage.read()
+    const value = await (signal === undefined ? read() : waitForAbort(signal, read))
     return value === undefined ? initialHistoryDocument(this.instance) : scopedParser(this.instance)(value)
   }
-  async capture(input: readonly HistoryObservationInput[], options?: { readonly losslessHostJson: true }): Promise<{readonly revision:number}> {
+  async capture(input: readonly HistoryObservationInput[], options?: { readonly losslessHostJson?: true; readonly signal?: AbortSignal }): Promise<{readonly revision:number}> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
     // Host business records used to be detached once by parseHostJson and then
     // again by parseObservation. Enforce both contracts during one traversal.
     const observations = array(input,'observations').map(value => parseObservation(value, options?.losslessHostJson))
     const capturedAt = revision(this.now(),'capturedAt')
     for(let attempt=0;attempt<32;attempt++) {
-      const current = await this.load(), index = captureIndex(current)
-      const added = new Map<string,HistoryRow>()
+      const current = await this.load(signal)
+      signal?.throwIfAborted()
+      const index = captureIndex(current), added = new Map<string,HistoryRow>()
       for(const observation of observations) {
         const sourceDomain=observation.source.domain
         const through = index.suppression.get(suppressionKey({...observation,sourceDomain}))
@@ -297,7 +302,10 @@ export class SessionHistory {
       }
       if(added.size===0) return freeze({revision:current.revision})
       const next=parseHistoryDocument({...current,revision:increment(current.revision),rows:[...current.rows,...added.values()]})
+      signal?.throwIfAborted()
+      // A started CAS may have taken effect; always await its actual outcome.
       if(await this.storage.compareAndSwap(current.revision,next)) return freeze({revision:next.revision})
+      signal?.throwIfAborted()
     }
     throw new ControlsError('concurrent-update','history changed repeatedly')
   }
