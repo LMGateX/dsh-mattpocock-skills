@@ -1,5 +1,6 @@
 import { array, boolean, ControlsError, freeze, id, record, revision } from './validation.js'
 import type { ExecutionToken } from './windows.js'
+import { immutableDocumentParser } from './versioned-storage.js'
 import type { VersionedStorage } from './versioned-storage.js'
 import { parseNativeExecutionFact } from './native-executions.js'
 import type { NativeExecutionFact } from './native-executions.js'
@@ -28,7 +29,7 @@ export interface RuntimeDocument {
 }
 export type RuntimeStorage = VersionedStorage<RuntimeDocument>
 export const INITIAL_RUNTIME_DOCUMENT: RuntimeDocument = freeze({schemaVersion: 1, revision: 0, assignments: [], bindings: [], notifications: [], nativeExecutions: []})
-export function parseRuntimeDocument(value: unknown): RuntimeDocument {
+export const parseRuntimeDocument = immutableDocumentParser((value): RuntimeDocument => {
   try {
     const r = record(value, 'runtime bindings', ['schemaVersion', 'revision', 'assignments', 'bindings', 'notifications', 'nativeExecutions'])
     if(r.schemaVersion !== 1) throw new ControlsError('invalid-state','unsupported runtime binding schema')
@@ -45,8 +46,9 @@ export function parseRuntimeDocument(value: unknown): RuntimeDocument {
       if(generation < 1) throw new ControlsError('invalid-state','binding generation must be positive')
       return { sessionId:id(b.sessionId,'sessionId'),parentSessionId:id(b.parentSessionId,'parentSessionId'),instrumentInstanceId:id(b.instrumentInstanceId,'instrumentInstanceId'),executionId:id(b.executionId,'executionId'),generation,leaseId:id(b.leaseId,'leaseId'),runtimeId:id(b.runtimeId,'runtimeId'),released:boolean(b.released,'released') }
     })
-    if(new Set(assignments.map(a=>a.sessionId)).size !== assignments.length || new Set(bindings.map(b=>b.leaseId)).size !== bindings.length) throw new ControlsError('invalid-state','duplicate task/execution binding')
-    for(const b of bindings) { const a = assignments.find(a=>a.sessionId===b.sessionId); if(!a || a.instrumentInstanceId!==b.instrumentInstanceId || a.parentSessionId!==b.parentSessionId) throw new ControlsError('invalid-state','execution binding has no matching task identity') }
+    const assignmentsBySession = new Map(assignments.map(a=>[a.sessionId,a]))
+    if(assignmentsBySession.size !== assignments.length || new Set(bindings.map(b=>b.leaseId)).size !== bindings.length) throw new ControlsError('invalid-state','duplicate task/execution binding')
+    for(const b of bindings) { const a = assignmentsBySession.get(b.sessionId); if(!a || a.instrumentInstanceId!==b.instrumentInstanceId || a.parentSessionId!==b.parentSessionId) throw new ControlsError('invalid-state','execution binding has no matching task identity') }
     const notifications=array(r.notifications??[],'notifications').map((value):OwnerNotification=>{
       const n=record(value,'owner notification',['notificationId','instrumentInstanceId','ownerSessionId','businessRevision','authorPrincipalId','state','messageId'])
       if(n.state!=='pending'&&n.state!=='accepted'&&n.state!=='consumed')throw new ControlsError('invalid-state','invalid notification state')
@@ -60,4 +62,4 @@ export function parseRuntimeDocument(value: unknown): RuntimeDocument {
     if(new Set(nativeExecutions.map(row=>row.executionId)).size!==nativeExecutions.length)throw new ControlsError('invalid-state','duplicate native execution identity')
     return freeze({schemaVersion:1,revision:revision(r.revision,'runtime revision'),assignments,bindings,notifications,nativeExecutions})
   } catch(error) { if(error instanceof ControlsError && error.code==='invalid-state') throw error; throw new ControlsError('invalid-state','invalid durable runtime binding document: '+String(error)) }
-}
+})

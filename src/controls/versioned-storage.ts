@@ -2,6 +2,23 @@ import { ControlsError, freeze, id, increment, invalid, revision } from './valid
 
 type VersionedDocument = { readonly revision: number }
 type ParseDocument<T extends VersionedDocument> = (value: unknown) => T
+const immutableDocuments = new WeakSet<object>()
+
+/** Internal opt-in: the parser must validate and rebuild detached JSON, then deep
+ * freeze its entire result. Only its exact outputs earn trust, never caller-owned
+ * frozen values or a different parser’s outputs. The host’s domain retains its
+ * schema transform output by identity, including inside the CAS callback.
+ */
+export function immutableDocumentParser<T extends VersionedDocument>(parse: ParseDocument<T>): ParseDocument<T> {
+  const outputs = new WeakSet<object>()
+  return value => {
+    if (value !== null && typeof value === 'object' && outputs.has(value)) return value as T
+    const parsed = parse(value)
+    outputs.add(parsed)
+    immutableDocuments.add(parsed)
+    return parsed
+  }
+}
 
 /** Atomic and durable CAS; an absent record has revision 0. Explicitly owned by
  * trusted plugin code, not exposed as a model tool. A rejected write may have
@@ -29,7 +46,7 @@ function snapshot<T extends VersionedDocument>(parse: ParseDocument<T>, value: u
   revision(parsed.revision, 'document revision')
   // Validate before cloning; never turn malformed input into a valid document.
   // Detachment/freezing also protect callers of parsers that retain references.
-  return freeze(structuredClone(parsed))
+  return immutableDocuments.has(parsed) ? parsed : freeze(structuredClone(parsed))
 }
 
 function candidate<T extends VersionedDocument>(parse: ParseDocument<T>, expectedRevision: number, next: T): T {

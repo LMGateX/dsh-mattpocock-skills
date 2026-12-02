@@ -1,6 +1,6 @@
 import type { InstrumentInstance } from './state.js'
 import { array, ControlsError, freeze, id, increment, invalid, record, revision , memoized } from './validation.js'
-import { createDomainVersionedStorage, MemoryVersionedStorage } from './versioned-storage.js'
+import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage } from './versioned-storage.js'
 import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 export type HistoryJSON = null | boolean | number | string | readonly HistoryJSON[] | { readonly [key: string]: HistoryJSON }
@@ -196,7 +196,7 @@ function parseHistoryRow(value: unknown): HistoryRow {
   if(parsed.source.domain!==domain) invalid('history source domain mismatch')
   return prepareRow({...parsed,source:purged ? null : parsed.source,sourceDomain:domain,purged,historyId:id(historyId,'historyId'),sequence:revision(sequence,'sequence'),capturedAt:revision(capturedAt,'capturedAt')})
 }
-export function parseHistoryDocument(value: unknown): HistoryDocument {
+export const parseHistoryDocument = immutableDocumentParser((value): HistoryDocument => {
   try {
     const d = record(value,'history document',['schemaVersion','revision','instrumentInstanceId','ownerSessionId','controlWorkspaceId','rows','contexts','actions','suppression'])
     if(d.schemaVersion !== 1) invalid('unsupported history schema')
@@ -206,19 +206,30 @@ export function parseHistoryDocument(value: unknown): HistoryDocument {
     const rows = array(d.rows,'history rows').map(value => memoized(value, parseHistoryRow))
     if(rows.some((row,index)=>row.sequence !== index+1 || row.historyId !== 'h:'+row.sequence) || new Set(rows.map(identity)).size !== rows.length) invalid('duplicate or invalid history sequence')
     const contexts=array(d.contexts,'history contexts').map(value=>{const c=record(value,'context',['kind','recordId','included']);if(typeof c.included!=='boolean') invalid('context included must be boolean');return {kind:id(c.kind,'kind'),recordId:historyRecordKey(c.recordId,'recordId'),included:c.included}})
-    if(new Set(contexts.map(entity)).size!==contexts.length || contexts.some(c=>!rows.some(row=>entity(row)===entity(c)))) invalid('duplicate or unrecorded history context')
+    if(contexts.length) {
+      const rowEntities = new Set(rows.map(entity))
+      const contextKeys = contexts.map(entity)
+      if(new Set(contextKeys).size!==contexts.length || contextKeys.some(key=>!rowEntities.has(key))) invalid('duplicate or unrecorded history context')
+    }
     const actions=array(d.actions,'history actions').map(value=>{const a=record(value,'history action record',['revision','action','source','capturedAt']);return {revision:revision(a.revision,'action revision'),action:parseAction(a.action),source:parseSource(a.source),capturedAt:revision(a.capturedAt,'action capturedAt')}})
     if(actions.some(a=>a.source.kind==='snapshot' || a.source.author===null)) invalid('history action requires actual author source')
     if(actions.some((a,index)=>a.revision<1 || a.revision>Number(d.revision) || index>0 && a.revision<=actions[index-1]!.revision)) invalid('invalid history action revisions')
     const suppression=array(d.suppression,'history suppression').map(value=>{const s=record(value,'suppression',['kind','recordId','sourceDomain','throughVersion']);return {kind:id(s.kind,'kind'),recordId:historyRecordKey(s.recordId,'recordId'),sourceDomain:id(s.sourceDomain,'sourceDomain'),throughVersion:revision(s.throughVersion,'throughVersion')}})
-    if(new Set(suppression.map(suppressionKey)).size!==suppression.length || rows.some(row=>row.purged && !suppression.some(s=>suppressionKey(s)===suppressionKey(row) && s.throughVersion>=row.version)) || suppression.some(s=>{const purged=rows.filter(row=>row.purged && suppressionKey(s)===suppressionKey(row));return purged.length===0 || s.throughVersion!==Math.max(...purged.map(row=>row.version))})) invalid('purged history requires matching durable suppression metadata')
+    const lastPurgedVersion = new Map<string, number>()
+    for(const row of rows) if(row.purged) {
+      const key = suppressionKey(row)
+      lastPurgedVersion.set(key, Math.max(lastPurgedVersion.get(key) ?? 0, row.version))
+    }
+    const suppressionByKey = new Map(suppression.map(row=>[suppressionKey(row),row.throughVersion]))
+    if(suppressionByKey.size!==suppression.length || suppressionByKey.size!==lastPurgedVersion.size
+      || [...suppressionByKey].some(([key,throughVersion])=>lastPurgedVersion.get(key)!==throughVersion)) invalid('purged history requires matching durable suppression metadata')
     return Object.freeze({schemaVersion:1,revision:revision(d.revision,'history revision'),instrumentInstanceId:id(d.instrumentInstanceId,'instance'),
       ownerSessionId:id(d.ownerSessionId,'owner'),controlWorkspaceId:id(d.controlWorkspaceId,'workspace'),rows:Object.freeze(rows),contexts:freeze(contexts),actions:freeze(actions),suppression:freeze(suppression)})
   } catch(error) { throw new ControlsError('invalid-state','invalid history document: '+String(error)) }
-}
+})
 function scopedParser(instance: InstrumentInstance): (value: unknown) => HistoryDocument {
   return value => {
-    const d = memoized(value, parseHistoryDocument)
+    const d = parseHistoryDocument(value)
     if (d.instrumentInstanceId !== instance.instrumentInstanceId || d.ownerSessionId !== instance.ownerSessionId || d.controlWorkspaceId !== instance.controlWorkspaceId) throw new ControlsError('association-conflict','history storage identity differs from scoped instance')
     return d
   }
@@ -234,8 +245,9 @@ export function createDomainHistoryStorage(table: VersionedTable<HistoryDocument
   const key = owner.ownerSessionId
   let storage = cache.get(key)
   if(!storage) { storage = createDomainVersionedStorage(table,key,scopedParser(owner));cache.set(key,storage) }
-  return {async read(){const raw = await storage.read(); return raw === undefined ? undefined : scopedParser(owner)(raw)},
-    compareAndSwap(expectedRevision,next){scopedParser(owner)(next);return storage.compareAndSwap(expectedRevision,next)}}
+  const parse = scopedParser(owner)
+  return {async read(){const raw = await storage.read(); return raw === undefined ? undefined : parse(raw)},
+    compareAndSwap(expectedRevision,next){return storage.compareAndSwap(expectedRevision,parse(next))}}
 }
 // Keys come only from load()'s scoped parsed immutable document, never a caller's frozen
 // assertion. A new context/purge/capture document naturally invalidates this projection.

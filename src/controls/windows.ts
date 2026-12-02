@@ -3,8 +3,8 @@ import type { SessionControlsView, WorkspaceControls } from './index.js'
 import type { InstrumentAuthority, InstrumentScope } from './instruments.js'
 import { parseAuthor } from './instrument-state.js'
 import type { InstrumentInstance } from './state.js'
-import { array, boolean, ControlsError, freeze, id, increment, invalid, record, revision , memoized } from './validation.js'
-import { createDomainVersionedStorage, MemoryVersionedStorage } from './versioned-storage.js'
+import { array, boolean, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
+import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage } from './versioned-storage.js'
 import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 /** Actual host execution observation coverage; never an advisory reservation gate. */
@@ -350,6 +350,16 @@ function parseExecution(value: unknown): ExecutionLease {
 function sameTicket(a: { workflowId: string | null; localTicketId: string | null }, b: { workflowId: string | null; localTicketId: string | null }): boolean {
   return a.workflowId === b.workflowId && a.localTicketId === b.localTicketId
 }
+function ticketKey(row: Pick<TicketLease, 'workflowId' | 'localTicketId'>): string {
+  return JSON.stringify([row.workflowId, row.localTicketId])
+}
+function generationKey(key: string, generation: number): string { return JSON.stringify([key, generation]) }
+type WindowOperationPayload =
+  | { kind: 'ticket'; payload: TicketWindowCommand }
+  | { kind: 'execution'; payload: ExecutionRequest }
+  | { kind: 'receipt'; payload: ExecutionReceipt }
+  | { kind: 'knowledge'; payload: RuntimeObservation }
+type ParsedWindowOperation = WindowOperationPayload & { op: WindowOperation }
 function parseDocument(value: unknown): WindowDocument {
   const shape = record(value, 'window document')
   if (shape.schemaVersion !== 1 && shape.schemaVersion !== 2) invalid('unsupported window schemaVersion')
@@ -363,23 +373,29 @@ function parseDocument(value: unknown): WindowDocument {
   const knowledge = parseKnowledge(raw.knowledge)
   const tickets = array(raw.tickets, 'tickets').map(parseTicket)
   const executions = array(raw.executions, 'executions').map(parseExecution)
-  const ticketKeys = tickets.map(row => JSON.stringify([row.workflowId, row.localTicketId]))
-  if (new Set(ticketKeys).size !== tickets.length) invalid('duplicate ticket lease')
-  if (new Set(executions.map(row => row.leaseId)).size !== executions.length) invalid('duplicate execution leaseId')
-  const groups = new Map<string, ExecutionLease[]>()
+  const ticketsByKey = new Map(tickets.map(row => [ticketKey(row), row]))
+  if (ticketsByKey.size !== tickets.length) invalid('duplicate ticket lease')
+  const executionsById = new Map(executions.map(row => [row.leaseId, row]))
+  if (executionsById.size !== executions.length) invalid('duplicate execution leaseId')
+  const latestByExecution = new Map<string, ExecutionLease>()
   for (const lease of executions) {
     if (lease.instrumentInstanceId !== instance.instrumentInstanceId) invalid('execution belongs to another instance')
-    const prior = groups.get(lease.executionId) ?? []
-    if (lease.generation !== prior.length + 1 || prior.some(row => row.state !== 'released' || !sameTicket(row, lease))) invalid('invalid execution generation or reassignment')
-    prior.push(lease); groups.set(lease.executionId, prior)
+    // By induction, a later generation only needs to fence its immediate predecessor.
+    const prior = latestByExecution.get(lease.executionId)
+    if (lease.generation !== (prior?.generation ?? 0) + 1 || (prior && (prior.state !== 'released' || !sameTicket(prior, lease)))) invalid('invalid execution generation or reassignment')
+    latestByExecution.set(lease.executionId, lease)
   }
-  const parseOperation = (value: unknown): WindowOperation => {
+  const parseOperation = (value: unknown): ParsedWindowOperation => {
     const op = record(value, 'operation', ['operationId', 'kind', 'caller', 'fingerprint', 'runtimeId', 'revision', 'generation', 'leaseId', 'ignored'])
     if (op.kind !== 'ticket' && op.kind !== 'execution' && op.kind !== 'receipt' && op.kind !== 'knowledge') invalid('invalid operation kind')
     if (typeof op.fingerprint !== 'string') invalid('invalid operation fingerprint')
     const payload: unknown = JSON.parse(op.fingerprint)
-    const parsed = op.kind === 'ticket' ? parseTicketWindowCommand(payload) : op.kind === 'execution' ? parseRequest(payload) : op.kind === 'receipt' ? parseReceipt(payload) : parseObservation(payload)
-    if (JSON.stringify(parsed) !== op.fingerprint || parsed.operationId !== op.operationId) invalid('noncanonical operation fingerprint')
+    const decoded: WindowOperationPayload =
+      op.kind === 'ticket' ? { kind: op.kind, payload: parseTicketWindowCommand(payload) }
+      : op.kind === 'execution' ? { kind: op.kind, payload: parseRequest(payload) }
+      : op.kind === 'receipt' ? { kind: op.kind, payload: parseReceipt(payload) }
+      : { kind: op.kind, payload: parseObservation(payload) }
+    if (JSON.stringify(decoded.payload) !== op.fingerprint || decoded.payload.operationId !== op.operationId) invalid('noncanonical operation fingerprint')
     if (op.kind === 'receipt') { if (op.caller !== null) invalid('program receipt cannot claim business caller') }
     else {
       if (typeof op.caller !== 'string') invalid('missing authenticated caller')
@@ -389,48 +405,59 @@ function parseDocument(value: unknown): WindowDocument {
     const result: WindowOperation = { operationId: id(op.operationId, 'operationId'), kind: op.kind, caller: op.caller as string | null,
       fingerprint: op.fingerprint, runtimeId: op.runtimeId === null ? null : id(op.runtimeId, 'operation runtimeId'), revision: generation(op.revision), generation: op.kind === 'knowledge' ? revision(op.generation, 'knowledge generation') : generation(op.generation),
       leaseId: op.leaseId === null ? null : id(op.leaseId, 'leaseId'), ignored: boolean(op.ignored, 'ignored') }
-    if (result.kind === 'ticket') {
-      const command = parsed as TicketWindowCommand
-      const lease = tickets.find(row => sameTicket(row, command))
+    if (decoded.kind === 'ticket') {
+      const lease = ticketsByKey.get(ticketKey(decoded.payload))
       if (!lease || result.generation > lease.generation || result.leaseId !== null) invalid('ticket operation has no matching lease')
-    } else if (result.kind === 'knowledge') {
+    } else if (decoded.kind === 'knowledge') {
       if (result.generation !== 0 || result.leaseId !== null || result.ignored || result.runtimeId === null) invalid('invalid runtime observation operation')
     } else {
-      const request = parsed as ExecutionRequest | ExecutionReceipt
-      const lease = executions.find(row => row.executionId === request.executionId && row.generation === result.generation && row.leaseId === result.leaseId)
-      if (!lease || (result.kind === 'execution' && !sameTicket(lease, request as ExecutionRequest))) invalid('execution operation has no matching lease')
-      if (result.kind === 'receipt') {
-        const receipt = parsed as ExecutionReceipt
+      const lease = result.leaseId === null ? undefined : executionsById.get(result.leaseId)
+      if (!lease || lease.executionId !== decoded.payload.executionId || lease.generation !== result.generation || (decoded.kind === 'execution' && !sameTicket(lease, decoded.payload))) invalid('execution operation has no matching lease')
+      if (decoded.kind === 'receipt') {
+        const receipt = decoded.payload
         if (receipt.instrumentInstanceId !== instance.instrumentInstanceId || receipt.generation !== result.generation || receipt.leaseId !== result.leaseId) invalid('receipt identity mismatch')
       }
     }
-    return result
+    return { ...decoded, op: result }
   }
-  const operations = array(raw.operations, 'operations').map(parseOperation)
-  const retainedOperations = checkpoint ? array(raw.retainedOperations, 'retained operations').map(parseOperation) : []
+  const parsedOperations = array(raw.operations, 'operations').map(parseOperation)
+  const parsedRetained = checkpoint ? array(raw.retainedOperations, 'retained operations').map(parseOperation) : []
+  const operations = parsedOperations.map(row => row.op)
+  const retainedOperations = parsedRetained.map(row => row.op)
   const journal = [...operations, ...dedup, ...historyActions].sort((a, b) => a.revision - b.revision)
   if (journal.length !== docRevision || journal.some((op, index) => op.revision !== index + 1)
     || new Set(journal.map(op => op.operationId)).size !== journal.length) invalid('invalid operation journal revisions')
-  const facts: readonly (WindowOperation | WindowDedupOperation)[] = [...operations, ...dedup]
-  if (tickets.some(row => !facts.some(op => op.kind === 'ticket' && op.generation === row.generation && sameHistoryTarget(operationTarget(op), { kind: 'ticket', workflowId: row.workflowId, localTicketId: row.localTicketId })))
-    || executions.some(row => !facts.some(op => op.kind === 'execution' && op.generation === row.generation && op.leaseId === row.leaseId))) invalid('lease is missing reservation history')
-  if (checkpoint) validateCheckpoint(checkpoint, dedup, operations, retainedOperations, historyActions, instance, tickets, executions, docRevision)
+  const checkpointTicketFences = new Set<string>()
+  const reservationFences = new Set<string>()
+  for (const op of dedup) {
+    if (op.kind === 'ticket' && op.target.kind === 'ticket') checkpointTicketFences.add(generationKey(ticketKey(op.target), op.generation))
+    if (op.kind === 'execution' && op.leaseId !== null) reservationFences.add(generationKey(op.leaseId, op.generation))
+  }
+  const ticketFences = new Set(checkpointTicketFences)
+  for (const { kind, op, payload } of parsedOperations) {
+    if (kind === 'ticket') ticketFences.add(generationKey(ticketKey(payload), op.generation))
+    if (kind === 'execution' && op.leaseId !== null) reservationFences.add(generationKey(op.leaseId, op.generation))
+  }
+  if (tickets.some(row => !ticketFences.has(generationKey(ticketKey(row), row.generation)))
+    || executions.some(row => !reservationFences.has(generationKey(row.leaseId, row.generation)))) invalid('lease is missing reservation history')
+  if (checkpoint) validateCheckpoint(checkpoint, journal.filter((op): op is WindowDedupOperation => 'target' in op), parsedOperations, parsedRetained, historyActions, instance, ticketsByKey, executionsById, checkpointTicketFences, docRevision)
   // Reconstruct control facts from the closed, typed journal: a tampered state
   // array cannot invent a release, discard a held ticket or fabricate capacity.
   let projectedKnowledge: RuntimeKnowledge = checkpoint?.knowledge ?? { runtimeId: null, known: false, reason: 'runtime-not-reconciled' }
-  const projectedTickets: TicketLease[] = [...(checkpoint?.tickets ?? [])]
-  const projectedExecutions: ExecutionLease[] = [...(checkpoint?.executions ?? [])]
-  for (const op of operations) {
-    if (op.kind === 'ticket') {
+  const projectedTickets = new Map(checkpoint?.tickets.map(row => [ticketKey(row), row]))
+  const projectedExecutions = new Map(checkpoint?.executions.map(lease => [lease.leaseId, lease]))
+  const projectedLatest = new Map(checkpoint?.executions.map(lease => [lease.executionId, lease]))
+  for (const { kind, op, payload } of parsedOperations) {
+    if (kind === 'ticket') {
       if (op.runtimeId !== null) invalid('ticket intent cannot carry program runtime identity')
-      const command = parseTicketWindowCommand(JSON.parse(op.fingerprint))
-      const index = projectedTickets.findIndex(row => sameTicket(row, command))
-      const existing = projectedTickets[index]
+      const command = payload
+      const key = ticketKey(command)
+      const existing = projectedTickets.get(key)
       let next: TicketLease
       let ignored = false
       if (command.action === 'reserve') {
         if (existing && !existing.held) invalid('released ticket reserved without reacquire')
-        next = existing ?? { ...ticketIdentity({ ...command }), generation: 1, held: true }
+        next = existing ?? { workflowId: command.workflowId, localTicketId: command.localTicketId, generation: 1, held: true }
       } else {
         if (!existing || command.generation > existing.generation) invalid('unregistered ticket generation in history')
         ignored = command.generation < existing.generation
@@ -443,21 +470,22 @@ function parseDocument(value: unknown): WindowDocument {
       }
       const resultGeneration = ignored && command.action !== 'reserve' ? command.generation : next.generation
       if (op.ignored !== ignored || op.generation !== resultGeneration) invalid('ticket operation result differs from history')
-      if (index === -1) projectedTickets.push(next); else projectedTickets[index] = next
-    } else if (op.kind === 'execution') {
+      projectedTickets.set(key, next)
+    } else if (kind === 'execution') {
       if (op.runtimeId === null || op.ignored) invalid('reservation requires trusted runtime')
-      const request = parseRequest(JSON.parse(op.fingerprint))
-      const existing = projectedExecutions.filter(row => row.executionId === request.executionId).at(-1)
+      const request = payload
+      const existing = projectedLatest.get(request.executionId)
       if (existing && !sameTicket(existing, request)) invalid('execution assignment changed in history')
       if (!existing || existing.state === 'released') {
         const next: ExecutionLease = { instrumentInstanceId: instance.instrumentInstanceId, executionId: request.executionId,
           generation: increment(existing?.generation ?? 0), leaseId: op.leaseId!, workflowId: request.workflowId,
           localTicketId: request.localTicketId, runtimeId: op.runtimeId, state: 'reserved' }
         if (op.generation !== next.generation) invalid('reservation generation differs from history')
-        projectedExecutions.push(next)
+        projectedExecutions.set(next.leaseId, next)
+        projectedLatest.set(next.executionId, next)
       } else if (op.generation !== existing.generation || op.leaseId !== existing.leaseId || existing.runtimeId !== op.runtimeId || existing.state === 'unknown') invalid('repeat reservation changed lease or skipped reconciliation')
-    } else if (op.kind === 'knowledge') {
-      const observation = parseObservation(JSON.parse(op.fingerprint))
+    } else if (kind === 'knowledge') {
+      const observation = payload
       // The write path records the replaced runtime identity; the journal reconstructs exactly
       // the same fact from the prior projected runtime, so state and history cannot diverge.
       const prior = projectedKnowledge
@@ -465,20 +493,21 @@ function parseDocument(value: unknown): WindowDocument {
       projectedKnowledge = { runtimeId: op.runtimeId, known: observation.state === 'known', reason: observation.reason, ...(previousRuntimeId === undefined ? {} : { previousRuntimeId }) }
     } else {
       if (op.runtimeId === null) invalid('receipt requires trusted runtime')
-      const receipt = parseReceipt(JSON.parse(op.fingerprint))
-      const index = projectedExecutions.findIndex(row => row.executionId === receipt.executionId && row.generation === receipt.generation && row.leaseId === receipt.leaseId)
-      const lease = projectedExecutions[index]
-      if (!lease) invalid('receipt precedes reservation')
-      const latest = projectedExecutions.filter(row => row.executionId === receipt.executionId).at(-1)!
+      const receipt = payload
+      const lease = projectedExecutions.get(receipt.leaseId)
+      if (!lease || lease.executionId !== receipt.executionId || lease.generation !== receipt.generation) invalid('receipt precedes reservation')
+      const latest = projectedLatest.get(receipt.executionId)
       const ignored = latest !== lease || lease.state === 'released'
       if (op.ignored !== ignored) invalid('receipt ignore flag differs from history')
       if (!ignored) {
         checkTransition(lease, op.runtimeId, receipt.state)
-        projectedExecutions[index] = { ...lease, runtimeId: op.runtimeId, state: receipt.state }
+        const next = { ...lease, runtimeId: op.runtimeId, state: receipt.state }
+        projectedExecutions.set(next.leaseId, next)
+        projectedLatest.set(next.executionId, next)
       }
     }
   }
-  const sortedTickets = (rows: readonly TicketLease[]) => [...rows].sort((a, b) => JSON.stringify([a.workflowId, a.localTicketId]).localeCompare(JSON.stringify([b.workflowId, b.localTicketId])))
+  const sortedTickets = (rows: ReadonlyMap<string, TicketLease>) => [...rows].sort(([a], [b]) => a.localeCompare(b)).map(([, row]) => row)
   // The baseline field is optional, and a document written before it existed stores the legacy
   // shape only, while the journal replay derives the field for every runtime replacement it
   // reconstructs. Compare the shape the document actually carries; a document that records the
@@ -487,8 +516,8 @@ function parseDocument(value: unknown): WindowDocument {
   const comparableKnowledge = (value: { readonly runtimeId: string | null; readonly known: boolean; readonly reason: string | null; readonly previousRuntimeId?: string }) =>
     recordsBaseline ? value : { runtimeId: value.runtimeId, known: value.known, reason: value.reason }
   if (JSON.stringify(comparableKnowledge(projectedKnowledge)) !== JSON.stringify(comparableKnowledge(knowledge))
-    || JSON.stringify(sortedTickets(projectedTickets)) !== JSON.stringify(sortedTickets(tickets))
-    || JSON.stringify(projectedExecutions) !== JSON.stringify(executions)) invalid('window state differs from typed operation history')
+    || JSON.stringify(sortedTickets(projectedTickets)) !== JSON.stringify(sortedTickets(ticketsByKey))
+    || JSON.stringify([...projectedExecutions.values()]) !== JSON.stringify(executions)) invalid('window state differs from typed operation history')
   const current = { ...instance, revision: docRevision, knowledge, tickets, executions, operations }
   return freeze(checkpoint ? { schemaVersion: 2, ...current, checkpoint, dedup, retainedOperations, historyActions } : { schemaVersion: 1, ...current })
 }
@@ -530,13 +559,19 @@ function parseHistoryTarget(value: unknown): WindowHistoryTarget {
 function sameHistoryTarget(a: WindowHistoryTarget, b: WindowHistoryTarget): boolean { return JSON.stringify(a) === JSON.stringify(b) }
 function operationTarget(op: WindowOperation | WindowDedupOperation): WindowHistoryTarget {
   if ('target' in op) return op.target
-  const payload = record(JSON.parse(op.fingerprint), 'operation payload')
-  return op.kind === 'knowledge' ? { kind: 'knowledge' } : op.kind === 'ticket' ? { kind: 'ticket', ...ticketIdentity(payload) } : { kind: 'execution', executionId: id(payload.executionId, 'executionId') }
+  return decodedOperationTarget(op.kind, JSON.parse(op.fingerprint))
+}
+function decodedOperationTarget(kind: WindowOperation['kind'], decoded: unknown): WindowHistoryTarget {
+  const payload = record(decoded, 'operation payload')
+  return kind === 'knowledge' ? { kind: 'knowledge' } : kind === 'ticket' ? { kind: 'ticket', ...ticketIdentity(payload) } : { kind: 'execution', executionId: id(payload.executionId, 'executionId') }
 }
 function operationDigest(kind: WindowOperation['kind'] | WindowHistoryAction['kind'], caller: string | null, payload: unknown): string { return sha256([kind, caller, payload]) }
+function operationDescriptor(op: WindowOperation, payload: unknown): WindowDedupOperation {
+  const { fingerprint: _, ...metadata } = op
+  return { ...metadata, digest: operationDigest(op.kind, op.caller, payload), target: decodedOperationTarget(op.kind, payload) }
+}
 function descriptor(op: WindowOperation): WindowDedupOperation {
-  const { fingerprint, ...metadata } = op
-  return { ...metadata, digest: operationDigest(op.kind, op.caller, JSON.parse(fingerprint)), target: operationTarget(op) }
+  return operationDescriptor(op, JSON.parse(op.fingerprint))
 }
 function parseDedupOperation(value: unknown): WindowDedupOperation {
   const raw = record(value, 'window dedup operation', ['operationId', 'kind', 'caller', 'digest', 'runtimeId', 'revision', 'generation', 'leaseId', 'ignored', 'target'])
@@ -564,52 +599,84 @@ function latestOperationIds(ops: readonly (WindowOperation | WindowDedupOperatio
   for (const op of ops) { const key = JSON.stringify(operationTarget(op)); const prior = latest.get(key); if (!prior || prior.revision < op.revision) latest.set(key, op) }
   return new Set([...latest.values()].map(op => op.operationId))
 }
-function validateCheckpoint(checkpoint: WindowCheckpoint, dedup: readonly WindowDedupOperation[], operations: readonly WindowOperation[], retained: readonly WindowOperation[], actions: readonly WindowHistoryAction[], instance: InstrumentInstance, tickets: readonly TicketLease[], executions: readonly ExecutionLease[], docRevision: number): void {
+function validateCheckpoint(
+  checkpoint: WindowCheckpoint, orderedDedup: readonly WindowDedupOperation[], operations: readonly ParsedWindowOperation[],
+  retained: readonly ParsedWindowOperation[], actions: readonly WindowHistoryAction[], instance: InstrumentInstance,
+  tickets: ReadonlyMap<string, TicketLease>, executions: ReadonlyMap<string, ExecutionLease>,
+  checkpointTicketFences: ReadonlySet<string>, docRevision: number,
+): void {
   const cut = checkpoint.throughRevision
-  if (cut > docRevision || dedup.some(op => op.revision > cut) || operations.some(op => op.revision <= cut)) invalid('operation lies outside checkpoint/tail cut')
+  if (cut > docRevision || orderedDedup.some(op => op.revision > cut) || operations.some(({ op }) => op.revision <= cut)) invalid('operation lies outside checkpoint/tail cut')
   if (cut === 0 && (checkpoint.tickets.length || checkpoint.executions.length || checkpoint.reservationOrigins.length || JSON.stringify(checkpoint.knowledge) !== JSON.stringify({ runtimeId: null, known: false, reason: 'runtime-not-reconciled' }))) invalid('zero checkpoint cannot invent state')
-  if (new Set(checkpoint.tickets.map(row => JSON.stringify([row.workflowId, row.localTicketId]))).size !== checkpoint.tickets.length
-    || new Set(checkpoint.executions.map(row => row.leaseId)).size !== checkpoint.executions.length) invalid('duplicate checkpoint lease')
-  for (const row of checkpoint.tickets) if (!tickets.some(current => sameTicket(current, row) && current.generation >= row.generation)
-    || !dedup.some(op => op.kind === 'ticket' && op.generation === row.generation && sameHistoryTarget(op.target, { kind: 'ticket', workflowId: row.workflowId, localTicketId: row.localTicketId }))) invalid('checkpoint ticket lacks matching fencing history')
-  const groups = new Map<string, ExecutionLease[]>()
+  const checkpointTickets = new Map(checkpoint.tickets.map(row => [ticketKey(row), row]))
+  const checkpointExecutions = new Map(checkpoint.executions.map(row => [row.leaseId, row]))
+  if (checkpointTickets.size !== checkpoint.tickets.length || checkpointExecutions.size !== checkpoint.executions.length) invalid('duplicate checkpoint lease')
+  for (const [key, row] of checkpointTickets) {
+    const current = tickets.get(key)
+    if (!current || current.generation < row.generation || !checkpointTicketFences.has(generationKey(key, row.generation))) invalid('checkpoint ticket lacks matching fencing history')
+  }
+  const latestByExecution = new Map<string, ExecutionLease>()
   for (const row of checkpoint.executions) {
-    const previous = groups.get(row.executionId) ?? []
-    if (row.instrumentInstanceId !== instance.instrumentInstanceId || row.generation !== previous.length + 1 || previous.some(prior => prior.state !== 'released' || !sameTicket(prior, row))
-      || !executions.some(current => current.leaseId === row.leaseId && current.executionId === row.executionId && current.generation === row.generation && sameTicket(current, row))) invalid('invalid checkpoint execution generations')
-    previous.push(row); groups.set(row.executionId, previous)
+    const previous = latestByExecution.get(row.executionId)
+    const current = executions.get(row.leaseId)
+    if (row.instrumentInstanceId !== instance.instrumentInstanceId || row.generation !== (previous?.generation ?? 0) + 1 || (previous && (previous.state !== 'released' || !sameTicket(previous, row)))
+      || !current || current.executionId !== row.executionId || current.generation !== row.generation || !sameTicket(current, row)) invalid('invalid checkpoint execution generations')
+    latestByExecution.set(row.executionId, row)
   }
   if (checkpoint.reservationOrigins.length !== checkpoint.executions.length || new Set(checkpoint.reservationOrigins.map(row => row.leaseId)).size !== checkpoint.reservationOrigins.length) invalid('reservation origins must cover every checkpoint lease')
+  const firstReservation = new Map<string, WindowDedupOperation>()
+  const dedupById = new Map<string, WindowDedupOperation>()
+  const latestByTarget = new Map<string, WindowOperation | WindowDedupOperation>()
+  const nextCompactedRevision = new Map<string, number>()
+  for (const op of orderedDedup) {
+    dedupById.set(op.operationId, op)
+    if (op.kind === 'execution' && op.leaseId !== null && !firstReservation.has(op.leaseId)) firstReservation.set(op.leaseId, op)
+    if (op.target.kind === 'ticket') {
+      const current = checkpointTickets.get(ticketKey(op.target))
+      if (!current || current.generation < op.generation) invalid('ticket dedup lacks checkpoint identity')
+    } else if (op.target.kind === 'execution') {
+      const current = op.leaseId === null ? undefined : checkpointExecutions.get(op.leaseId)
+      if (!current || current.executionId !== op.target.executionId || current.generation !== op.generation) invalid('execution dedup lacks checkpoint token')
+    }
+    const key = JSON.stringify(op.target)
+    const prior = latestByTarget.get(key)
+    if (prior) nextCompactedRevision.set(prior.operationId, op.revision)
+    latestByTarget.set(key, op)
+  }
   for (const origin of checkpoint.reservationOrigins) {
-    const lease = checkpoint.executions.find(row => row.leaseId === origin.leaseId)
-    const first = [...dedup].sort((a, b) => a.revision - b.revision).find(op => op.kind === 'execution' && op.leaseId === origin.leaseId)
+    const lease = checkpointExecutions.get(origin.leaseId)
+    const first = firstReservation.get(origin.leaseId)
     if (!lease || !first || origin.revision !== first.revision || first.generation !== lease.generation || first.target.kind !== 'execution' || first.target.executionId !== lease.executionId) invalid('reservation origin differs from first operation')
   }
-  for (const op of dedup) {
-    if (op.target.kind === 'ticket' && !checkpoint.tickets.some(row => op.target.kind === 'ticket' && sameTicket(row, op.target) && row.generation >= op.generation)) invalid('ticket dedup lacks checkpoint identity')
-    if (op.target.kind === 'execution' && !checkpoint.executions.some(row => op.target.kind === 'execution' && row.executionId === op.target.executionId && row.generation === op.generation && row.leaseId === op.leaseId)) invalid('execution dedup lacks checkpoint token')
-  }
-  if (new Set(retained.map(op => op.operationId)).size !== retained.length) invalid('duplicate retained operation body')
+  const retainedIds = new Set(retained.map(({ op }) => op.operationId))
+  if (retainedIds.size !== retained.length) invalid('duplicate retained operation body')
   const purgedIds = actions.flatMap(action => action.purgedOperationIds)
   const purged = new Set(purgedIds)
   if (purged.size !== purgedIds.length) invalid('historical body cannot have multiple deletion receipts')
   for (const action of actions) {
-    if (!action.purgedOperationIds.length) continue
-    const baseBodies = latestOperationIds(dedup.filter(row => row.revision <= action.compactedThroughRevision))
-    const thenCurrentBodies = latestOperationIds([...dedup, ...operations].filter(row => row.revision < action.revision))
     for (const operationId of action.purgedOperationIds) {
-      const op = dedup.find(row => row.operationId === operationId)
+      const op = dedupById.get(operationId)
       if (!op || op.revision > action.compactedThroughRevision) invalid('purge receipt lacks a tombstone within its checkpoint cut')
-      if (baseBodies.has(operationId) || thenCurrentBodies.has(operationId)) invalid('purge receipt claims a then-current operation body')
+      // The replacement must already be in the receipt’s checkpoint cut. Since that
+      // cut strictly precedes the action revision, it also proves the body was not
+      // current when the action was recorded (regardless of what was in the tail).
+      const successor = nextCompactedRevision.get(operationId)
+      if (successor === undefined || successor > action.compactedThroughRevision) invalid('purge receipt claims a then-current operation body')
     }
   }
-  for (const op of retained) {
-    const matching = dedup.find(row => row.operationId === op.operationId)
-    if (!matching || JSON.stringify(descriptor(op)) !== JSON.stringify(matching) || purged.has(op.operationId)) invalid('retained body differs from dedup or was purged')
+  for (const { op, payload } of retained) {
+    const matching = dedupById.get(op.operationId)
+    if (!matching || JSON.stringify(operationDescriptor(op, payload)) !== JSON.stringify(matching) || purged.has(op.operationId)) invalid('retained body differs from dedup or was purged')
   }
-  for (const op of dedup) if (!purged.has(op.operationId) && !retained.some(row => row.operationId === op.operationId)) invalid('historical operation body missing without purge receipt')
-  const currentBodies = latestOperationIds([...dedup, ...operations])
-  for (const op of dedup) if (currentBodies.has(op.operationId) && !retained.some(row => row.operationId === op.operationId)) invalid('current operation body cannot be purged')
+  for (const op of orderedDedup) if (!purged.has(op.operationId) && !retainedIds.has(op.operationId)) invalid('historical operation body missing without purge receipt')
+  for (const { op, payload } of operations) {
+    const key = JSON.stringify(decodedOperationTarget(op.kind, payload))
+    const prior = latestByTarget.get(key)
+    if (!prior || prior.revision < op.revision) latestByTarget.set(key, op)
+  }
+  for (const op of latestByTarget.values()) {
+    if ('target' in op && !retainedIds.has(op.operationId)) invalid('current operation body cannot be purged')
+  }
 }
 function parseCompactRequest(value: unknown): WindowCompactRequest {
   const raw = record(value, 'window compact request', ['operationId', 'expectedRevision'])
@@ -631,18 +698,18 @@ function materializeCheckpoint(document: WindowDocument): WindowCheckpoint {
   const materialized = checkpointState(document.knowledge, document.tickets, document.executions, document.executions.map(lease => ({ leaseId: lease.leaseId, revision: reservationOrigin(document, lease.leaseId) })))
   return { throughRevision: document.revision, ...materialized, stateDigest: sha256(materialized) }
 }
-export function parseWindowDocument(value: unknown): WindowDocument {
+export const parseWindowDocument = immutableDocumentParser((value): WindowDocument => {
   try { return parseDocument(value) } catch (error) {
     if (error instanceof ControlsError && error.code !== 'invalid-input' && error.code !== 'operation-conflict') throw error
     throw new ControlsError('invalid-state', 'invalid persisted window document: ' + (error instanceof Error ? error.message : String(error)))
   }
-}
+})
 export function initialWindowDocument(instance: InstrumentInstance): WindowDocument {
   return parseWindowDocument({ schemaVersion: 1, ...instance, revision: 0, knowledge: { runtimeId: null, known: false, reason: 'runtime-not-reconciled' }, tickets: [], executions: [], operations: [] })
 }
 function parserFor(instanceId: string): (value: unknown) => WindowDocument {
   return value => {
-    const parsed = memoized(value, parseWindowDocument)
+    const parsed = parseWindowDocument(value)
     if (parsed.instrumentInstanceId !== instanceId) throw new ControlsError('association-conflict', 'window row and document identities differ')
     return parsed
   }
