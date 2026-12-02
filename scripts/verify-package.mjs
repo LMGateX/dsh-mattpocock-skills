@@ -68,6 +68,7 @@ export const PACKAGE_FILES_ALLOWLIST = Object.freeze([
   'lib/controls/resources.js',
   'lib/controls/git-worktrees.js',
   'lib/controls/consumption.js',
+  'lib/controls/read-wait.js',
   'lib/controls/remote-contract.js',
   'lib/controls/recommendation-contract.js',
   'lib/controls/owner-decision-policy.js',
@@ -83,6 +84,7 @@ export const PACKAGE_FILES_ALLOWLIST = Object.freeze([
   'lib/types/controls/resources.d.ts',
   'lib/types/controls/git-worktrees.d.ts',
   'lib/types/controls/consumption.d.ts',
+  'lib/types/controls/read-wait.d.ts',
   'lib/types/controls/remote-contract.d.ts',
   'lib/types/controls/recommendation-contract.d.ts',
   'lib/types/controls/owner-decision-policy.d.ts',
@@ -209,7 +211,7 @@ export const FIXED_PACKED_FILES = Object.freeze([
   'assets/notification-sounds/toast.mp3',
 ])
 
-const EXPECTED_VERSION = '0.24.0-alpha.4'
+const EXPECTED_VERSION = '0.24.0-alpha.5'
 // Only the exact target has passed the alpha release gate. Keep prerelease matching narrow.
 export const EXPECTED_ENGINES = Object.freeze({ node: '^24.22.3 || >=26.13.1', dsh: '0.2.3-alpha.3' })
 

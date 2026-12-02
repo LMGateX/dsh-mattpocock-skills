@@ -1,6 +1,6 @@
 {
   "name": "@lmgatex/dsh-mattpocock-skills",
-  "version": "0.24.0-alpha.4",
+  "version": "0.24.0-alpha.5",
   "private": true,
   "description": "Matt Pocock 技能分发与可选协作管理插件（可复现构建）",
   "type": "module",
@@ -86,6 +86,7 @@
     "lib/controls/resources.js",
     "lib/controls/git-worktrees.js",
     "lib/controls/consumption.js",
+    "lib/controls/read-wait.js",
     "lib/controls/remote-contract.js",
     "lib/controls/recommendation-contract.js",
     "lib/controls/owner-decision-policy.js",
@@ -101,6 +102,7 @@
     "lib/types/controls/resources.d.ts",
     "lib/types/controls/git-worktrees.d.ts",
     "lib/types/controls/consumption.d.ts",
+    "lib/types/controls/read-wait.d.ts",
     "lib/types/controls/remote-contract.d.ts",
     "lib/types/controls/recommendation-contract.d.ts",
     "lib/types/controls/owner-decision-policy.d.ts",
