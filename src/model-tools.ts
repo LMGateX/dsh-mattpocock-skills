@@ -43,7 +43,8 @@ const outputMessages: Readonly<Record<string, string>> = {
 }
 // Selected input/permission guidance, not an arbitrary exception's message or metadata.
 const knownGuidance: Partial<Record<ControlsErrorCode, readonly string[]>> = {
-  'access-denied': ['agent policy write requires explicit operator delegation'],
+  'access-denied': ['agent policy write requires explicit operator delegation', 'session history requires actual owner coordinator'],
+  'feature-disabled': ['this tool only reads recorded resources; pass {action:"read", resourceId}. Creating, borrowing and retiring trees is Git work you do with the host tools.'],
   'revision-conflict': ['current-view-changed: current source identity or scope changed'],
   'association-conflict': ['binding does not belong to this owner', 'observation does not belong to this owner'],
   'invalid-input': ['unknown binding operation', 'unsupported provider; accepted provider values: spawn, fork'],

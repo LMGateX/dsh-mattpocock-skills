@@ -2781,7 +2781,24 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         return retained = true
       })
       const additions = retained ? [] : messages.filter(message => active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
-      return additions.length === 0 && accepted.length === decision.messages.length ? decision : { ...decision, messages: [...accepted, ...additions] }
+      if (!retained && additions.length === 0) return accepted.length === decision.messages.length ? decision : { ...decision, messages: accepted }
+      const entries = [...accepted, ...additions]
+      const owned = new Set(retained ? accepted.filter(isOwnedSnapshot) : additions)
+      const visible = (message: UserMessage) => !owned.has(message) || (!closing && !signal.aborted && agent.session === session
+        && active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
+      // A surrounding listener and the native request preparation may both await
+      // after our return. Snapshot candidates in the intact proposal are fenced again
+      // when native copies the decision, and when it iterates to append messages.
+      return { ...decision, get messages() {
+        const prepared = entries.filter(visible)
+        Object.defineProperty(prepared, Symbol.iterator, { value: function* () {
+          for (let index = 0; index < prepared.length; index++) {
+            const message = prepared[index]!
+            if (visible(message)) yield message
+          }
+        } })
+        return prepared
+      } }
     }, { prepend: true }))
     if (active.postExecute) disposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
@@ -2805,7 +2822,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     }))
     disposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
-      if (!ledgerActive || !exec.agent) return decision
+      // Reading the audit does not itself constitute delivery activity or initialize an audit.
+      if (!ledgerActive || !exec.agent || exec.name === 'mattpocock_audit') return decision
       try {
         const agent = exec.agent
         if (!await collaborationForAgent(agent, exec.signal)) return decision

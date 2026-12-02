@@ -171,6 +171,7 @@ export const FIXED_PACKED_FILES = Object.freeze([
   'lib/controls/resources.js',
   'lib/controls/git-worktrees.js',
   'lib/controls/consumption.js',
+  'lib/controls/read-wait.js',
   'lib/controls/remote-contract.js',
   'lib/controls/recommendation-contract.js',
   'lib/controls/owner-decision-policy.js',
@@ -186,6 +187,7 @@ export const FIXED_PACKED_FILES = Object.freeze([
   'lib/types/controls/resources.d.ts',
   'lib/types/controls/git-worktrees.d.ts',
   'lib/types/controls/consumption.d.ts',
+  'lib/types/controls/read-wait.d.ts',
   'lib/types/controls/remote-contract.d.ts',
   'lib/types/controls/recommendation-contract.d.ts',
   'lib/types/controls/owner-decision-policy.d.ts',
@@ -272,7 +274,7 @@ const FORBIDDEN_PACKED_PATHS = Object.freeze([
   'dsh.plugin.json',
 ])
 
-const EXPECTED_FIXED_PACKED_FILES = 96
+const EXPECTED_FIXED_PACKED_FILES = 98
 const EXPECTED_VENDOR_PACKED_FILES = 85
 export const EXPECTED_PACKED_FILES = EXPECTED_FIXED_PACKED_FILES + EXPECTED_VENDOR_PACKED_FILES
 const MAX_TARBALL_BYTES = 16 * 1024 * 1024

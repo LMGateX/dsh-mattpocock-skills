@@ -131,6 +131,27 @@ test('a child whose assignment is revoked after prepare cannot receive its forme
   assert.deepEqual(accepted.messages, [native])
 })
 
+test('revocation outside the plugin waterfall also fences the exact native message iteration', async t => {
+  const f = await ready(t)
+  const write = (expectedRevision, command) => f.runtime.applyInstrument(caller('root'), 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'outer-revoke-flow', value: workflow })
+  await write(1, { action: 'put-ticket', operationId: 'outer-revoke-ticket', localTicketId: 'A', value: ticket('repair', 'outer scope fixture') })
+  await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const peer = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'unrelated peer input' }] })
+  let messagesBeforeRevocation
+  outerPreStep(t, f, async (_payload, next) => {
+    const decision = await next()
+    assert.match(body(snapshots(decision)[0]), /outer scope fixture/)
+    messagesBeforeRevocation = decision.messages // what native copies during proposal
+    await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: null, ticketIds: [] }, signal())
+    return decision
+  })
+  const accepted = await propose({ ...f, root: f.child }, signal(), [peer])
+  assert.equal(accepted.kind, 'enter', 'never cancel the unrelated native input')
+  assert.deepEqual(accepted.messages, [peer], 'the outer decision carries no revoked candidate')
+  assert.deepEqual([...messagesBeforeRevocation], [peer], 'native for-of is fenced even after a previously prepared decision')
+})
+
 test('an outer rewrite with the prepared id but a different body cannot consume the exact baseline', async t => {
   let rewrite = true, prepared
   const f = await ready(t)
@@ -339,6 +360,27 @@ test('only a committed recovery can supersede the latest effective warning', asy
   const [newWarning] = await step(6)
   assert.equal(body(newWarning), body(warning))
   assert.notEqual(newWarning.id, warning.id, 'a real new failure must supersede the committed recovery')
+})
+
+test('a rejected recovery in another presentation scope retains the admitted fact-free owner warning', async t => {
+  const f = await fixture(t, { initialPolicy: policy(), known: true })
+  const root = caller('root'), agent = f.agents.get('root')
+  agent.session = Session.create(agent.id, [], agent.session.header)
+  const trusted = (await f.read()).policy
+  f.ports.readSessionPolicy = async () => trusted
+  f.ports.snapshotVisible = (_caller, exact, message) => exact.session.deriveMessages().some(row => row.id === message.id)
+  const read = f.controlsStorage.read.bind(f.controlsStorage)
+  const readOffline = async () => { throw new Error('synthetic early policy source outage') }
+  const step = n => f.runtime.preStep(root, signal(), [], `2:${n}`)
+  f.controlsStorage.read = readOffline
+  const [unavailable] = await step(1)
+  assert.match(body(unavailable), /^Instrument context unavailable: internal-error/)
+  agent.session.append('user/message', unavailable, { surfaceOp: 'append' })
+  f.controlsStorage.read = read
+  const [recovery] = await step(2) // prepared, never appended by the outer listener
+  assert.match(body(recovery), /Current runtime facts/)
+  f.controlsStorage.read = readOffline
+  try { assert.deepEqual(await step(3), []) } finally { f.controlsStorage.read = read }
 })
 
 test('append-only growth preserves a proven immutable native surface without walking it again', async t => {

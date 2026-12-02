@@ -1481,10 +1481,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     await update(old=>old.notifications.some(n=>n.notificationId===notificationId)?old:{...old,notifications:[...old.notifications,{notificationId,instrumentInstanceId:view.instance.instrumentInstanceId,ownerSessionId:view.instance.ownerSessionId,businessRevision:view.documentRevision,authorPrincipalId:'program:native-outcome',state:'pending',messageId:null}]},eligible)
     if(observationStillAdmitted())scheduleNotification(event.ownerSessionId)
   })
-  interface SnapshotCandidate { readonly message:UserMessage; readonly text:string }
+  interface SnapshotCandidate { readonly scopeKey:string; readonly message:UserMessage; readonly text:string }
   // Keep one proved baseline and at most one pending candidate per exact identity/scope.
   // Outer admission can reject, cancel or rewrite the candidate after prepare returns.
-  interface SnapshotPresentation { readonly scopeKey:string; readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate }
+  interface SnapshotPresentation { readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate }
   const baselines=new Map<string,SnapshotPresentation>()
   // A publication slot belongs to an exact Agent/Session and a monotonically admitted position.
   let stepSerial=0
@@ -1517,7 +1517,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(!stillCurrent())return []
       const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId)};step.published=true}
       const prior=baselines.get(identityKey)
-      const presentation:SnapshotPresentation=prior?.scopeKey===baselineKey&&prior.agent===agent&&prior.session===session?prior:{scopeKey:baselineKey,agent,session}
+      const presentation:SnapshotPresentation=prior?.agent===agent&&prior.session===session?prior:{agent,session}
       if(prior!==undefined&&prior!==presentation)baselines.delete(identityKey)
       const onSurface=(candidate:SnapshotCandidate):boolean=>{
         try{return ports.snapshotVisible?.(caller,agent,candidate.message)===true}catch{return false}
@@ -1528,13 +1528,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       // An exact candidate already in this assembly may be retained, but it is not
       // yet proof of delivery. Never resurrect an earlier visible body after a different
       // accepted current body has superseded it.
-      const supplied=pending?.text===text?pending:presentation.visible?.text===text?presentation.visible:undefined
+      const matches=(candidate:SnapshotCandidate|undefined):candidate is SnapshotCandidate=>candidate?.scopeKey===baselineKey&&candidate.text===text
+      const supplied=matches(pending)?pending:matches(presentation.visible)?presentation.visible:undefined
       if(supplied&&acceptedMessages.some(message=>sameSnapshot(message,supplied.message))){approve(supplied.message);return []}
       const visible=presentation.visible
-      if(visible?.text===text&&(promoted||onSurface(visible)))return []
+      if(matches(visible)&&(promoted||onSurface(visible)))return []
       if(step.published)return []
       const message=ports.makeSnapshotMessage(text)
-      presentation.pending={message,text}
+      presentation.pending={scopeKey:baselineKey,message,text}
       baselines.set(identityKey,presentation)
       approve(message)
       return [message]

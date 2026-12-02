@@ -395,7 +395,7 @@ for (const abort of [false, true]) test('scope preparation rejection ' + (abort 
   const current = await f.runtime.readModelCurrent(caller('root'), 'root', signal())
   const history = current.collections.health.rows.filter(row => row.preview.scope === 'history')
   if (abort) assert.deepEqual(history, [], 'pure preparatory abort must not be retained as history source failure')
-  else { assert.equal(history.length, 1); assert.match(history[0].preview.reason, /late scope storage fault/) }
+  else { assert.equal(history.length, 1); assert.equal(history[0].preview.reason, 'history-capture-unavailable') }
 })
 
 
@@ -417,7 +417,7 @@ test('accepted history write failure remains unknown even when its read consumer
   const history = current.collections.health.rows.filter(row => row.preview.scope === 'history')
   assert.equal(history.length, 1)
   assert.equal(history[0].preview.status, 'unknown')
-  assert.match(history[0].preview.reason, /accepted history write failed/)
+  assert.equal(history[0].preview.reason, 'history-capture-unavailable')
   const messages = await f.runtime.preStep(caller('root'), signal(), [], 'capture-retry-after-failure')
   assert.match(messages.flatMap(message => message.content.map(part => part.text ?? '')).join(''), /Capture must retry/)
   assert.equal((await new core.SessionHistory(previous.instance, store).query({ kind: 'workflow' })).total, 1)
@@ -444,6 +444,5 @@ for (const abort of [false, true]) test('retained storage preparation rejection 
   const current = await f.runtime.readModelCurrent(caller('root'), 'root', signal())
   const history = current.collections.health.rows.filter(row => row.preview.scope === 'history')
   if (abort) assert.deepEqual(history, [])
-  else { assert.equal(history.length, 1); assert.match(history[0].preview.reason, /late retained storage fault/) }
+  else { assert.equal(history.length, 1); assert.equal(history[0].preview.reason, 'history-capture-unavailable') }
 })
-

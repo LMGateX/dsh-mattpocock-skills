@@ -170,7 +170,7 @@ test('mounted audit preserves unknown and not-recorded episode coverage without 
   }
 })
 
-test('resource reasons and receipt diagnostics retain exact small structures with separate long previews', async t => {
+test('resource facts retain structured reasons but raw receipt diagnostics are not forwarded as previews', async t => {
   const f = await setup(t)
   const { createModelTools } = await import('../src/model-tools.ts')
   const adapter = createModelTools(f.runtime)
@@ -188,9 +188,8 @@ test('resource reasons and receipt diagnostics retain exact small structures wit
   assert.deepEqual(short.coverage, coverage)
   const diagnostic = 'Detail 漢😀'.repeat(200)
   const long = await adapter.project('mattpocock_window', who, { action: 'reserve' }, { appliedRevision: 2, generation: 1, ignored: false, diagnostic }, signal())
-  assert.equal(Object.hasOwn(long, 'diagnostic'), false)
-  assert.equal(long.previews.diagnostic.truncated, true)
-  assert.equal(long.previews.diagnostic.totalBytes, Buffer.byteLength(diagnostic))
+  assert.equal(long.diagnostic, 'operation-diagnostic-unavailable')
+  assert.doesNotMatch(JSON.stringify(long), /Detail 漢😀/)
   assert.ok(Buffer.byteLength(JSON.stringify(long)) <= 8192)
   assert.equal(long.generation, 1); assert.equal(long.ignored, false); assert.equal(long.appliedRevision, 2)
 })
