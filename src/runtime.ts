@@ -2066,12 +2066,40 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       })
     },
     async worktreeAction(caller,sessionId,input,signal){
-      const r=record(input,'worktree action'),view=await identity(caller,sessionId,signal)
+      const r=record(input,'worktree action')
+      if(r.action==='read'){
+        return waitForAbort(signal,async()=>{
+          // Preserve legacy first-use association registration, including its ordered CAS.
+          const view=await (ports.readSessionPolicy===undefined
+            ?queue.run(()=>identity(caller,sessionId,signal)):identity(caller,sessionId,signal))
+          if((await scope(caller.principalId,sessionId,view,signal)).kind!=='coordinator')denied('worktree registry requires actual owner coordinator')
+          signal.throwIfAborted()
+          // Opening may initialize storage. Keep it outside the permission FIFO as before,
+          // then recheck current authority before querying the now-open handle.
+          const registry=await openWorktrees(view)
+          signal.throwIfAborted()
+          return queue.run(async()=>{
+            const requireCurrentOwner=async()=>{
+              const current=await identity(caller,sessionId,signal,false)
+              if(canonical([current.instance,current.association])!==canonical([view.instance,view.association]))throw new ControlsError('association-conflict','worktree registry owner changed during read')
+              if((await scope(caller.principalId,sessionId,current,signal)).kind!=='coordinator')denied('worktree registry requires actual owner coordinator')
+              signal.throwIfAborted()
+            }
+            await requireCurrentOwner()
+            record(input,'worktree read',['action'])
+            // Only this read from an already-open handle can release the permit on abort.
+            const snapshot=await waitForAbort(signal,()=>registry.query(view.instance,signal))
+            // No ordered effect can advance this source revision before revalidation.
+            await requireCurrentOwner()
+            return snapshot
+          })
+        })
+      }
+      const view=await identity(caller,sessionId,signal)
       if((await scope(caller.principalId,sessionId,view)).kind!=='coordinator')denied('worktree registry requires actual owner coordinator')
       const registry=await openWorktrees(view)
       return track(view.instance.instrumentInstanceId,async()=>{
         await check(caller,sessionId,signal)
-        if(r.action==='read'){record(input,'worktree read',['action']);return registry.query(view.instance)}
         if(r.action==='update'){record(input,'worktree update',['action','command']);return registry.updateBusiness(view.instance,caller,r.command as unknown as WorktreeBindingBusinessUpdate)}
         if(r.action==='update-observation'){record(input,'worktree observation update',['action','command']);return (await openObservations(view)).updateBusiness(view.instance,caller,r.command as unknown as WorktreeObservationBusinessUpdate)}
         if(r.action==='reconcile'){

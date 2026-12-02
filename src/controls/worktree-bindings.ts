@@ -152,7 +152,7 @@ export interface WorktreeBindings {
   confirm(owner: InstrumentInstance, operationId: string, actualHeader: WorktreeBindingHeader, actualAuthor: InstrumentAuthor): Promise<WorktreeBindingRow>
   registerIntent(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, intent: WorktreeBindingIntent): Promise<{ readonly dispatch: boolean; readonly replayed: boolean; readonly row: WorktreeBindingRow }>
   readCurrent(owner: InstrumentInstance): Promise<WorktreeBindingsCurrentSnapshot>
-  query(owner: InstrumentInstance): Promise<WorktreeBindingsSnapshot>
+  query(owner: InstrumentInstance, signal?: AbortSignal): Promise<WorktreeBindingsSnapshot>
 }
 export type WorktreeBindingsStorage = (ownerSessionId: string) => VersionedStorage<WorktreeBindingsDocument>
 
@@ -536,8 +536,9 @@ export function createWorktreeBindings(storageForOwner: WorktreeBindingsStorage,
       const document = await load(parseOwner(ownerInput))
       return currentBindings.get(document)!
     },
-    async query(ownerInput) {
-      const document = await load(parseOwner(ownerInput))
+    async query(ownerInput, signal) {
+      const document = await load(parseOwner(ownerInput), signal)
+      signal?.throwIfAborted()
       return freeze({ revision: document.revision, checkpointRev: document.checkpointRev, sourceCoverage: sourceCoverage(document), rows: document.rows, current: document.rows.filter(row => row.value.business.state !== 'cleaned').map(row => {
         const latest = row.history.at(-1)!
         return { bindingId: row.bindingId, revision: row.revision, value: row.value, source: latest.source, author: latest.author, recordedAt: latest.recordedAt }
