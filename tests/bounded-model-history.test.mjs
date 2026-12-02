@@ -100,6 +100,30 @@ test('large history pages advance from the emitted row; detail distinguishes mis
   assert.equal(ids.length, count)
   assert.equal(new Set(ids).size, count, 'byte packing never drops or duplicates a retained row')
   assert.equal(new Set(sequences).size, count)
+  // Test both published detail callers using tail IDs and opaque IDs that must
+  // remain missing even when a number parser could interpret their suffixes.
+  const found = ids.slice(-10).reverse()
+  const absentIds = ['h:01', 'h:1.0', 'h:+1', 'h:0x1', 'h:1e0', 'h:0', 'h:-1', 'h:9007199254740993', 'h:999999', 'not-a-history-id']
+  const detailQuery = { action: 'detail', historyIds: [...found, ...absentIds] }
+  let candidates = 0, runtimeCandidates, runtimeDetail, mountedDetail
+  const find = Array.prototype.find
+  Array.prototype.find = function (predicate, receiver) {
+    if (this.length < count || this[0]?.historyId !== 'h:1') return find.call(this, predicate, receiver)
+    return find.call(this, function (...args) { candidates++; return Reflect.apply(predicate, this, args) }, receiver)
+  }
+  try {
+    runtimeDetail = await f.runtime.historyAction(caller('root'), 'root', detailQuery, signal())
+    runtimeCandidates = candidates
+    candidates = 0
+    mountedDetail = await read(f, 'mattpocock_history', detailQuery)
+  } finally { Array.prototype.find = find }
+  t.diagnostic(JSON.stringify({ detailRequested: detailQuery.historyIds.length, runtimeCandidates, mountedCandidates: candidates }))
+  for (const result of [runtimeDetail, mountedDetail]) {
+    assert.deepEqual(result.rows.map(row => row.historyId), found)
+    assert.deepEqual(result.missingHistoryIds, absentIds)
+  }
+  assert.ok(runtimeCandidates <= count, 'full detail must not scan retained rows once for every ID')
+  assert.ok(candidates <= count, 'model detail must not scan retained rows once for every ID')
   const allTwenty = ids.slice(0, 20)
   const batch = await read(f, 'mattpocock_history', { action: 'detail', historyIds: allTwenty })
   assert.deepEqual(new Set([...batch.rows.map(row => row.historyId), ...batch.remainingHistoryIds]), new Set(allTwenty))
