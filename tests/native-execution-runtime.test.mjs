@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { test } from 'node:test'
-import { fixture, mountedFixture, actualAgent, caller, core, policy, signal } from './fixtures/runtime-host.mjs'
+import { fixture, mountedFixture, actualAgent, caller, core, operator, policy, signal, deferred } from './fixtures/runtime-host.mjs'
 
 const oid = 'b'.repeat(40)
 const success = (path = '/trees/A', branch = 'worktree-A') => ({ isError: false, value: { path, branch, baseCommit: oid, repositoryRoot: '/repo' } })
@@ -19,6 +20,115 @@ const execution = (view, sessionId) => (view.nativeExecutions ?? []).find(row =>
 const runtimeDocument = async f => f.units.get('runtime_bindings').read()
 const nativeEnd = (sessionId, runId, stopReason = 'completed') => ({
   kind: 'subagent-end', sessionId, runId, provider: 'spawn', local: true, stopReason,
+})
+
+// The installed Cordis event registrations run synchronously; hold only the first
+// policy lookup for a selected event, not the global write queue or the native counter.
+async function lifecycleFixture(t, heldName, heldRun) {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  await f.runtime.created(caller('root'), signal(), f.root)
+  await f.runtime.created(caller('child'), signal(), f.child)
+  const source = new AsyncLocalStorage(), entered = deferred(), release = deferred(), commits = new WeakMap()
+  const readPolicy = f.mounted.ports.readSessionPolicy.bind(f.mounted.ports)
+  let held = false
+  f.mounted.ports.readSessionPolicy = async (id, ...args) => {
+    const edge = source.getStore()
+    if (!held && edge?.name === heldName && edge.runId === heldRun && id === f.child.id) {
+      held = true; entered.resolve(); await release.promise
+    }
+    return readPolicy(id, ...args)
+  }
+  const observe = f.runtime.observe.bind(f.runtime)
+  f.runtime.observe = event => {
+    const pending = observe(event), edge = source.getStore()
+    if (edge && event.kind === edge.name.replace('/', '-')) commits.set(edge, pending)
+    return pending
+  }
+  const emit = (name, runId, stopReason) => {
+    const edge = { name, runId }
+    source.run(edge, () => name === 'agent/disposed' ? f.ctx.emit(name, { agent: f.child }) : f.ctx.emit(name, {
+      id: f.child.id, parentSessionId: f.root.id, provider: 'spawn', runId, local: true, stopReason,
+    }))
+    const pending = commits.get(edge)
+    assert.ok(pending, name + ' must reach the real Host observer')
+    return pending
+  }
+  const waitForGate = pending => Promise.race([entered.promise, pending.then(() => assert.fail('event did not reach the policy gate'))])
+  const view = () => f.runtime.readSession(caller('root'), 'root', signal())
+  return { f, emit, release, waitForGate, view }
+}
+
+test('a late-authorized start of the same run cannot resurrect its completed state', { timeout: 3500 }, async t => {
+  const { f, emit, release, waitForGate, view } = await lifecycleFixture(t, 'subagent/start', 'same-run')
+  const pending = emit('subagent/start', 'same-run')
+  try {
+    await waitForGate(pending)
+    await emit('subagent/end', 'same-run', 'completed')
+    assert.deepEqual(execution(await view(), f.child.id).outcome, 'completed')
+  } finally { release.resolve(); await pending }
+  const final = await view(), row = execution(final, f.child.id)
+  assert.deepEqual([row.runId, row.state, row.outcome, row.activity], ['same-run', 'ended', 'completed', 'idle'])
+  assert.deepEqual(final.nativeStops, [])
+})
+
+test('an earlier start delayed in policy resolution cannot overwrite a later activation', { timeout: 3500 }, async t => {
+  const { f, emit, release, waitForGate, view } = await lifecycleFixture(t, 'subagent/start', 'older-run')
+  const pending = emit('subagent/start', 'older-run')
+  try {
+    await waitForGate(pending)
+    await emit('subagent/start', 'newer-run')
+    await emit('subagent/end', 'newer-run', 'completed')
+  } finally { release.resolve(); await pending }
+  const row = execution(await view(), f.child.id)
+  assert.deepEqual([row.runId, row.state, row.outcome], ['newer-run', 'ended', 'completed'])
+})
+
+test('a newer paired terminal edge can settle before its start authorizes, without borrowing old metadata', { timeout: 3500 }, async t => {
+  const { f, emit, release, waitForGate, view } = await lifecycleFixture(t, 'subagent/start', 'newer-run')
+  await emit('subagent/start', 'older-run')
+  await emit('subagent/end', 'older-run', 'completed')
+  const pending = emit('subagent/start', 'newer-run')
+  try {
+    await waitForGate(pending)
+    await emit('subagent/end', 'newer-run', 'completed')
+    const row = execution(await view(), f.child.id)
+    assert.deepEqual([row.runId, row.state, row.outcome, row.provider], ['newer-run', 'ended', 'completed', 'spawn'])
+  } finally { release.resolve(); await pending }
+  assert.equal(execution(await view(), f.child.id).runId, 'newer-run')
+})
+
+test('a disposal delayed in policy resolution cannot clear a replacement Agent or its run', { timeout: 3500 }, async t => {
+  const { f, emit, release, waitForGate, view } = await lifecycleFixture(t, 'agent/disposed', undefined)
+  await emit('subagent/start', 'older-run')
+  f.agents.delete(f.child.id)
+  const pending = emit('agent/disposed')
+  try {
+    await waitForGate(pending)
+    const replacement = actualAgent(f.child.id, { parent: 'root', managed: true })
+    replacement.status = 'running'
+    f.agents.set(replacement.id, replacement)
+    await f.runtime.created(caller(replacement.id), signal(), replacement)
+    await emit('subagent/start', 'newer-run')
+  } finally { release.resolve(); await pending }
+  const row = execution(await view(), f.child.id)
+  assert.deepEqual([row.runId, row.state, row.activity], ['newer-run', 'running', 'running'])
+})
+
+test('a matching start is ordering evidence, not authorization after revocation', { timeout: 3500 }, async t => {
+  const { f, emit, release, waitForGate } = await lifecycleFixture(t, 'subagent/start', 'gated-run')
+  await emit('subagent/start', 'authorized-run')
+  await emit('subagent/end', 'authorized-run', 'completed')
+  const pending = emit('subagent/start', 'gated-run')
+  try {
+    await waitForGate(pending)
+    const { revision } = await f.runtime.readPolicy(operator, signal())
+    await f.runtime.savePolicy(operator, { ...policy(), extensionEnabled: false }, revision, signal())
+    await emit('subagent/end', 'gated-run', 'completed')
+  } finally { release.resolve(); await pending }
+  const doc = await f.runtimeStorage.read()
+  const row = execution(doc, f.child.id)
+  assert.deepEqual([row.runId, row.state, row.outcome], ['authorized-run', 'ended', 'completed'])
 })
 
 test('created, start and end keep one owner row with live activity and the host stopReason', async t => {

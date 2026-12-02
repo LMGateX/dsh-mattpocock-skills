@@ -79,6 +79,35 @@ test('a second creation at the same path by the same session appends a version; 
     await assert.rejects(observations.observe(owner, agent('owner-A'), altered, 'program'), error => error.code === 'operation-conflict')
 })
 
+test('positionless PTC replay matches only the original payload and never replaces known evidence', async () => {
+  const observations = fixture().open()
+  const reported = { ...creation(), rootCallId: 'ptc-outer' }
+  const unpositioned = { ...reported, turn: null, step: null }
+  await observations.observe(owner, agent('owner-A'), reported, 'program')
+  assert.equal((await observations.observe(owner, program, unpositioned, 'replay')).recorded, false)
+  for (const contradiction of [{ ...unpositioned, rootCallId: 'other' }, { ...unpositioned, branch: 'other' }, { ...reported, step: 4 }])
+    await assert.rejects(observations.observe(owner, program, contradiction, 'replay'), { code: 'operation-conflict' })
+  const [known] = (await observations.query(owner)).rows
+  assert.deepEqual([known.value.turn, known.value.step], [3, 2])
+
+  const reverse = fixture().open()
+  await reverse.observe(owner, program, unpositioned, 'replay')
+  assert.equal((await reverse.observe(owner, agent('owner-A'), reported, 'program')).recorded, false)
+  const [replayed] = (await reverse.query(owner)).rows
+  assert.deepEqual([replayed.history[0].source, replayed.value.turn, replayed.value.step], ['replay', null, null], 'deduplication never rewrites the original replay')
+})
+
+test('stale failure and absence checks cannot replace the current creation or append a check version', async () => {
+  const observations = fixture().open()
+  const { row } = await observations.observe(owner, agent('owner-A'), creation(), 'program')
+  const replacement = await observations.observe(owner, agent('owner-A'), creation('owner-A', 'call-2'), 'program')
+  for (const check of [{ kind: 'absent' }, { kind: 'failed', diagnostic: 'fixture probe failed' }]) {
+    const latest = await observations.check(owner, program, { ...check, observationId: row.observationId, expectedCallId: row.value.callId })
+    assert.deepEqual([latest.value.callId, latest.value.check.state], ['call-2', 'unverified'])
+  }
+  assert.equal((await observations.query(owner)).revision, replacement.row.revision)
+})
+
 test('an observing agent author must be the actual creator; replay is attributed to the program owner session', async () => {
   const observations = fixture().open()
   await assert.rejects(observations.observe(owner, agent('someone-else'), creation(), 'program'), error => error.code === 'access-denied')
@@ -89,18 +118,18 @@ test('an observing agent author must be the actual creator; replay is attributed
 test('Git verification records identity facts, keeps unknown explicit, and never changes proven identity', async () => {
   const observations = fixture().open()
   const { row } = await observations.observe(owner, agent('owner-A'), creation(), 'program')
-  const verified = await observations.check(owner, program, { observationId: row.observationId, kind: 'facts', facts: probeFacts() })
+  const verified = await observations.check(owner, program, { observationId: row.observationId, expectedCallId: row.value.callId, kind: 'facts', facts: probeFacts() })
   assert.equal(verified.value.check.state, 'verified')
   assert.equal(verified.value.check.facts.gitCommonDir, '/repo/.git')
-  const failed = await observations.check(owner, program, { observationId: row.observationId, kind: 'failed', diagnostic: 'git unavailable' })
+  const failed = await observations.check(owner, program, { observationId: row.observationId, expectedCallId: row.value.callId, kind: 'failed', diagnostic: 'git unavailable' })
   assert.equal(failed.value.check.state, 'failed')
   assert.equal(failed.value.check.diagnostic, 'git unavailable')
   assert.deepEqual(failed.value.check.facts, verified.value.check.facts, 'a failed recheck cannot erase proven facts')
-  await assert.rejects(observations.check(owner, program, { observationId: row.observationId, kind: 'facts', facts: probeFacts({ gitCommonDir: '/other/.git' }) }),
+  await assert.rejects(observations.check(owner, program, { observationId: row.observationId, expectedCallId: row.value.callId, kind: 'facts', facts: probeFacts({ gitCommonDir: '/other/.git' }) }),
     error => error.code === 'invalid-input', 'a proven Git identity cannot move')
-  const moved = await observations.check(owner, program, { observationId: row.observationId, kind: 'facts', facts: probeFacts({ branchOid: 'b'.repeat(40) }) })
+  const moved = await observations.check(owner, program, { observationId: row.observationId, expectedCallId: row.value.callId, kind: 'facts', facts: probeFacts({ branchOid: 'b'.repeat(40) }) })
   assert.equal(moved.value.check.facts.branchOid, 'b'.repeat(40), 'a moved branch OID is a new observation, not a new identity')
-  const absent = await observations.check(owner, program, { observationId: row.observationId, kind: 'absent' })
+  const absent = await observations.check(owner, program, { observationId: row.observationId, expectedCallId: row.value.callId, kind: 'absent' })
   assert.equal(absent.value.check.state, 'absent')
   assert.equal(absent.value.check.checkedAt, 1_000)
 })
@@ -124,7 +153,7 @@ test('author-declared cleaned leaves the current view, stays readable in history
 test('the storage parser rejects unknown fields, foreign owners, gaps and fabricated first versions', async () => {
   const f = fixture(), observations = f.open()
   const { row } = await observations.observe(owner, agent('owner-A'), creation(), 'program')
-  const verified = await observations.check(owner, program, { observationId: row.observationId, kind: 'facts', facts: probeFacts() })
+  const verified = await observations.check(owner, program, { observationId: row.observationId, expectedCallId: row.value.callId, kind: 'facts', facts: probeFacts() })
   assert.equal(verified.value.check.state, 'verified')
   const document = await f.storage('owner-A').read()
   assert.equal(parseWorktreeObservationsDocument(document).rows.length, 1)
@@ -146,7 +175,7 @@ test('the storage parser rejects unknown fields, foreign owners, gaps and fabric
   assert.throws(() => parseWorktreeObservationsDocument(movedIdentity), /identity cannot change or move/)
   // A second observed creation at the same path is legal; changing the creator or path is not.
   const relocated = structuredClone(document)
-  relocated.rows[0].history.push({ revision: 3, recordedAt: 1, event: 'observed', source: 'program', author: agent('owner-A'), value: { ...relocated.rows[0].value, callId: 'call-9' } })
+  relocated.rows[0].history.push({ revision: 3, recordedAt: 1, event: 'observed', source: 'program', author: agent('owner-A'), value: { ...relocated.rows[0].value, callId: 'call-9', check: document.rows[0].history[0].value.check } })
   relocated.rows[0].value = relocated.rows[0].history[2].value
   relocated.rows[0].revision = 3
   relocated.revision = 3

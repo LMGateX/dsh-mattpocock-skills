@@ -1115,6 +1115,36 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // Durable owner index for a session whose retained view is gone (for example after disposal).
   // It is not policy evidence; it only attributes a coverage gap to the right coordinator.
   const nativeExecutionOwners=new Map<string,string>()
+  interface IngressStart {readonly agent:Agent;readonly parentSessionId:string;readonly runId:string;readonly provider:string;readonly observedAt:number}
+  interface LifecycleFlight {pending:number;start?:IngressStart;readonly disposed:WeakSet<Agent>}
+  const lifecycleFlights=new Map<string,LifecycleFlight>()
+  /** DSH publishes one start for each unique runId before its end. Capture that order
+   * before any lookup can yield; a flight is retained only while local observers overlap.
+   * This is an ordering fence, not permission to observe or to reuse a policy result. */
+  const beginLifecycle=(event:Exclude<HostEvent,{kind:'native-stop'}>)=>{
+    if(event.kind==='agent-status'||(event.kind!=='agent-disposed'&&!event.local))return undefined
+    const {sessionId,actualAgent}=event
+    let flight=lifecycleFlights.get(sessionId)
+    if(flight===undefined){flight={pending:0,disposed:new WeakSet()};lifecycleFlights.set(sessionId,flight)}
+    const state=flight
+    state.pending++
+    const header=actualAgent?.session.header
+    if(event.kind==='subagent-start'&&actualAgent!==undefined&&ports.liveAgent(sessionId)===actualAgent
+      &&header?.id===sessionId&&header.origin==='subagent'&&typeof header.parentSession==='string'
+      &&typeof event.runId==='string'&&event.runId.length>0&&state.start?.runId!==event.runId){
+      state.start={agent:actualAgent,parentSessionId:header.parentSession,runId:event.runId,provider:event.provider,observedAt:Date.now()}
+    }
+    if(event.kind==='agent-disposed'&&actualAgent!==undefined)state.disposed.add(actualAgent)
+    const start=state.start
+    const pairedStart=event.kind==='subagent-end'&&start!==undefined&&start.runId===event.runId&&start.provider===event.provider
+      &&(actualAgent===undefined||actualAgent===start.agent)?start:undefined
+    return {pairedStart,current:()=>{
+      if(state.start!==start)return false
+      const live=ports.liveAgent(sessionId)
+      if(event.kind==='subagent-start')return actualAgent!==undefined&&live===actualAgent&&!state.disposed.has(actualAgent)
+      return actualAgent===undefined||live===undefined||live===actualAgent
+    },finish:()=>{if(--state.pending===0)lifecycleFlights.delete(sessionId)}}
+  }
   const markObservationFailure=(view:SessionControlsView,error:unknown):void=>{
     const key=view.instance.instrumentInstanceId,reason=String(error).slice(0,1024)
     if(observationFailures.get(key)!==reason){observationFailures.set(key,reason);touchState(view.instance.instrumentInstanceId)}
@@ -1163,7 +1193,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     try{return await controls.readSession(ports.operatorPrincipal,sessionId)}catch{return undefined}
   }
-  interface NativeExecutionEdge { readonly createdAt?:number|null; readonly provider?:string|null; readonly runId?:string|null; readonly stopReason?:string }
+  interface NativeExecutionEdge { readonly provider?:string|null; readonly runId?:string|null; readonly stopReason?:string; readonly pairedStart?:IngressStart|undefined }
   const nativeExecutionEvent=(agent:Agent,view:SessionControlsView,kind:'created'|'start'|'end'|'disposed',edge:NativeExecutionEdge={}):NativeExecutionEvent|null=>{
     const header=agent.session.header
     if(header.id!==agent.id||header.origin!=='subagent')return null
@@ -1172,28 +1202,30 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const base={sessionId:String(agent.id),parentSessionId:parent,instrumentInstanceId:view.instance.instrumentInstanceId,headerCwd:nativeExecutionHeaderCwd(agent)}
     if(kind==='created')return {...base,kind,createdAt:typeof header.createdAt==='number'&&Number.isSafeInteger(header.createdAt)&&header.createdAt>=0?header.createdAt:null}
     if(kind==='start')return {...base,kind,provider:typeof edge.provider==='string'?edge.provider:null,runId:typeof edge.runId==='string'?edge.runId:null}
-    if(kind==='end')return typeof edge.stopReason==='string'?{...base,kind,outcome:edge.stopReason,runId:typeof edge.runId==='string'?edge.runId:null}:null
+    if(kind==='end')return typeof edge.stopReason==='string'?{...base,kind,outcome:edge.stopReason,runId:typeof edge.runId==='string'?edge.runId:null,
+      ...(edge.pairedStart?.parentSessionId===parent?{pairedStart:edge.pairedStart}:{})}:null
     return {...base,kind}
   }
-  const recordNativeExecution=async(view:SessionControlsView,event:NativeExecutionEvent):Promise<void>=>{
+  const recordNativeExecution=async(view:SessionControlsView,event:NativeExecutionEvent,current=()=>true):Promise<void>=>{
     // C writes follow the same optional-extension gate as worktree observations. Existing rows
     // remain readable; management-off adds or updates nothing and is not an observation failure.
     if(ports.readSessionPolicy===undefined&&!view.policy.extensionEnabled)return
-    const eligible=()=>allowsView(view,event.sessionId)
+    const eligible=async()=>current()&&await allowsView(view,event.sessionId)&&current()
     if(!await eligible())return
     nativeExecutionOwners.set(event.sessionId,view.instance.instrumentInstanceId)
     try{
       await track(view.instance.instrumentInstanceId,async()=>{
         if(!await eligible())return
         await update(old=>{
-          const current=old.nativeExecutions.find(row=>row.executionId===event.sessionId)
-          const next=applyNativeExecutionEvent(current,event,Date.now())
+          if(!current())return old
+          const row=old.nativeExecutions.find(row=>row.executionId===event.sessionId)
+          const next=applyNativeExecutionEvent(row,event,Date.now())
           if(next===null)return old
-          return {...old,nativeExecutions:current===undefined?[...old.nativeExecutions,next]:old.nativeExecutions.map(row=>row.executionId===next.executionId?next:row)}
+          return {...old,nativeExecutions:row===undefined?[...old.nativeExecutions,next]:old.nativeExecutions.map(row=>row.executionId===next.executionId?next:row)}
         },eligible)
+        if(await eligible())clearNativeExecutionFailure(event.sessionId)
       })
-      clearNativeExecutionFailure(event.sessionId)
-    }catch(error){markNativeExecutionFailure(event.sessionId,error,view.instance.instrumentInstanceId)}
+    }catch(error){if(current())markNativeExecutionFailure(event.sessionId,error,view.instance.instrumentInstanceId)}
   }
   const nativeExecutionViewForInstance=(instanceId:string):SessionControlsView|undefined=>{
     for(const view of cachedSessions.values())if(view.instance.instrumentInstanceId===instanceId)return view
@@ -1206,7 +1238,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
    * are untouched. Missing evidence or a run/owner conflict becomes an explicit native-executions
    * coverage gap for the row's owner, never a guessed outcome or another owner's health row.
    */
-  const recordLateNativeExecutionEnd=async(event:Extract<HostEvent,{kind:'subagent-end'}>):Promise<void>=>{
+  const recordLateNativeExecutionEnd=async(event:Extract<HostEvent,{kind:'subagent-end'}>,current:()=>boolean,pairedStart:IngressStart|undefined):Promise<void>=>{
     const sessionId=event.sessionId
     // Management off intentionally records nothing; it is not an observation failure.
     if(!await allowsCollaboration(sessionId)||ports.readSessionPolicy===undefined&&!savedPolicy.extensionEnabled)return
@@ -1214,6 +1246,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(retained!==undefined&&!await allowsView(retained,sessionId))return
     try{
       const document=await load()
+      if(!current())return
       const row=document.nativeExecutions.find(execution=>execution.executionId===sessionId)
       if(row===undefined){
         markNativeExecutionFailure(sessionId,new ControlsError('association-conflict','native end has no durable execution row; outcome coverage is unknown'),retained?.instance.instrumentInstanceId??nativeExecutionOwners.get(sessionId)??null)
@@ -1229,18 +1262,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         return
       }
       await recordNativeExecution(view,{kind:'end',sessionId:row.sessionId,parentSessionId:row.parentSessionId,
-        instrumentInstanceId:row.instrumentInstanceId,headerCwd:row.headerCwd,outcome:event.stopReason,runId:event.runId??null})
-    }catch(error){markNativeExecutionFailure(sessionId,error,cachedSessions.get(sessionId)?.instance.instrumentInstanceId??nativeExecutionOwners.get(sessionId)??null)}
+        instrumentInstanceId:row.instrumentInstanceId,headerCwd:row.headerCwd,outcome:event.stopReason,runId:event.runId??null,
+        ...(pairedStart?.parentSessionId===row.parentSessionId?{pairedStart}:{})},current)
+    }catch(error){if(current())markNativeExecutionFailure(sessionId,error,cachedSessions.get(sessionId)?.instance.instrumentInstanceId??nativeExecutionOwners.get(sessionId)??null)}
   }
-  const recordNativeExecutionEdge=async(agent:Agent,kind:'created'|'start'|'end'|'disposed',edge:NativeExecutionEdge={}):Promise<void>=>{
+  const recordNativeExecutionEdge=async(agent:Agent,kind:'start'|'end'|'disposed',current:()=>boolean,edge:NativeExecutionEdge={}):Promise<void>=>{
     const sessionId=String(agent.id)
     if(!await allowsCollaboration(sessionId))return
     try{
       const view=await nativeExecutionViewFor(agent)
+      if(!current())return
       if(view===undefined){markNativeExecutionFailure(sessionId,new ControlsError('unknown-session','native execution owner association is unavailable'));return}
       const event=nativeExecutionEvent(agent,view,kind,edge)
-      if(event!==null)await recordNativeExecution(view,event)
-    }catch(error){markNativeExecutionFailure(sessionId,error)}
+      if(event!==null)await recordNativeExecution(view,event,current)
+    }catch(error){if(current())markNativeExecutionFailure(sessionId,error)}
   }
   const stepPosition=(stepKey:string|undefined):{readonly turn:number|null;readonly step:number|null}=>{
     if(stepKey===undefined)return {turn:null,step:null}
@@ -1258,17 +1293,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   /** E2: prove the checkout with the authorized Git runner anchored at the owner session. A
    * creator child may already be disposed; the owner is the live anchor, and inspect carries no
    * workspace-write containment. Unknown stays unknown: no failure is reported as success. */
-  const verifyWorktreeObservation=async(view:SessionControlsView,creator:string,observationId:string,path:string,signal=observationLifetime.signal):Promise<void>=>{
+  const verifyWorktreeObservation=async(view:SessionControlsView,row:WorktreeObservationRow,signal=observationLifetime.signal):Promise<void>=>{
     if(signal.aborted)return
+    const {observationId,value:{creatorSessionId:creator,path,callId:expectedCallId}}=row
+    const generation={observationId,expectedCallId}
     try{
       if(!await allowsView(view,creator,signal)||signal.aborted)return
       const probe=await probeWorktree(ports.gitRunnerForSession(view.instance.ownerSessionId,signal),path,signal)
-      if(!probe.exists){await applyObservationCheck(view,creator,{observationId,kind:'absent'},signal);return}
+      if(!probe.exists){await applyObservationCheck(view,creator,{...generation,kind:'absent'},signal);return}
       if(probe.repositoryPath===null||probe.gitCommonDir===null||probe.gitDir===null||probe.pathIdentity===null||probe.headOid===null)throw new ControlsError('invalid-state','probe returned an incomplete identity')
-      await applyObservationCheck(view,creator,{observationId,kind:'facts',facts:{repositoryPath:probe.repositoryPath,gitCommonDir:probe.gitCommonDir,gitDir:probe.gitDir,pathIdentity:probe.pathIdentity,branchRef:probe.branchRef,branchOid:probe.branchOid,headOid:probe.headOid}},signal)
+      await applyObservationCheck(view,creator,{...generation,kind:'facts',facts:{repositoryPath:probe.repositoryPath,gitCommonDir:probe.gitCommonDir,gitDir:probe.gitDir,pathIdentity:probe.pathIdentity,branchRef:probe.branchRef,branchOid:probe.branchOid,headOid:probe.headOid}},signal)
     }catch(error){
       if(signal.aborted)return
-      try{await applyObservationCheck(view,creator,{observationId,kind:'failed',diagnostic:String(error).slice(0,1024)},signal)}
+      try{await applyObservationCheck(view,creator,{...generation,kind:'failed',diagnostic:String(error).slice(0,1024)},signal)}
       catch(writeError){if(!signal.aborted)markObservationFailure(view,writeError)}
     }
   }
@@ -1290,7 +1327,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         const registry=await openObservations(view)
         if(await allowsView(view,creator))return registry.observe(view.instance,caller,input,'program')
       })
-      if(observation?.recorded)void verifyWorktreeObservation(view,creator,observation.row.observationId,observation.row.value.path)
+      if(observation?.recorded)void verifyWorktreeObservation(view,observation.row)
     }catch(error){
       // A failed append must stay visible: attribute it to the creator's instrument instance when
       // one is already known, otherwise to the creator session so an owner read can report it.
@@ -1336,9 +1373,16 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const observation=await queue.run(async()=>{
             if(!await eligible()||!await canObserveCreator())return
             const registry=await openObservations(view)
-            if(await canObserveCreator())return registry.observe(view.instance,programAuthor,input,'replay')
+            if(!await canObserveCreator())return
+            try{return await registry.observe(view.instance,programAuthor,input,'replay')}
+            catch(error){
+              // A conflicting entry cannot be replayed, but it does not invalidate
+              // an independent creation later in the same authorized event suffix.
+              if(!(error instanceof ControlsError)||error.code!=='operation-conflict')throw error
+              if(await canObserveCreator()&&!signal.aborted)markObservationFailure(view,error)
+            }
           })
-          if(observation?.recorded){touchState(key);void verifyWorktreeObservation(view,creatorSessionId,observation.row.observationId,observation.row.value.path,signal)}
+          if(observation?.recorded){touchState(key);void verifyWorktreeObservation(view,observation.row,signal)}
         }
       }
     }catch(error){
@@ -1691,28 +1735,27 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       // A terminal-outcome item reported by the native counter is actionable, not a log line:
       // it takes the existing owner-notification path before any ledger bookkeeping.
       if(event.kind==='native-stop'){await reportNativeStop(event);return}
+      const lifecycle=beginLifecycle(event)
+      try{
       // C: native lifecycle edges update the same owner row. Only local actual agents are
       // accepted; a status edge has no document write (read-time activity covers it).
       const nativeAgent=event.actualAgent
-      // A disposed event has no run id. If the same session already has a different live Agent,
-      // this is the old Agent's late disposal and must not clear the new run or its cached view.
-      const disposedIsCurrent=event.kind!=='agent-disposed'||nativeAgent===undefined
-        ||ports.liveAgent(nativeAgent.id)===undefined||ports.liveAgent(nativeAgent.id)===nativeAgent
+      const current=()=>lifecycle?.current()!==false
       const eligible=await allowsCollaboration(event.sessionId)
-      if(eligible&&event.kind==='agent-disposed'&&nativeAgent!==undefined&&!disposedIsCurrent)
+      if(eligible&&event.kind==='agent-disposed'&&nativeAgent!==undefined&&!current())
         markNativeExecutionFailure(nativeAgent.id,new ControlsError('association-conflict','agent disposed event belongs to an earlier Agent; the current run remains live'))
       // A published local end survives Agent disposal; without a live Agent the durable row
       // identifies the same run, and anything less is reported instead of silently dropping the
       // outcome. Non-local ends were never this instrument's execution fact.
-      if(event.kind==='subagent-end'&&event.local&&nativeAgent===undefined){if(eligible)await recordLateNativeExecutionEnd(event);return}
-      if(eligible&&nativeAgent!==undefined&&nativeAgent.session.header.origin==='subagent'&&typeof nativeAgent.session.header.parentSession==='string'){
-        if(event.kind==='subagent-start')await recordNativeExecutionEdge(nativeAgent,'start',{provider:event.provider,runId:event.runId})
-        else if(event.kind==='subagent-end')await recordNativeExecutionEdge(nativeAgent,'end',{provider:event.provider,runId:event.runId,stopReason:event.stopReason})
-        else if(event.kind==='agent-disposed'&&disposedIsCurrent)await recordNativeExecutionEdge(nativeAgent,'disposed')
+      if(event.kind==='subagent-end'&&event.local&&nativeAgent===undefined){if(eligible&&current())await recordLateNativeExecutionEnd(event,current,lifecycle?.pairedStart);return}
+      if(eligible&&current()&&nativeAgent!==undefined&&nativeAgent.session.header.origin==='subagent'&&typeof nativeAgent.session.header.parentSession==='string'){
+        if(event.kind==='subagent-start'&&event.local)await recordNativeExecutionEdge(nativeAgent,'start',current,{provider:event.provider,runId:event.runId})
+        else if(event.kind==='subagent-end'&&event.local)await recordNativeExecutionEdge(nativeAgent,'end',current,{runId:event.runId,stopReason:event.stopReason,pairedStart:lifecycle?.pairedStart})
+        else if(event.kind==='agent-disposed')await recordNativeExecutionEdge(nativeAgent,'disposed',current)
       }
       // A disposed session never prepares again: drop its baseline so the retained Agent, its
       // Session log and the injected message are not kept alive for the process lifetime.
-      if(event.kind==='agent-disposed'&&event.actualAgent&&disposedIsCurrent){
+      if(event.kind==='agent-disposed'&&event.actualAgent&&current()){
         // A disposed Session never prepares again: drop its cached view and per-session failure
         // index so a long-lived runtime does not retain every child it ever observed.
         const id=event.actualAgent.id
@@ -1723,10 +1766,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       }
       const actual=event.actualAgent,attached=actual&&(exactExecutions.get(actual)??reattached.get(actual))
       if(attached){
-        const canObserve=()=>allowsView(attached.instance,event.sessionId)
+        // Re-check after every awaited admission: stale disposal may drop only old exact
+        // references, never the replacement’s binding, managed lease or receipt.
+        const detachSuperseded=()=>{
+          if(ports.liveAgent(event.sessionId)!==actual){
+            attached.live.delete(actual!);attached.children.delete(actual!);exactExecutions.delete(actual!);reattached.delete(actual!)
+          }
+        }
+        const canObserve=async()=>current()&&await allowsView(attached.instance,event.sessionId)&&current()
         if(event.kind==='agent-disposed'&&(!eligible||!await canObserve())){
+          if(!current()){detachSuperseded();return}
           attached.live.delete(actual!);attached.children.delete(actual!);exactExecutions.delete(actual!);reattached.delete(actual!)
-          if(disposedIsCurrent&&managedExecutions.get(actual!.id)===attached)managedExecutions.delete(actual!.id)
+          if(managedExecutions.get(actual!.id)===attached)managedExecutions.delete(actual!.id)
           receiptStates.delete(attached.token.leaseId)
           return
         }
@@ -1734,13 +1785,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         const commit=track(attached.token.instrumentInstanceId,async()=>{
           const permitted=await canObserve()
           if(event.kind==='agent-disposed'){
+            if(!current()){detachSuperseded();return}
             // Drop the exact Agent reference even if policy changed while queued. Only an
             // eligible disposal may update the retained lease or write a release receipt.
             const managed=managedExecutions.get(actual!.id)
             attached.live.delete(actual!);exactExecutions.delete(actual!);reattached.delete(actual!)
             if(!permitted){
               attached.children.delete(actual!);receiptStates.delete(attached.token.leaseId)
-              if(disposedIsCurrent&&managed===attached)managedExecutions.delete(actual!.id)
+              if(managed===attached)managedExecutions.delete(actual!.id)
               return
             }
             attached.released=true
@@ -1752,10 +1804,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         })
         await commit;return
       }
-      if(eligible&&actual?.session.header.origin==='subagent'){
+      if(eligible&&current()&&actual?.session.header.origin==='subagent'){
         const parent=actual.session.header.parentSession,view=parent&&cachedSessions.get(parent)
-        if(view&&!knowledgeIsCurrent(view,false,'unmanaged-native-execution-observed'))await track(view.instance.instrumentInstanceId,async()=>{if(await allowsView(view,event.sessionId))await markKnowledge(view,false,'unmanaged-native-execution-observed')})
+        if(view&&!knowledgeIsCurrent(view,false,'unmanaged-native-execution-observed'))await track(view.instance.instrumentInstanceId,async()=>{if(current()&&await allowsView(view,event.sessionId)&&current())await markKnowledge(view,false,'unmanaged-native-execution-observed')})
       }
+      }finally{lifecycle?.finish()}
     },
     async preStep(caller,signal,acceptedMessages,stepKey){return prepare(caller,stepKey??('serial:'+(++stepSerial)),signal,acceptedMessages)},
     snapshotAdmissible(agent,stepKey,message){

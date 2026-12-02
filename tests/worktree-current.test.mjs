@@ -70,7 +70,7 @@ test('observation current separates replayed creation evidence from latest progr
   assert.strictEqual(empty, await registry.readCurrent({ ...owner }))
   const creation = { creatorSessionId: 'owner', callId: 'call-1', rootCallId: 'root-call', turn: 2, step: 3, path: '/trees/A', branch: 'tree-A', baseCommit: 'a'.repeat(40), repositoryRoot: '/repo' }
   const created = await registry.observe(owner, program, creation, 'replay')
-  const checked = await registry.check(owner, program, { observationId: created.row.observationId, kind: 'failed', diagnostic: 'not checked' })
+  const checked = await registry.check(owner, program, { observationId: created.row.observationId, expectedCallId: created.row.value.callId, kind: 'failed', diagnostic: 'not checked' })
   await registry.updateBusiness(owner, agent, { operationId: 'clean-observation', observationId: created.row.observationId, expectedRevision: checked.revision, state: 'cleaned', notes: 'author says removed' })
   const current = await registry.readCurrent(owner)
   assert.equal(current.revision, 3)
@@ -111,8 +111,8 @@ test('large retained worktree histories do not enter current bodies or regenerat
   const observationsStorage = store(parseWorktreeObservationsDocument)
   const observations = createWorktreeObservations(() => observationsStorage, () => 23)
   const observed = await observations.observe(owner, program, { creatorSessionId: 'owner', callId: 'long-call', rootCallId: 'long-root', turn: null, step: null, path: '/trees/long', branch: 'tree-long', baseCommit: 'b'.repeat(40), repositoryRoot: '/repo' }, 'replay')
-  for (let index = 0; index < 60; index++) await observations.check(owner, program, { observationId: observed.row.observationId, kind: 'failed', diagnostic: String(index) + 'O'.repeat(4000) })
-  await observations.check(owner, program, { observationId: observed.row.observationId, kind: 'failed', diagnostic: 'short current diagnostic' })
+  for (let index = 0; index < 60; index++) await observations.check(owner, program, { observationId: observed.row.observationId, expectedCallId: observed.row.value.callId, kind: 'failed', diagnostic: String(index) + 'O'.repeat(4000) })
+  await observations.check(owner, program, { observationId: observed.row.observationId, expectedCallId: observed.row.value.callId, kind: 'failed', diagnostic: 'short current diagnostic' })
   const size = value => Buffer.byteLength(JSON.stringify(value), 'utf8')
   const metrics = []
   for (const [kind, registry] of [['binding', bindings], ['observation', observations]]) {

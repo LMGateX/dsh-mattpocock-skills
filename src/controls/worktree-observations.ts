@@ -106,10 +106,10 @@ export interface WorktreeObservationsSnapshot {
   readonly current: readonly WorktreeObservationCurrent[]
 }
 /** Program-only checks. A failed check keeps the unknown explicit instead of reporting success. */
-export type WorktreeObservationCheckInput =
-  | { readonly observationId: string; readonly kind: 'facts'; readonly facts: WorktreeObservationFacts }
-  | { readonly observationId: string; readonly kind: 'absent' }
-  | { readonly observationId: string; readonly kind: 'failed'; readonly diagnostic: string }
+export type WorktreeObservationCheckInput = { readonly observationId: string; readonly expectedCallId: string } & (
+  | { readonly kind: 'facts'; readonly facts: WorktreeObservationFacts }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'failed'; readonly diagnostic: string })
 export interface WorktreeObservationBusinessUpdate {
   readonly operationId: string
   readonly observationId: string
@@ -200,6 +200,16 @@ function creationOf(value: WorktreeObservationValue): WorktreeObservationInput {
   return { creatorSessionId: value.creatorSessionId, callId: value.callId, rootCallId: value.rootCallId, turn: value.turn, step: value.step,
     path: value.path, branch: value.branch, baseCommit: value.baseCommit, repositoryRoot: value.repositoryRoot }
 }
+function sameCreation(observed: WorktreeObservationVersion, input: WorktreeObservationInput, source: 'program' | 'replay'): boolean {
+  const prior = creationOf(observed.value)
+  if (equal(prior, input)) return true
+  // Only the positionless PTC replay format lacks turn/step by design. Do not relax
+  // root/sub-call identity, creation facts, or comparison of two known positions.
+  const positionlessPtc = (value: WorktreeObservationInput, evidence: WorktreeObservationVersion['source']) =>
+    evidence === 'replay' && value.rootCallId !== value.callId && value.turn === null && value.step === null
+  return (positionlessPtc(prior, observed.source) || positionlessPtc(input, source)) &&
+    equal({ ...prior, turn: null, step: null }, { ...input, turn: null, step: null })
+}
 
 /** Storage parser: malformed history is rejected, never reset to an empty registry. */
 export function parseWorktreeObservationsDocument(value: unknown): WorktreeObservationsDocument {
@@ -217,7 +227,10 @@ export function parseWorktreeObservationsDocument(value: unknown): WorktreeObser
     if (!equal(latest.value, parsedValue) || latest.revision !== row.revision) invalid('row must match its latest retained version')
     for (let index = 0; index < history.length; index += 1) {
       const event = history[index]!, previous = history[index - 1]
-      if (event.event === 'observed') observed = event
+      if (event.event === 'observed') {
+        if (event.source === 'agent' || event.value.check.state !== 'unverified') invalid('a new observed creation must start unverified')
+        observed = event
+      }
       // Row identity is the creator session plus the checkout path; only a later observed creation
       // may change the call that produced it (the tree was removed and created again).
       if (event.value.creatorSessionId !== first.value.creatorSessionId || event.value.path !== first.value.path) invalid('observation row identity cannot change')
@@ -259,13 +272,13 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
   }
   async function change(owner: InstrumentInstance, select: (row: WorktreeObservationRow) => boolean, author: InstrumentAuthor,
     event: WorktreeObservationVersion['event'], source: WorktreeObservationVersion['source'],
-    update: (row: WorktreeObservationRow) => WorktreeObservationValue): Promise<WorktreeObservationRow> {
+    update: (row: WorktreeObservationRow) => WorktreeObservationValue | null): Promise<WorktreeObservationRow> {
     const recordedAt = revision(now(), 'recordedAt')
     for (let attempt = 0; attempt < 32; attempt += 1) {
       const document = await load(owner), row = document.rows.find(select)
       if (!row) throw new ControlsError('association-conflict', 'observation does not belong to this owner')
       const value = update(row)
-      if (equal(value, row.value)) return row
+      if (value === null || equal(value, row.value)) return row
       const nextRevision = increment(document.revision)
       const nextRow: WorktreeObservationRow = { ...row, revision: nextRevision, value, history: [...row.history, { revision: nextRevision, recordedAt, event, source, author, value }] }
       const next = parseWorktreeObservationsDocument({ ...document, revision: nextRevision, rows: document.rows.map(item => item.observationId === row.observationId ? nextRow : item) })
@@ -285,12 +298,12 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
         const sameCall = document.rows.find(row => row.history.some(event => event.event === 'observed' && event.value.creatorSessionId === input.creatorSessionId && event.value.callId === input.callId))
         if (sameCall) {
           const observed = sameCall.history.find(event => event.event === 'observed' && event.value.callId === input.callId)!
-          if (!equal(creationOf(observed.value), input)) throw new ControlsError('operation-conflict', 'observed call already belongs to another creation payload')
+          if (!sameCreation(observed, input, source)) throw new ControlsError('operation-conflict', 'observed call already belongs to another creation payload')
           return freeze({ recorded: false, row: sameCall })
         }
         const samePath = document.rows.find(row => row.value.creatorSessionId === input.creatorSessionId && row.value.path === input.path)
         if (samePath) {
-          const value: WorktreeObservationValue = { ...input, check: { state: 'unverified', checkedAt: null, diagnostic: null, facts: samePath.value.check.facts }, business: samePath.value.business }
+          const value: WorktreeObservationValue = { ...input, check: { state: 'unverified', checkedAt: null, diagnostic: null, facts: null }, business: samePath.value.business }
           const nextRevision = increment(document.revision)
           const nextRow: WorktreeObservationRow = { ...samePath, revision: nextRevision, value, history: [...samePath.history, { revision: nextRevision, recordedAt, event: 'observed', source, author, value }] }
           const next = parseWorktreeObservationsDocument({ ...document, revision: nextRevision, rows: document.rows.map(item => item.observationId === samePath.observationId ? nextRow : item) })
@@ -308,15 +321,20 @@ export function createWorktreeObservations(storageForOwner: WorktreeObservations
     async check(ownerInput, authorInput, inputInput) {
       const owner = parseOwner(ownerInput), author = parseAuthor(authorInput)
       const r = record(inputInput, 'observation check input')
-      const observationId = id(r.observationId, 'observationId')
+      const observationId = id(r.observationId, 'observationId'), expectedCallId = id(r.expectedCallId, 'expectedCallId')
+      // The observed call uniquely names a creation in this row. Check it after every
+      // load, including CAS retries; business-only revisions do not replace the creation.
+      const commitCheck = (event: WorktreeObservationVersion['event'], check: (row: WorktreeObservationRow) => WorktreeObservationCheck) =>
+        change(owner, row => row.observationId === observationId, author, event, 'program', row =>
+          row.value.callId === expectedCallId ? { ...row.value, check: check(row) } : null)
       if (r.kind === 'facts') {
         const facts = parseFacts(r.facts)
-        return change(owner, row => row.observationId === observationId, author, 'verified', 'program', row => ({ ...row.value, check: { state: 'verified', checkedAt: revision(now(), 'checkedAt'), diagnostic: null, facts } }))
+        return commitCheck('verified', () => ({ state: 'verified', checkedAt: revision(now(), 'checkedAt'), diagnostic: null, facts }))
       }
-      if (r.kind === 'absent') return change(owner, row => row.observationId === observationId, author, 'absent', 'program', row => ({ ...row.value, check: { state: 'absent', checkedAt: revision(now(), 'checkedAt'), diagnostic: null, facts: row.value.check.facts } }))
+      if (r.kind === 'absent') return commitCheck('absent', row => ({ state: 'absent', checkedAt: revision(now(), 'checkedAt'), diagnostic: null, facts: row.value.check.facts }))
       if (r.kind === 'failed') {
         const diagnostic = text(r.diagnostic, 'diagnostic')
-        return change(owner, row => row.observationId === observationId, author, 'verification-failed', 'program', row => ({ ...row.value, check: { state: 'failed', checkedAt: revision(now(), 'checkedAt'), diagnostic, facts: row.value.check.facts } }))
+        return commitCheck('verification-failed', row => ({ state: 'failed', checkedAt: revision(now(), 'checkedAt'), diagnostic, facts: row.value.check.facts }))
       }
       return invalid('unknown observation check kind')
     },

@@ -7,24 +7,25 @@ const success = (over = {}) => ({ isError: false, value: { path: '/trees/A', bra
 function worktreeExec(agent, callId = 'wb-call-1', over = {}) {
   return { name: 'create_worktree', arguments: { name: 'worktree-A' }, callId, rootCallId: callId, token: {}, agent, signal: signal(), deferContext() {}, concludeTurn() {}, ...over }
 }
-function gitRunner() {
+function gitRunner({ head = oid, pathIdentity = '1:2', beforeBranchOid } = {}) {
   const answers = {
     'rev-parse --show-toplevel': '/trees/A',
     'rev-parse --path-format=absolute --git-common-dir': '/repo/.git',
     'rev-parse --absolute-git-dir': '/repo/.git/worktrees/A',
     'symbolic-ref --quiet HEAD': 'refs/heads/worktree-A',
-    'rev-parse --verify HEAD^{commit}': oid,
-    'rev-parse --verify refs/heads/worktree-A': oid,
+    'rev-parse --verify HEAD^{commit}': head,
+    'rev-parse --verify refs/heads/worktree-A': head,
   }
   return {
     async authorize() {},
-    async lstat(path) { return { kind: 'directory', identity: path.startsWith('/repo/.git') ? '7:7' : '1:2' } },
+    async lstat(path) { return { kind: 'directory', identity: path.startsWith('/repo/.git') ? '7:7' : pathIdentity } },
     async realpath(path) { return path },
     async readFile() { return new Uint8Array() },
     async readlink() { return '' },
     async readDirectory() { return [] },
     async run(argv) {
       const key = argv.slice(5).join(' ')
+      if (key === 'rev-parse --verify refs/heads/worktree-A') await beforeBranchOid?.()
       if (!Object.hasOwn(answers, key)) return { exitCode: 1, stdout: '', stderr: 'unexpected argv' }
       return { exitCode: 0, stdout: answers[key] + '\n', stderr: '' }
     },
@@ -112,6 +113,100 @@ test('native enter_worktree observes only a successful result explicitly marked 
   assert.equal(rows[0].value.callId, 'enter-created')
   assert.equal(rows[0].value.repositoryRoot, '/repo/.agents/worktrees/parent', 'do not re-anchor a nested pool to the original project')
   assert.equal(Object.hasOwn(rows[0].value, 'created'), false, 'the tool discriminator is not part of the persisted observation')
+})
+
+test('a new native creation at the same path retains the previous proof only in history', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('new-generation', { parent: 'root', managed: true })
+  await f.created(child)
+  const replacement = 'b'.repeat(40)
+  const create = (callId, baseCommit) => f.runtime.postExecute(caller(child.id),
+    worktreeExec(child, callId, { name: 'enter_worktree' }), success({ created: true, baseCommit }), '5:1')
+  f.setRunner(() => gitRunner())
+  await create('first', oid)
+  await until(async () => checkState(await f.read()) === 'verified')
+  const [first] = (await f.read()).worktreeObservations
+  f.setRunner(() => gitRunner({ head: replacement, pathIdentity: '1:3' }))
+  await create('replacement', replacement)
+  const unit = [...f.units].find(([name]) => name.startsWith('worktree_observations_'))[1]
+  assert.equal((await unit.read()).rows[0].value.callId, 'replacement', 'the native result waits for the new creation to be recorded')
+  await until(async () => (await f.read()).worktreeObservations[0].value.check.facts?.headOid === replacement)
+  const [latest] = (await f.read()).worktreeObservations
+  assert.equal(latest.observationId, first.observationId)
+  assert.equal(latest.value.check.facts.pathIdentity, '1:3')
+  assert.deepEqual((await unit.read()).rows[0].history.map(v => [v.event, v.value.callId, v.value.check.facts?.headOid]), [
+    ['observed', 'first', undefined], ['verified', 'first', oid],
+    ['observed', 'replacement', undefined], ['verified', 'replacement', replacement],
+  ])
+})
+
+test('a late Git probe cannot certify a new creation at the same path', { timeout: 3500 }, async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('racing-generation', { parent: 'root', managed: true })
+  await f.created(child)
+  const replacement = 'b'.repeat(40)
+  const firstEntered = deferred(), nextEntered = deferred(), firstRelease = deferred(), nextRelease = deferred()
+  const create = (callId, baseCommit) => f.runtime.postExecute(caller(child.id),
+    worktreeExec(child, callId, { name: 'enter_worktree' }), success({ created: true, baseCommit }), '5:1')
+  try {
+    f.setRunner(() => gitRunner({ beforeBranchOid: async () => { firstEntered.resolve(); await firstRelease.promise } }))
+    await create('first', oid)
+    await firstEntered.promise
+    f.setRunner(() => gitRunner({ head: replacement, pathIdentity: '1:3', beforeBranchOid: async () => { nextEntered.resolve(); await nextRelease.promise } }))
+    await create('replacement', replacement)
+    await nextEntered.promise
+    firstRelease.resolve()
+    // With both Git wakes controlled, let the first probe drain its in-memory commit while the second stays parked.
+    await new Promise(resolve => setImmediate(resolve))
+    const [pending] = (await f.read()).worktreeObservations
+    assert.deepEqual([pending.value.callId, pending.value.check.state, pending.value.check.facts], ['replacement', 'unverified', null])
+  } finally { firstRelease.resolve(); nextRelease.resolve() }
+  await until(async () => (await f.read()).worktreeObservations[0].value.check.facts?.headOid === replacement)
+  assert.equal((await f.read()).health.some(h => h.scope === 'worktree-observations'), false)
+})
+
+test('restart replay tolerates missing PTC position for a known call and still records the following call', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('ptc-generation', { parent: 'root', managed: true })
+  await f.created(child)
+  const first = success({ created: true }), next = success({ created: true, path: '/trees/B', branch: 'worktree-B' })
+  const [descriptor] = child.session.ownEvents()
+  const recordCall = (subCallId, result) => ({ type: 'tool/ptc-dispatch', data: {
+    rootCallId: 'outer', parentCallId: 'outer', subCallId, name: 'enter_worktree', isError: false,
+    content: [{ type: 'text', text: JSON.stringify(result.value) }],
+  } })
+  await f.runtime.postExecute(caller(child.id), worktreeExec(child, 'outer:ptc:1', { rootCallId: 'outer', name: 'enter_worktree' }), first, '5:1')
+  child.session.ownEvents = () => [descriptor, recordCall('outer:ptc:1', first), recordCall('outer:ptc:2', next)]
+  await f.reopen()
+  await until(async () => {
+    const view = await f.read()
+    return view.worktreeObservations.length === 2 || view.health.some(h => h.scope === 'worktree-observations')
+  })
+  const view = await f.read()
+  assert.deepEqual(view.worktreeObservations.map(({ value, source }) => [value.callId, value.turn, value.step, source]).sort(), [
+    ['outer:ptc:1', 5, 1, 'program'], ['outer:ptc:2', null, null, 'replay'],
+  ])
+  assert.deepEqual(view.health.filter(h => h.scope === 'worktree-observations'), [])
+})
+
+test('replay reports a true PTC creation conflict without adopting it or dropping independent missing calls', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('ptc-conflict', { parent: 'root', managed: true })
+  await f.created(child)
+  const native = success({ created: true })
+  const [descriptor] = child.session.ownEvents()
+  const dispatch = (subCallId, result) => ({ type: 'tool/ptc-dispatch', data: {
+    rootCallId: 'outer', parentCallId: 'outer', subCallId, name: 'enter_worktree', isError: false,
+    content: [{ type: 'text', text: JSON.stringify(result.value) }],
+  } })
+  await f.runtime.postExecute(caller(child.id), worktreeExec(child, 'outer:ptc:1', { rootCallId: 'outer', name: 'enter_worktree' }), native, '5:1')
+  child.session.ownEvents = () => [descriptor, dispatch('outer:ptc:1', success({ created: true, path: '/trees/contradiction' })),
+    dispatch('outer:ptc:2', success({ created: true, path: '/trees/B', branch: 'worktree-B' }))]
+  await f.reopen()
+  await until(async () => (await f.read()).worktreeObservations.length === 2)
+  const view = await f.read()
+  assert.deepEqual(view.worktreeObservations.map(({ value }) => value.path).sort(), ['/trees/A', '/trees/B'])
+  assert.equal(view.health.find(h => h.scope === 'worktree-observations')?.status, 'unknown')
 })
 
 test('a PTC sub-dispatch keeps its own call identity inside the outer call', async t => {

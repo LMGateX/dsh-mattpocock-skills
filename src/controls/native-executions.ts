@@ -117,7 +117,9 @@ export interface NativeExecutionEventBase {
 export type NativeExecutionEvent =
   | (NativeExecutionEventBase & { readonly kind: 'created'; readonly createdAt: number | null })
   | (NativeExecutionEventBase & { readonly kind: 'start'; readonly provider: string | null; readonly runId: string | null })
-  | (NativeExecutionEventBase & { readonly kind: 'end'; readonly outcome: string; readonly runId: string | null })
+  | (NativeExecutionEventBase & { readonly kind: 'end'; readonly outcome: string; readonly runId: string | null
+    /** A matching start at native ingress, whose authorization/write has not necessarily settled. */
+    readonly pairedStart?: { readonly runId: string; readonly provider: string; readonly observedAt: number } })
   | (NativeExecutionEventBase & { readonly kind: 'disposed' })
 
 function sameFact(a: NativeExecutionFact, b: NativeExecutionFact): boolean {
@@ -139,9 +141,9 @@ function committed(existing: NativeExecutionFact | undefined, candidate: NativeE
  *
  * An end edge is fenced by host run identity. When both the stored row and the event name a
  * run they must agree; when the event omits the run while the row belongs to one, the outcome
- * cannot be attributed and is rejected instead of guessed from arrival order. A row that never
- * learned a run id may learn it from the end edge. Repeated end of the same run/outcome is
- * equivalent and writes no revision.
+ * cannot be attributed and is rejected instead of guessed from write order. The exception is
+ * a paired newer start witnessed by the native ingress observer. A row that never learned a
+ * run id may learn it from end alone. Repeated end of the same run/outcome writes no revision.
  */
 export function applyNativeExecutionEvent(existing: NativeExecutionFact | undefined, event: NativeExecutionEvent, at: number): NativeExecutionFact | null {
   const timestamp = revision(at, 'native recordedAt')
@@ -168,6 +170,8 @@ export function applyNativeExecutionEvent(existing: NativeExecutionFact | undefi
         if (base.state === 'running') return null
         throw new ControlsError('association-conflict', 'native start has no host run identity while the stored row belongs to a specific run; new activation is not attributable')
       }
+      if (base.runId === event.runId && (base.state === 'ended' || base.state === 'disposed'))
+        return committed(existing, { ...base, headerCwd, provider: base.provider ?? event.provider }, timestamp)
       const newActivation = base.state !== 'running' || base.runId !== event.runId
       candidate = { ...base, headerCwd, state: 'running', provider: event.provider ?? base.provider,
         runId: newActivation ? event.runId ?? null : base.runId, outcome: null, endedAt: null, observed: 'subagent/start',
@@ -176,15 +180,17 @@ export function applyNativeExecutionEvent(existing: NativeExecutionFact | undefi
     }
     case 'end': {
       const runId = event.runId ?? null
-      if (base.runId !== null && runId !== null && base.runId !== runId)
+      const pairedStart = base.runId !== runId && event.pairedStart?.runId === runId ? event.pairedStart : undefined
+      if (base.runId !== null && runId !== null && base.runId !== runId && pairedStart === undefined)
         throw new ControlsError('association-conflict', 'native execution end belongs to another host run than the stored row')
       if (base.runId !== null && runId === null)
         throw new ControlsError('association-conflict', 'native execution end has no host run identity while the stored row belongs to a specific run; outcome coverage is unknown')
-      if (base.state === 'ended' && base.outcome !== event.outcome)
+      if (pairedStart === undefined && base.state === 'ended' && base.outcome !== event.outcome)
         throw new ControlsError('association-conflict', 'native execution already published a different outcome for this run; later end coverage is unknown')
       const observed = 'subagent/end: ' + event.outcome
-      const duplicate = base.state === 'ended' && base.outcome === event.outcome && base.observed === observed
-      candidate = { ...base, headerCwd, state: 'ended', outcome: event.outcome, runId: base.runId ?? runId,
+      const duplicate = pairedStart === undefined && base.state === 'ended' && base.outcome === event.outcome && base.observed === observed
+      candidate = { ...base, headerCwd, state: 'ended', outcome: event.outcome, runId: runId ?? base.runId,
+        ...(pairedStart === undefined ? {} : { provider: pairedStart.provider, startedAt: revision(pairedStart.observedAt, 'native start observation') }),
         endedAt: duplicate ? base.endedAt : timestamp, observed }
       break
     }
