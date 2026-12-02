@@ -398,7 +398,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     const registryModule=await openWorktrees(view).catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
     // The opener may initialize storage; only the query on the opened handle is a pure read.
-    const queryRegistry=()=>registryModule.query(view.instance)
+    const queryRegistry=()=>registryModule.query(view.instance,signal)
     const registry=await (signal===undefined?queryRegistry():waitForAbort(signal,queryRegistry));signal?.throwIfAborted()
     const worktreeRevision=registry.revision,worktreePending=marks.worktrees!==worktreeRevision
     if(worktreePending)for(const row of registry.rows){for(const h of row.history)observations.push({kind:'worktree',recordId:row.bindingId,recordKey:h.operationId,version:h.revision,snapshot:parseHostJson(h.value),source:{kind:h.source==='program'?'program':'authored',domain:'worktree-bindings',author:parseHostJson(h.author),recordedAt:h.recordedAt,coverage:'recorded-history'},flags:{cleanedWorktree:h.value.business.state==='cleaned'}})}
