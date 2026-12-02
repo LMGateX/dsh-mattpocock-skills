@@ -407,7 +407,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(worktreePending)marks.worktrees=worktreeRevision
     windowCaptureRevisions.set(key,capturedThrough)
     signal?.throwIfAborted()
-    const runtime=await load().catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
+    const runtime=await load(signal);signal?.throwIfAborted()
     await captureRuntime(view,runtime,signal)
     signal?.throwIfAborted()
     if(marks.configuration!==savedPolicy.revision){
@@ -464,7 +464,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const requireCollaboration=async(sessionId:string,signal?:AbortSignal):Promise<void>=>{
     if(!await allowsCollaboration(sessionId,undefined,signal))throw new ControlsError('feature-disabled','collaboration is unavailable for this session')
   }
-  const load=async():Promise<RuntimeDocument>=>{const raw=await storage.read();return raw===undefined?INITIAL_RUNTIME_DOCUMENT:memoized(raw,parseRuntimeDocument)}
+  const load=async(signal?:AbortSignal):Promise<RuntimeDocument>=>{
+    // Runtime registration storage was opened before creating this facade.
+    const read=()=>storage.read()
+    const raw=await (signal===undefined?read():waitForAbort(signal,read))
+    signal?.throwIfAborted()
+    return raw===undefined?INITIAL_RUNTIME_DOCUMENT:memoized(raw,parseRuntimeDocument)
+  }
   const update=async(change:(current:RuntimeDocument)=>RuntimeDocument|Promise<RuntimeDocument>,eligible?:()=>Promise<boolean>):Promise<RuntimeDocument>=>{
     for(let attempt=0;attempt<32;attempt++){
       const old=await load(),candidate=await change(old)

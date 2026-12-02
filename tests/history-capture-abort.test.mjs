@@ -187,6 +187,54 @@ test('configuration catch-up abandons only its opened history read and leaves th
   assert.equal(writes, 1)
 })
 
+test('an already-open runtime bindings read in capture preparation cannot hold the next owner after timeout', { timeout: 8000 }, async t => {
+  const f = await fixture(t, { known: true, initialPolicy: policy(), consumptionTimeoutMs: 250 })
+  const root = caller('root'), other = caller('other')
+  for (const id of ['root', 'other']) await f.apply('put-workflow', { value: workflow }, id)
+  const first = await f.read('root'), independent = await f.read('other')
+  await f.runtime.serializePolicyPermission(async () => {})
+  const worktrees = f.units.get(unitName('worktrees', first.instance.instrumentInstanceId, 48))
+  const runtime = f.units.get('runtime_bindings')
+  assert.ok(worktrees && runtime)
+  const registryRead = worktrees.read.bind(worktrees), runtimeRead = runtime.read.bind(runtime)
+  const entered = deferred(), release = deferred(), finished = deferred()
+  let registryReads = 0, parkCaptureRead = false
+  worktrees.read = async () => {
+    const value = await registryRead()
+    // One query for current projection, then one for history preparation.
+    if (++registryReads === 2) parkCaptureRead = true
+    return value
+  }
+  runtime.read = async () => {
+    if (!parkCaptureRead) return runtimeRead()
+    parkCaptureRead = false
+    entered.resolve()
+    try {
+      await release.promise
+      throw new Error('fixture private late runtime read fault')
+    } finally { finished.resolve() }
+  }
+  const preparing = f.runtime.preStep(root, signal(), [], '1:1')
+  let nextRead, write
+  try {
+    await entered.promise
+    assertTimeout(await preparing)
+    write = f.runtime.applyInstrument(other, 'other', ticketWrite('other', independent.records.businessRevision, 'AFTER-PREP'), signal())
+    nextRead = f.runtime.preStep(other, signal(), [], '2:1')
+    assert.match(text(await nextRead), /Current runtime facts/, 'an independent scope must render while the abandoned read is still gated')
+    assert.equal((await write).snapshot.tickets[0].localTicketId, 'AFTER-PREP')
+  } finally {
+    release.resolve()
+    await finished.promise
+    await Promise.allSettled([preparing, nextRead, write])
+  }
+  // Force a fresh attempt rather than counting the prepared diagnostic cache as a retry.
+  await f.runtime.serializePolicyPermission(async () => {})
+  const retry = text(await f.runtime.preStep(root, signal(), [], '1:2'))
+  assert.match(retry, /Current runtime facts/)
+  assert.doesNotMatch(retry, /fixture private|history-capture-unavailable/)
+})
+
 for (const outcome of ['acknowledged', 'revision conflict', 'unknown acknowledgement']) {
   test(`a started history CAS stays serialized through timeout: ${outcome}`, { timeout: 8000 }, async t => {
     const f = await fixture(t, { known: true, initialPolicy: policy(), consumptionTimeoutMs: 350 })

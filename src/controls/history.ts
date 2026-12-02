@@ -274,6 +274,7 @@ export class SessionHistory {
   private async load(signal?: AbortSignal): Promise<HistoryDocument> {
     const read = () => this.storage.read()
     const value = await (signal === undefined ? read() : waitForAbort(signal, read))
+    signal?.throwIfAborted()
     return value === undefined ? initialHistoryDocument(this.instance) : scopedParser(this.instance)(value)
   }
   async capture(input: readonly HistoryObservationInput[], options?: { readonly losslessHostJson?: true; readonly signal?: AbortSignal }): Promise<{readonly revision:number}> {
