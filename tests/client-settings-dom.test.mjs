@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
+import { readFile } from 'node:fs/promises'
 import * as React from 'react'
 import { Window } from 'happy-dom'
 import { buildClient } from '../scripts/build-client.mjs'
@@ -9,7 +10,7 @@ import { PRIMITIVES_ID, clientPrimitives } from './fixtures/client-primitives.mj
 
 // Real React and DOM integration, not a graphical-browser or live-profile probe.
 // Only the public built exports, DOM interactions and controlled Remote contract are observed.
-const built = await buildClient()
+const built = process.env.DSH_CONTROLS_CLIENT_BUNDLE ? { code: await readFile(process.env.DSH_CONTROLS_CLIENT_BUNDLE, 'utf8') } : await buildClient()
 let registration
 vm.runInThisContext('(function(window){' + built.code + '\n})')({ __ModuleLoader__: { load: value => { registration = value } } })
 const primitives = clientPrimitives(React)

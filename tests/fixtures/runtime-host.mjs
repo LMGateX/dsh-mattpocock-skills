@@ -1,19 +1,34 @@
 import assert from 'node:assert/strict'
 import { registerHooks, createRequire } from 'node:module'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import ts from 'typescript'
 import { operatorPeer } from './peer.mjs'
 import { executeModelTool } from './nested-tool.mjs'
 
-// Node 24 source-only loader: no lib/package emission, profile, model or AgentLoop.
+// Node 24 source loader, or exact packaged Host modules for an explicitly selected
+// operator release test. No lib/package emission, live profile or model request.
 const sourceRoot = new URL('../../src/', import.meta.url).href
+const bundle = process.env.DSH_MATTPOCOCK_BUNDLE_ROOT
+assert(bundle === undefined || (isAbsolute(bundle) && process.env.DSH_CONTROLS_HOST_ROOT),
+  'archive/installed bundle verification requires absolute package and exact SDK paths')
+const bundleLib = bundle === undefined ? undefined : pathToFileURL(join(realpathSync(bundle), 'lib') + '/').href
 const sdkRequire = createRequire(process.env.DSH_CONTROLS_HOST_ROOT
   ? pathToFileURL(join(process.env.DSH_CONTROLS_HOST_ROOT, 'package.json'))
   : new URL('../../package.json', import.meta.url))
 registerHooks({
   resolve(specifier, context, next) {
+    if (bundleLib !== undefined && context.parentURL !== undefined) {
+      const named = specifier.startsWith('.') || specifier.startsWith('file:') ? new URL(specifier, context.parentURL).href : undefined
+      if (named?.startsWith(sourceRoot) && named.endsWith('.ts')) {
+        const url = bundleLib + named.slice(sourceRoot.length, -3) + '.js'
+        assert(existsSync(new URL(url)), 'the expected Host module is missing from the selected bundle')
+        return { url, shortCircuit: true }
+      }
+      if (context.parentURL.startsWith(bundleLib) && (specifier.startsWith('@deepseek-ai/') || specifier === 'zod'))
+        return { url: pathToFileURL(sdkRequire.resolve(specifier)).href, shortCircuit: true }
+    }
     if (context.parentURL?.startsWith(sourceRoot)) {
       if (specifier.startsWith('.') && specifier.endsWith('.js')) {
         const candidate = new URL(specifier.slice(0, -3) + '.ts', context.parentURL)
