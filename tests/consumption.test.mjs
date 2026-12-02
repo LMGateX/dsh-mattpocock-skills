@@ -45,6 +45,22 @@ test('a stopped refresh reports only mechanical timing at the stage actually rea
   await new Promise(resolve => queueMicrotask(resolve))
   assert.equal(samples.length, 1, 'late settlement cannot rewrite the sample')
 })
+
+test('blocking synchronous reader time is reported without pretending the budget timer fired', async () => {
+  const samples = []
+  const { feed } = fixture({ timeoutMs: 5, onTiming: value => samples.push(value), readSnapshot: async (_who, _signal, timing) => {
+    timing.enterQueue()
+    const start = performance.now()
+    while (performance.now() - start < 20) { /* a controlled synchronous reader */ }
+    timing.finishProjection()
+    return snapshot()
+  } })
+  assert.equal((await feed.readForConsumption(identity)).freshness, 'current')
+  assert.equal(samples[0].outcome, 'current')
+  assert.equal(samples[0].budgetTimerLatenessMs, null)
+  assert.ok(samples[0].projectionMs >= 20)
+  assert.ok(samples[0].overBudgetMs >= 15)
+})
 function snapshot() {
   const value = { title: 'Ticket A', statuses: { progress: ['partial'] }, disposition: 'partial delivery' }
   const author = { kind: 'agent', principalId: 'child-author', sessionId: 'child' }
