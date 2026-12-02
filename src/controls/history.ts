@@ -277,7 +277,7 @@ export class SessionHistory {
     signal?.throwIfAborted()
     return value === undefined ? initialHistoryDocument(this.instance) : scopedParser(this.instance)(value)
   }
-  async capture(input: readonly HistoryObservationInput[], options?: { readonly losslessHostJson?: true; readonly signal?: AbortSignal }): Promise<{readonly revision:number}> {
+  async capture(input: readonly HistoryObservationInput[], options?: { readonly losslessHostJson?: true; readonly signal?: AbortSignal; readonly verifyPrepared?: () => Promise<void> }): Promise<{readonly revision:number}> {
     const signal = options?.signal
     signal?.throwIfAborted()
     // Host business records used to be detached once by parseHostJson and then
@@ -301,9 +301,11 @@ export class SessionHistory {
         const sequence=increment(current.rows.length+added.size)
         added.set(key,prepareRow({...observation,sourceDomain,purged:false,sequence,historyId:'h:'+sequence,capturedAt}))
       }
-      if(added.size===0) return freeze({revision:current.revision})
-      const next=parseHistoryDocument({...current,revision:increment(current.revision),rows:[...current.rows,...added.values()]})
+      const next=added.size===0 ? undefined : parseHistoryDocument({...current,revision:increment(current.revision),rows:[...current.rows,...added.values()]})
+      // The preparation read may have outlasted the authority under which it was started.
+      if(options?.verifyPrepared!==undefined)await options.verifyPrepared()
       signal?.throwIfAborted()
+      if(next===undefined)return freeze({revision:current.revision})
       // A started CAS may have taken effect; always await its actual outcome.
       if(await this.storage.compareAndSwap(current.revision,next)) return freeze({revision:next.revision})
       signal?.throwIfAborted()

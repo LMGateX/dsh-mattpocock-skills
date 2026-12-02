@@ -300,6 +300,15 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     return new SessionHistory(view.instance,await store)
   }
+  const capturePreparedHistory=async(history:SessionHistory,view:SessionControlsView,observations:readonly HistoryObservationInput[],signal?:AbortSignal,losslessHostJson?:true)=>{
+    const verifyPrepared=()=>requireCapturePolicy(view,signal)
+    const parsing=losslessHostJson===undefined?{}:{losslessHostJson}
+    if(signal===undefined){
+      await verifyPrepared()
+      return history.capture(observations,parsing)
+    }
+    return history.capture(observations,{...parsing,signal,verifyPrepared})
+  }
   const historyFailures=new Map<string,string>()
   const modelMutationOutcomes=new WeakMap<object,{readonly historyCapture:{readonly status:'recorded'|'failed';readonly diagnostic:string|null}}>()
   // Capture is a projection side effect; without these marks every rebuild re-derived every
@@ -327,7 +336,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:h.policySelection===undefined?h.value:{...h.value,policySelection:h.policySelection,references:h.references},source:{kind:'authored',domain:'instruments',author:h.author,recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
       }
     }
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations,{losslessHostJson:true,...(signal===undefined?{}:{signal})})}
+    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal,true)}
     marks.business.delete(consumer);marks.business.set(consumer,version)
     while(marks.business.size>64)marks.business.delete(marks.business.keys().next().value as string)
   }
@@ -355,8 +364,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       observations.push({kind:item.kind,recordId:item.recordId,recordKey:item.recordId,version:item.version,snapshot,source:{kind:last?'program':'snapshot',domain:item.domain,author:item.author?parseHostJson(item.author):null,recordedAt:null,coverage:last?'recorded-history':'snapshot-only'}})
     }
     signal?.throwIfAborted()
-    await requireCapturePolicy(view,signal)
-    await history.capture(observations,signal===undefined?undefined:{signal})
+    await capturePreparedHistory(history,view,observations,signal)
     return true
   }
   const captureRuntime=async(view:SessionControlsView,doc:RuntimeDocument,signal?:AbortSignal)=>{
@@ -402,7 +410,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const registry=await (signal===undefined?queryRegistry():waitForAbort(signal,queryRegistry));signal?.throwIfAborted()
     const worktreeRevision=registry.revision,worktreePending=marks.worktrees!==worktreeRevision
     if(worktreePending)for(const row of registry.rows){for(const h of row.history)observations.push({kind:'worktree',recordId:row.bindingId,recordKey:h.operationId,version:h.revision,snapshot:parseHostJson(h.value),source:{kind:h.source==='program'?'program':'authored',domain:'worktree-bindings',author:parseHostJson(h.author),recordedAt:h.recordedAt,coverage:'recorded-history'},flags:{cleanedWorktree:h.value.business.state==='cleaned'}})}
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await requireCapturePolicy(view,signal);await history.capture(observations,signal===undefined?undefined:{signal})}
+    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal)}
     if(windowRevision!==null)marks.windows=windowRevision
     if(worktreePending)marks.worktrees=worktreeRevision
     windowCaptureRevisions.set(key,capturedThrough)

@@ -14,7 +14,7 @@ This document is the authoritative implementation contract. A later implementati
 
 ## 消费等待边界：只读不是提交，准备不是写入（2026-12-03）
 
-在既有 [alpha.5 契约](<ALPHA5_AUDIT_FIXES.md>)上继续完成两处隔离修正：工作树登记 `read` 不登记持久提交或产生虚假提交失败；历史补录中已打开的纯读准备可在取消时释放等待，并在发出 CAS 前检查取消。正常读取仍服从原全局 policy/grant 顺序；身份、工作区、被允许的 coordinator scope 在读取和发布时重验。初次登记、打开持久源的未知副作用、已发出的 CAS 及其不确定结果不得当作纯读取或绕开。新的合格步骤补捕获，已落盘历史不改写。
+在既有 [alpha.5 契约](<ALPHA5_AUDIT_FIXES.md>)上继续完成两处隔离修正：工作树登记 `read` 不登记持久提交或产生虚假提交失败；历史补录中已打开的纯读准备可在取消时释放等待，并在发出 CAS 前重验当前协作许可、检查取消。正常读取仍服从原全局 policy/grant 顺序；身份、工作区、被允许的 coordinator scope 在读取和发布时重验。初次登记、打开持久源的未知副作用、已发出的 CAS 及其不确定结果不得当作纯读取或绕开。按原刷新门槛补捕获，已落盘历史不改写。
 
 本次只在隔离环境实现并按[门禁](<IMPLEMENTATION_PLAN.md#consumption-read-boundary-gates>)验收。不扩大到监督冷打开、共享 SDK 或重构持久格式；无生产诊断导出器、无 source/provider/vendor 变化，沿用 1 秒预算与既有脱敏阶段统计。本轮不推送、不发版、不安装、不重启。
 

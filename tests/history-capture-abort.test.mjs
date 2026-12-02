@@ -137,6 +137,57 @@ test('mounted pre-step abort frees the FIFO while an open worktree registry quer
   assert.doesNotMatch(text(retry.messages), /fixture private|consumption-timeout|history-capture-unavailable/)
 })
 
+test('mounted capture does not start an unsubmitted history CAS after the owner policy is no longer current', { timeout: 8000 }, async t => {
+  const f = await mountedFixture(t, { enabledNativeCounter: true, configureBeforeMount({ root, agents }) {
+    const parent = actualAgent('other')
+    for (const agent of [root, parent]) agent.session = Session.create(agent.id, [], agent.session.header)
+    agents.set(parent.id, parent)
+  } })
+  const ports = f.mounted.ports, open = ports.openUnitStorage.bind(ports)
+  let history
+  ports.openUnitStorage = async (...args) => {
+    const store = await open(...args)
+    if (args[0].startsWith('history_')) history ??= store
+    return store
+  }
+  ports.flushSession = async () => true
+  ports.createContinuable = async (exec, request) => {
+    const agent = actualAgent(request.childId, { parent: exec.agent.id, managed: true })
+    f.agents.set(agent.id, agent)
+    return { childId: agent.id, messageId: 'fixture native creation' }
+  }
+  const root = caller('root')
+  await f.runtime.delegate(root, { operationId: 'seed-binding', description: 'Worker', prompt: 'Fixture' },
+    { agent: f.root, callId: 'seed-binding', signal: signal() })
+  await f.runtime.readSession(root, 'root', signal())
+  const { rows: [row] } = await f.runtime.worktreeAction(root, 'root', { action: 'read' }, signal())
+  await f.runtime.worktreeAction(root, 'root', { action: 'update', command: {
+    operationId: 'fixture unrecorded update', bindingId: row.bindingId, expectedRevision: row.revision, state: 'discarded',
+  } }, signal())
+  assert.ok(history)
+  const read = history.read.bind(history), cas = history.compareAndSwap.bind(history)
+  const revision = (await read()).revision
+  const entered = deferred(), release = deferred()
+  let reads = 0, writes = 0
+  history.read = async () => {
+    if (++reads === 1) { entered.resolve(); await release.promise }
+    return read()
+  }
+  history.compareAndSwap = (...args) => { writes++; return cas(...args) }
+  const pending = propose(f, f.root, signal(), [], 1)
+  try {
+    await entered.promise
+    const replacement = actualAgent(f.root.id, { parent: 'other', managed: true })
+    replacement.session = Session.create(replacement.id, [], replacement.session.header)
+    replacement.session.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'fixture' })
+    f.agents.set(replacement.id, replacement)
+    assert.equal(await ports.readSessionPolicy(f.root.id, signal()), undefined)
+  } finally { release.resolve(); await pending }
+  assert.equal(writes, 0)
+  assert.equal((await read()).revision, revision)
+  assert.doesNotMatch(text((await pending).messages), /Current runtime facts|fixture private/)
+})
+
 test('configuration catch-up abandons only its opened history read and leaves the revision retryable', { timeout: 8000 }, async t => {
   const f = await fixture(t, { known: true, initialPolicy: policy(), consumptionTimeoutMs: 350 })
   const root = caller('root'), other = caller('other')
