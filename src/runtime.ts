@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import type { HostEvent, HostPorts, RuntimeFacade, SupervisionFacts } from './host.js'
+import type { CaptureSource, HostEvent, HostPorts, RuntimeFacade, SupervisionFacts } from './host.js'
 import { WorkspaceControls } from './controls/index.js'
 import type { SessionControlsView } from './controls/index.js'
 import { SessionInstruments } from './controls/instruments.js'
@@ -377,6 +377,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       ...doc.nativeExecutions.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'native-execution',recordId:row.executionId,version:doc.revision,snapshot:row,domain:'runtime'}))],signal)
     if(captured)marks.runtime=doc.revision
   }
+  const readCaptureSource=async<T>(fallback:T, source:(()=>CaptureSource<T>)|undefined, read:(opened:T)=>Promise<unknown>,signal?:AbortSignal)=>{
+    signal?.throwIfAborted()
+    try{
+      if(signal===undefined||source===undefined)return await read(fallback)
+      const access=source()
+      // Keep lazy initialization on the effects queue. After a successful open,
+      // check cancellation before starting any read on the now-proven adapter.
+      const opened='opened' in access?access.opened:await access.opening
+      signal.throwIfAborted()
+      return await waitForAbort(signal,()=>read(opened))
+    }catch(error){signal?.throwIfAborted();throw error}
+  }
   const windowCaptureRevisions=new Map<string,number>()
   const captureOthers=async(view:SessionControlsView,caller:HostCaller,signal?:AbortSignal)=>{
     signal?.throwIfAborted()
@@ -386,7 +398,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     signal?.throwIfAborted()
     const key=view.instance.instrumentInstanceId,marks=marksFor(key),observations:HistoryObservation[]=[]
     let capturedThrough=windowCaptureRevisions.get(key)??0,windowRevision:number|null=null
-    const raw=await ports.windowStorage.read(key).catch(error=>{signal?.throwIfAborted();throw error})
+    const raw=await readCaptureSource(ports.windowStorage,ports.captureWindowStorage?.bind(ports),store=>store.read(key),signal)
     signal?.throwIfAborted()
     if(raw===undefined)windowRevision=0
     else{
@@ -423,7 +435,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       marks.configuration=savedPolicy.revision
     }
     signal?.throwIfAborted()
-    const resourceRaw=await ports.resourceStorage.read().catch(error=>{signal?.throwIfAborted();throw error})
+    const resourceRaw=await readCaptureSource(ports.resourceStorage,ports.captureResourceStorage?.bind(ports),store=>store.read(),signal)
     signal?.throwIfAborted()
     if(resourceRaw===undefined)marks.resources=0
     else{

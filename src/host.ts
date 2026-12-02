@@ -1410,11 +1410,17 @@ export interface RuntimeFacade {
 }
 export interface OwnerNotificationInput { readonly notificationId: string; readonly ownerSessionId: string; readonly instrumentInstanceId: string; readonly businessRevision: number; readonly authorPrincipalId: string }
 export interface OwnerNotificationResult { readonly status: 'accepted' | 'offline' | 'unavailable'; readonly messageId: string | null }
+/** @internal The opened handle proves that a read no longer starts or awaits storage initialization. */
+export type CaptureSource<T> = { readonly opened: T } | { readonly opening: Promise<T> }
 export interface HostPorts {
   readonly controlsStorage: ControlsStorage
   readonly instrumentStorage: InstrumentStorage
   readonly windowStorage: WindowStorage
   readonly resourceStorage: ResourceStorage
+  /** @internal History catch-up only. A pending/failed open is not a pure read. */
+  captureWindowStorage?(): CaptureSource<WindowStorage>
+  /** @internal History catch-up only. A pending/failed open is not a pure read. */
+  captureResourceStorage?(): CaptureSource<ResourceStorage>
   readonly authority: ControlsAuthority
   /** Resolve the trusted root policy without opening or creating an instrument instance. */
   readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>
@@ -2044,14 +2050,18 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       compareAndSwap: async (id, expectedRevision, next) => (await openInstruments()).compareAndSwap(id, expectedRevision, next),
     }
     let windowOpening: Promise<WindowStorage> | undefined
+    let windowOpened: WindowStorage | undefined
+    const openWindows = () => windowOpening ??= open('windows', parseWindowDocument).then(table => windowOpened = createDomainWindowStorage(table))
     const windowStorage: WindowStorage = {
-      read: async id => (await (windowOpening ??= open('windows', parseWindowDocument).then(createDomainWindowStorage))).read(id),
-      compareAndSwap: async (id, expectedRevision, next) => (await (windowOpening ??= open('windows', parseWindowDocument).then(createDomainWindowStorage))).compareAndSwap(id, expectedRevision, next),
+      read: async id => (await openWindows()).read(id),
+      compareAndSwap: async (id, expectedRevision, next) => (await openWindows()).compareAndSwap(id, expectedRevision, next),
     }
     let resourceOpening: Promise<ResourceStorage> | undefined
+    let resourceOpened: ResourceStorage | undefined
+    const openResources = () => resourceOpening ??= open('resources', parseResourceDocument).then(table => resourceOpened = createDomainResourceStorage(table))
     const resourceStorage: ResourceStorage = {
-      read: async () => (await (resourceOpening ??= open('resources', parseResourceDocument).then(createDomainResourceStorage))).read(),
-      compareAndSwap: async (expectedRevision, next) => (await (resourceOpening ??= open('resources', parseResourceDocument).then(createDomainResourceStorage))).compareAndSwap(expectedRevision, next),
+      read: async () => (await openResources()).read(),
+      compareAndSwap: async (expectedRevision, next) => (await openResources()).compareAndSwap(expectedRevision, next),
     }
     const grants = createDomainVersionedStorage(await open('policy_grants', parsePolicyGrants), 'state', parsePolicyGrants)
     const identity = createHostAuthority(ctx, controlsStorage, grants)
@@ -2192,6 +2202,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     let cachedConsumptions = 0, degradedCacheHits = 0
     const ports: HostPorts = {
       controlsStorage, instrumentStorage, windowStorage, resourceStorage, ...identity, readSessionPolicy,
+      captureWindowStorage: () => windowOpened === undefined ? { opening: openWindows() } : { opened: windowOpened },
+      captureResourceStorage: () => resourceOpened === undefined ? { opening: openResources() } : { opened: resourceOpened },
       capabilities: freeze({ ...HOST_CAPABILITIES,
         get nativeInitialChildCwd(): HostCapabilities['nativeInitialChildCwd'] { return hasNativeInitialChildCwd(ctx) ? 'supported' : 'unsupported' },
         get allNativeWakeAdmission(): HostCapabilities['allNativeWakeAdmission'] { return nativeSubagentLister(ctx) === undefined ? 'unsupported' : 'supported' } }),
