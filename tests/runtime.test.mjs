@@ -1027,6 +1027,23 @@ test('cache hits do not perpetually extend a failed refresh', async t => {
   assert.equal(recovered.content[0].text, initial.content[0].text)
 })
 
+test('a timed-out already-open grants read cannot keep unrelated permission work parked', async t => {
+  const f = await ready(t, { known: true, consumptionTimeoutMs: 100 })
+  const entered = deferred(), release = deferred()
+  const read = f.ports.readPolicyGrants.bind(f.ports)
+  f.ports.readPolicyGrants = async () => { entered.resolve(); await release.promise; return read() }
+  const consuming = f.runtime.preStep(caller('root'), signal(), [], '21:1')
+  let effect
+  try {
+    await entered.promise
+    effect = f.runtime.serializePolicyPermission(async () => 'permission-effect-settled')
+    const [warning] = await consuming
+    assert.match(warning.content[0].text, /consumption-timeout/)
+    const result = await Promise.race([effect, new Promise(resolve => { const timer = setTimeout(() => resolve('blocked'), 100); timer.unref() })])
+    assert.equal(result, 'permission-effect-settled', 'only the read wait was abandoned; no accepted write was bypassed')
+  } finally { release.resolve(); await effect }
+})
+
 test('an existing owner can receive a bounded warning while an unrelated commit holds the write FIFO', async t => {
   let now = 0
   t.mock.method(performance, 'now', () => now)
