@@ -590,7 +590,7 @@ class NativeRunningCounter {
     void this.#serial(owner, async () => {
       try {
         if (this.#active(owner) !== permit) return
-        if (Date.now() >= state.notBefore) await this.#refreshNow(owner, permit)
+        if (performance.now() >= state.notBefore) await this.#refreshNow(owner, permit)
         if (this.#active(owner) !== permit) return
         task()
       } finally { state.running = false }
@@ -664,7 +664,7 @@ class NativeRunningCounter {
       if (current !== undefined) { current.known = false; current.reason = reason }
       else this.#members.set(owner, { ids: new Set(), known: false, reason, total: 0 })
       const state = this.#walkState(owner)
-      state.retryAfter = Date.now() + NATIVE_CATALOG_RETRY_MS
+      state.retryAfter = performance.now() + NATIVE_CATALOG_RETRY_MS
       if (deadline.aborted) {
         // Keep the stated lower bound, but let the in-flight build complete. A late result is
         // applied only while this is still the newest attempt for the same owner and provider.
@@ -690,7 +690,7 @@ class NativeRunningCounter {
     for (const row of children) ids.add(String(row.id))
     for (const member of this.#liveSubtree(owner, ids)) ids.add(member)
     const reason = diagnostic === undefined ? null : 'native-subagent-diagnostic-' + (diagnostic.reason ?? 'unknown')
-    state.retryAfter = reason !== null && RETRYABLE_NATIVE_CATALOG_REASONS.has(reason) ? Date.now() + NATIVE_CATALOG_RETRY_MS : 0
+    state.retryAfter = reason !== null && RETRYABLE_NATIVE_CATALOG_REASONS.has(reason) ? performance.now() + NATIVE_CATALOG_RETRY_MS : 0
     this.#members.set(owner, { ids, total: Math.max(ids.size, children.length), known: diagnostic === undefined, reason })
     for (const childId of ids) this.#rememberOwner(owner, childId)
     this.#bump(owner)
@@ -1147,7 +1147,7 @@ class NativeRunningCounter {
       // A read can request one background retry, never queue a second walk behind it.
       // Healthy reads do not reach this branch; merely passing time does nothing.
       const state = this.#walkState(owner)
-      if (!state.running && Date.now() >= state.retryAfter) this.#afterWalk(owner, () => this.#reconcile(owner))
+      if (!state.running && performance.now() >= state.retryAfter) this.#afterWalk(owner, () => this.#reconcile(owner))
     }
     const counted = this.#running(owner, live, membership)
     const running = counted.size, total = Math.max(membership.total, running)
@@ -2974,7 +2974,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       if (event.type !== 'user/message') return
       const message = event.data, attempt = noticeAttempts.get(message.id)
       const expected = pendingSnapshotAppends.get(session)
-      if (expected?.id === message.id && isOwnedSnapshot(message) && (expected === message
+      if (event.surfaceOp === 'append' && expected?.id === message.id && isOwnedSnapshot(message) && (expected === message
         || snapshotContent({ source: expected.source, content: expected.content }) === snapshotContent({ source: message.source, content: message.content }))) {
         // The event is already committed; an earlier observer may have changed
         // a source, so rechecking present authorization here would miscount it.
@@ -3097,13 +3097,15 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         // when native copies the decision, and when it iterates to append messages.
         return { ...decision, get messages() {
           const prepared = entries.filter(visible)
+          // Observe an exact native append even when an outer, lawful listener
+          // copies this array without using its iterator. This is not publication proof.
+          for (const message of prepared) if (owned.has(message) && immutableSnapshots.has(message) && !countedSnapshots.has(message)) {
+            pendingSnapshotAppends.set(session, message)
+          }
           Object.defineProperty(prepared, Symbol.iterator, { value: function* () {
             for (let index = 0; index < prepared.length; index++) {
               const message = prepared[index]!
               if (!visible(message)) continue
-              if (owned.has(message) && immutableSnapshots.has(message) && !countedSnapshots.has(message)) {
-                pendingSnapshotAppends.set(session, message)
-              }
               yield message
             }
           } })

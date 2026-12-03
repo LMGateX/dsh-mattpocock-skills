@@ -33,7 +33,13 @@ test('Host separates preparation, actual projection work and native committed ap
   assert.equal((await step(1)).kind, 'reject')
   await stopRejecting()
   assert.equal(f.root.session.deriveMessages().length, 0)
+  // A surrounding listener can copy the approved array without invoking its iterator.
+  const stopCopying = f.ctx.on('agent/pre-step', async (_input, next) => {
+    const decision = await next()
+    return decision.kind === 'enter' ? { ...decision, messages: decision.messages.slice() } : decision
+  }, { prepend: true })
   const accepted = await step(2)
+  await stopCopying()
   const [current] = owned(accepted)
   assert(current)
   const rewritten = ports.makeSnapshotMessage('fixture rewritten, not approved')

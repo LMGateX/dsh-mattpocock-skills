@@ -186,7 +186,9 @@ test('a rejected direct query preserves the running lower bound and never falls 
 
 
 test('a temporary catalog rejection recovers on one backed-off demand without a catalog event', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const elapsed = performance.now.bind(performance)
+  let shift = 0
+  t.mock.method(performance, 'now', () => elapsed() + shift)
   let calls = 0, walks = 0
   const retry = deferred()
   t.after(() => retry.resolve([direct('child')]))
@@ -204,7 +206,7 @@ test('a temporary catalog rejection recovers on one backed-off demand without a 
   await read(); await settle()
   assert.equal((await read()).reason, 'native-subagent-listing-rejected')
   assert.equal(calls, 1)
-  t.mock.timers.tick(120_000)
+  shift += 120_000
   await settle()
   assert.equal(calls, 1, 'elapsed time without demand does not retry')
   const lowerBounds = await Promise.all(Array.from({ length: 10 }, read))
@@ -216,7 +218,7 @@ test('a temporary catalog rejection recovers on one backed-off demand without a 
   const snapshot = await f.runtime.readSession(caller('root'), 'root', signal())
   assert.equal(snapshot.windows.S.countKnown, true)
   assert.equal(snapshot.windows.S.used, 1)
-  t.mock.timers.tick(120_000)
+  shift += 120_000
   await read(); await settle()
   assert.equal(calls, 2, 'healthy warm reads never repeat the native query')
   assert.equal(walks, 0)
@@ -224,7 +226,9 @@ test('a temporary catalog rejection recovers on one backed-off demand without a 
 })
 
 test('an in-flight demand retry rejects old rows and loses admission on disable', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const elapsed = performance.now.bind(performance)
+  let shift = 0
+  t.mock.method(performance, 'now', () => elapsed() + shift)
   const first = deferred(), next = deferred(), reenabled = deferred()
   let calls = 0, retrySignal
   t.after(() => { first.resolve([]); next.resolve([]); reenabled.resolve([]) })
@@ -239,7 +243,7 @@ test('an in-flight demand retry rejects old rows and loses admission on disable'
   const read = () => f.mounted.ports.nativeSubagentActivity('root', signal())
   await read()
   await waitFor(async () => (await read()).reason === 'native-subagent-listing-timeout')
-  t.mock.timers.tick(31_000)
+  shift += 31_000
   await read(); await settle()
   assert.equal(calls, 2)
   first.resolve([direct('child'), direct('not-current', 'external')]); await settle()
@@ -304,8 +308,9 @@ test('an older late direct result cannot replace a newer published diagnostic', 
   await f.runtime.readSession(caller('root'), 'root', signal())
   await waitFor(async () => (await f.mounted.ports.nativeSubagentActivity('root')).reason === 'native-subagent-listing-timeout')
   // Advance the retry clock only; AbortSignal.timeout keeps its real 1500ms budget.
-  const now = Date.now.bind(Date)
-  t.mock.method(Date, 'now', () => now() + 31_000)
+  const elapsed = performance.now.bind(performance), wall = Date.now.bind(Date)
+  t.mock.method(performance, 'now', () => elapsed() + 31_000)
+  t.mock.method(Date, 'now', () => wall() - 1_800_000) // a wall-clock rollback must not extend the pause
   f.ctx.emit('session/event', { id: 'root' }, { type: 'subagent/catalog', data: {} })
   await waitFor(async () => (await f.mounted.ports.nativeSubagentActivity('root')).reason === 'native-subagent-diagnostic-unsupported')
   assert.equal(calls, 2)
