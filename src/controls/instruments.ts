@@ -318,8 +318,8 @@ export class SessionInstruments {
     return freeze({...snapshot,capabilities:{...RECORD_CAPABILITIES,decisionRecommendationAdoption:this.decisionPolicy!==undefined},decisions:snapshot.decisions.map(row=>({...row,recommendationSupport:evaluateRecommendationSupport(row,policy,feature,now)}))}) as T
   }
 
-  private async refreshWriteContext(principal:string,sessionId:string,previous:{controls:SessionControlsView;access:InstrumentAccess},state:InstrumentState,command:InstrumentCommand):Promise<{controls:SessionControlsView;access:InstrumentAccess}> {
-    const fresh=await this.context(principal,sessionId,'write')
+  private async refreshWriteContext(principal:string,sessionId:string,previous:{controls:SessionControlsView;access:InstrumentAccess},state:InstrumentState,command:InstrumentCommand,signal?:AbortSignal):Promise<{controls:SessionControlsView;access:InstrumentAccess}> {
+    const fresh=await this.context(principal,sessionId,'write',signal)
     const a=previous.controls.instance,b=fresh.controls.instance
     if(a.instrumentInstanceId!==b.instrumentInstanceId||a.ownerSessionId!==b.ownerSessionId||a.controlWorkspaceId!==b.controlWorkspaceId) throw new ControlsError('association-conflict','owner instance changed during policy read')
     if(JSON.stringify(previous.access.author)!==JSON.stringify(fresh.access.author)) throw new ControlsError('access-denied','actual author changed during policy read')
@@ -388,18 +388,26 @@ export class SessionInstruments {
       scope: access.scope, summary: { countingScope: access.scope.kind === 'coordinator' ? 'instance' : 'assignment', pendingUserDecisionCount } })
   }
 
-  async apply(principal: string, sessionId: string, input: InstrumentCommand): Promise<InstrumentApplyResult> {
+  async apply(principal: string, sessionId: string, input: InstrumentCommand, signal?: AbortSignal,
+    commit: (write: () => Promise<boolean>) => Promise<boolean> = write => write()): Promise<InstrumentApplyResult> {
+    signal?.throwIfAborted()
     const command = parseInstrumentCommand(input) // detach before any awaited host access
+    const prepare = async <T>(work: Promise<T>): Promise<T> => {
+      try {const value=await work;signal?.throwIfAborted();return value}
+      catch(error){signal?.throwIfAborted();throw error}
+    }
     for (let attempt = 0; attempt < 32; attempt += 1) {
-      let context = await this.context(principal, sessionId, 'write')
-      const current = await this.load(context.controls.instance)
+      signal?.throwIfAborted()
+      let context = await prepare(this.context(principal, sessionId, 'write', signal))
+      const current = await prepare(this.load(context.controls.instance, signal))
       const state = projectInstrumentDocument(current)
       this.checkChange(state, command, context.access)
       const receipt=current.schemaVersion!==1 ? current.dedup.find(d=>d.operationId===command.operationId) : undefined
       if(receipt) {
         if(receipt.kind!=='command' || receipt.digest!==digest(command,context.access.author)) throw new ControlsError('operation-conflict','operationId already belongs to another author or payload')
         const policy=await this.policyState(context.controls.instance)
-        if(this.decisionPolicy) context=await this.refreshWriteContext(principal,sessionId,context,state,command)
+        signal?.throwIfAborted()
+        if(this.decisionPolicy) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
         const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{}),context.controls,policy)
         return this.applyResult(command,receipt.appliedRevision,true,snapshot,receipt.command?.decisionPolicy)
       }
@@ -407,7 +415,8 @@ export class SessionInstruments {
       if (prior) {
         if (JSON.stringify(prior.command) !== JSON.stringify(command) || JSON.stringify(prior.author) !== JSON.stringify(context.access.author)) throw new ControlsError('operation-conflict', 'operationId already belongs to another author or payload')
         const policy=await this.policyState(context.controls.instance)
-        if(this.decisionPolicy) context=await this.refreshWriteContext(principal,sessionId,context,state,command)
+        signal?.throwIfAborted()
+        if(this.decisionPolicy) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
         const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{}),context.controls,policy)
         return this.applyResult(command,prior.revision,true,snapshot,prior.decisionPolicy)
       }
@@ -416,7 +425,8 @@ export class SessionInstruments {
       this.checkFeature(context.controls, state, command)
       if(command.action==='adopt-decision-recommendation' && (!this.decisionPolicy||context.access.author.kind!=='agent')) throw new ControlsError('access-denied','recommendation adoption requires supported agent context')
       const policy=await this.policyState(context.controls.instance)
-      if(this.decisionPolicy && (command.action==='put-decision'||command.action==='adopt-decision-recommendation')) context=await this.refreshWriteContext(principal,sessionId,context,state,command)
+      signal?.throwIfAborted()
+      if(this.decisionPolicy && (command.action==='put-decision'||command.action==='adopt-decision-recommendation')) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
       this.checkFeature(context.controls,state,command)
       const finalTime=revision(this.now(),'recordedAt')
       let decisionPolicy:DecisionPolicyEventEffect|undefined
@@ -457,10 +467,13 @@ export class SessionInstruments {
           next={...next,events:[...next.events.slice(0,-1),{...last,recordedAt:authorizedAt,decisionPolicy}]}
         }
       }
-      if (await this.storage.compareAndSwap(current.instrumentInstanceId, current.revision, next)) {
+      signal?.throwIfAborted()
+      // Do not race an issued CAS against cancellation: its true result owns the receipt.
+      if (await commit(() => this.storage.compareAndSwap(current.instrumentInstanceId, current.revision, next))) {
         const snapshot=this.snapshot(parseInstrumentDocument(next),context.access,{})
         return this.applyResult(command,next.revision,false,this.supportSnapshot(snapshot,context.controls,policy),decisionPolicy)
       }
+      signal?.throwIfAborted()
     }
     throw new ControlsError('concurrent-update', 'instrument changed repeatedly; retry against the saved revision')
   }

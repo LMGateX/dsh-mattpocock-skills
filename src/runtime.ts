@@ -613,16 +613,30 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   /** Held T slots whose ticket already sits in a terminal status: the agent releases them, nothing else does. */
   function pendingReleaseFor(records:ConsumptionSnapshot['records'],windows:RuntimeSnapshot['windows']):readonly {readonly workflowId:string;readonly localTicketId:string;readonly generation:number;readonly label:string|null}[] {
     if(records===null||windows===null)return []
-    const terminal=new Map<string,ReadonlySet<string>>(),labels=new Map<string,string>()
-    for(const flow of records.workflows){const marks=new Set<string>();for(const axis of flow.value.axes)for(const status of axis.statuses){labels.set(flow.workflowId+'\u0000'+status.statusKey,status.label);if(status.terminal===true)marks.add(status.statusKey)}if(marks.size>0)terminal.set(flow.workflowId,marks)}
+    const terminal=new Map<string,Map<string,Map<string,string>>>()
+    for(const flow of records.workflows){
+      const axes=new Map<string,Map<string,string>>()
+      for(const axis of flow.value.axes){
+        const labels=new Map<string,string>()
+        for(const status of axis.statuses)if(status.terminal===true)labels.set(status.statusKey,status.label)
+        if(labels.size>0)axes.set(axis.axisKey,labels)
+      }
+      if(axes.size>0)terminal.set(flow.workflowId,axes)
+    }
     if(terminal.size===0)return []
     const rows:{workflowId:string;localTicketId:string;generation:number;label:string|null}[]=[]
     const byTicket=new Map(records.tickets.map(ticket=>[ticket.workflowId+'\u0000'+ticket.localTicketId,ticket]))
     for(const row of windows.tickets){
       if(!row.held)continue
-      const marks=terminal.get(row.workflowId);if(marks===undefined)continue
+      const axes=terminal.get(row.workflowId);if(axes===undefined)continue
       const ticket=byTicket.get(row.workflowId+'\u0000'+row.localTicketId);if(ticket===undefined)continue
-      for(const key of Object.values(ticket.value.statuses).flat())if(marks.has(String(key))){rows.push({workflowId:row.workflowId,localTicketId:row.localTicketId,generation:row.generation,label:labels.get(row.workflowId+'\u0000'+String(key))??null});break}
+      for(const [axisKey,keys] of Object.entries(ticket.value.statuses)){
+        const labels=axes.get(axisKey);if(labels===undefined)continue
+        const status=keys.find(key=>labels.has(key))
+        if(status===undefined)continue
+        rows.push({workflowId:row.workflowId,localTicketId:row.localTicketId,generation:row.generation,label:labels.get(status)??null})
+        break
+      }
     }
     return rows
   }
@@ -1969,9 +1983,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     })},
     async applyInstrument(caller,sessionId,command:InstrumentCommand,signal){
       const view=await identity(caller,sessionId,signal)
-      const result=await track(view.instance.instrumentInstanceId,async()=>{
-        signal.throwIfAborted();await check(caller,sessionId,signal)
-        const applied=await instruments.apply(caller.principalId,sessionId,command)
+      const instanceId=view.instance.instrumentInstanceId
+      const result=await queue.run(async()=>{
+        signal.throwIfAborted();await check(caller,sessionId,signal).catch(error=>{signal.throwIfAborted();throw error})
+        // Preparation, denial and a known replay have not issued a durable write.
+        // Register synchronously before the adapter call, but keep the whole effect on this FIFO.
+        const issueCommit=(write:()=>Promise<boolean>):Promise<boolean>=>{
+          const settle=stateWrite(instanceId)
+          let resolve!:(committed:boolean)=>void,reject!:(error:unknown)=>void
+          const issued=new Promise<boolean>((yes,no)=>{resolve=yes;reject=no}).finally(settle)
+          consumptionProgram.trackCommit(instanceId,issued.then(()=>undefined))
+          try{void write().then(resolve,reject)}catch(error){reject(error)}
+          return issued
+        }
+        const applied=await instruments.apply(caller.principalId,sessionId,command,signal,issueCommit)
         let notificationFailure:string|null=null
         const canNotify=async()=>await allowsView(view,sessionId)&&await allowsView(view,view.instance.ownerSessionId)
         if(command.action!=='set-decision-view'&&(caller.kind==='user'||sessionId!==view.instance.ownerSessionId)&&await canNotify()){
