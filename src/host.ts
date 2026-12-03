@@ -56,7 +56,7 @@ import { createDomainWindowStorage, parseWindowDocument, parseTicketWindowComman
 import type { NativeRunningDepth, NativeSubagentActivity, WindowStorage, TicketWindowCommand } from './controls/windows.js'
 import { createDomainResourceStorage, parseResourceDocument } from './controls/resources.js'
 import type { ResourceLifecycle, ResourceStorage } from './controls/resources.js'
-import { createDomainVersionedStorage } from './controls/versioned-storage.js'
+import { createDomainVersionedStorage, versionedStorageProof, versionedTableProof } from './controls/versioned-storage.js'
 import type { VersionedStorage } from './controls/versioned-storage.js'
 import { RECOMMENDATION_REMOTE_NAMESPACE, RECOMMENDATION_REMOTE_CONTRIBUTION, parseOwnerDecisionPolicySaveRequest, parseOwnerDecisionPolicySnapshot, parseOwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js'
 import type { OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySnapshot, OwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js'
@@ -1421,6 +1421,8 @@ export interface HostPorts {
   captureWindowStorage?(): CaptureSource<WindowStorage>
   /** @internal History catch-up only. A pending/failed open is not a pure read. */
   captureResourceStorage?(): CaptureSource<ResourceStorage>
+  /** @internal Previously opened, synchronous source-health and row-identity proof. */
+  consumptionStorageProof?(instanceId: string, coordinator: boolean): readonly (number | null | undefined)[]
   readonly authority: ControlsAuthority
   /** Resolve the trusted root policy without opening or creating an instrument instance. */
   readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>
@@ -2046,8 +2048,14 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // The multi-row instruments/windows domains validate every stored record on open. They are
     // not needed to mount: the first session read opens them, so startup pays only the
     // documents every mount actually needs (controls and supervision configuration).
+    let proveInstruments: ((key: string) => number | null | undefined) | undefined
+    let proveWindows: typeof proveInstruments
+    let proveResources: (() => number | null | undefined) | undefined
     let instrumentOpening: Promise<InstrumentStorage> | undefined
-    const openInstruments = () => instrumentOpening ??= open('instruments', parseInstrumentDocument).then(createDomainInstrumentStorage)
+    const openInstruments = () => instrumentOpening ??= open('instruments', parseInstrumentDocument).then(table => {
+      proveInstruments = key => versionedTableProof(table, key)
+      return createDomainInstrumentStorage(table)
+    })
     const instrumentStorage: InstrumentStorage = {
       async prepareRead() { await openInstruments() },
       read: async id => (await openInstruments()).read(id),
@@ -2055,14 +2063,20 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     }
     let windowOpening: Promise<WindowStorage> | undefined
     let windowOpened: WindowStorage | undefined
-    const openWindows = () => windowOpening ??= open('windows', parseWindowDocument).then(table => windowOpened = createDomainWindowStorage(table))
+    const openWindows = () => windowOpening ??= open('windows', parseWindowDocument).then(table => {
+      proveWindows = key => versionedTableProof(table, key)
+      return windowOpened = createDomainWindowStorage(table)
+    })
     const windowStorage: WindowStorage = {
       read: async id => (await openWindows()).read(id),
       compareAndSwap: async (id, expectedRevision, next) => (await openWindows()).compareAndSwap(id, expectedRevision, next),
     }
     let resourceOpening: Promise<ResourceStorage> | undefined
     let resourceOpened: ResourceStorage | undefined
-    const openResources = () => resourceOpening ??= open('resources', parseResourceDocument).then(table => resourceOpened = createDomainResourceStorage(table))
+    const openResources = () => resourceOpening ??= open('resources', parseResourceDocument).then(table => {
+      proveResources = () => versionedTableProof(table, 'resources')
+      return resourceOpened = createDomainResourceStorage(table)
+    })
     const resourceStorage: ResourceStorage = {
       read: async () => (await openResources()).read(),
       compareAndSwap: async (expectedRevision, next) => (await openResources()).compareAndSwap(expectedRevision, next),
@@ -2284,6 +2298,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       },
       captureWindowStorage: () => windowOpened === undefined ? { opening: openWindows() } : { opened: windowOpened },
       captureResourceStorage: () => resourceOpened === undefined ? { opening: openResources() } : { opened: resourceOpened },
+      consumptionStorageProof: (instance, coordinator) => [proveInstruments?.(instance), proveWindows?.(instance), versionedStorageProof(grants),
+        ...(coordinator ? [proveResources?.()] : [])],
       capabilities: freeze({ ...HOST_CAPABILITIES,
         get nativeInitialChildCwd(): HostCapabilities['nativeInitialChildCwd'] { return hasNativeInitialChildCwd(ctx) ? 'supported' : 'unsupported' },
         get allNativeWakeAdmission(): HostCapabilities['allNativeWakeAdmission'] { return nativeSubagentLister(ctx) === undefined ? 'unsupported' : 'supported' } }),

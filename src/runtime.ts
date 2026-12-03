@@ -1,13 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { isAbsolute, normalize } from 'node:path'
 import type { VersionedStorage } from './controls/versioned-storage.js'
+import { versionedStorageProof } from './controls/versioned-storage.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CaptureSource, HostEvent, HostPorts, RuntimeFacade, SupervisionFacts } from './host.js'
 import { WorkspaceControls } from './controls/index.js'
-import type { SessionControlsView } from './controls/index.js'
+import type { InstrumentInstance, SessionControlsView } from './controls/index.js'
 import { SessionInstruments } from './controls/instruments.js'
 import { OwnerDecisionPolicyStore, ownerDecisionPolicyTableName, parseOwnerDecisionPolicyDocument } from './controls/owner-decision-policy.js'
 import { evaluateOwnerDecisionPolicy, parseOwnerDecisionPolicySaveRequest } from './controls/recommendation-contract.js'
@@ -173,7 +174,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // Only model read methods may re-enter an active read permit. Mutation/capture queues stay unchanged.
   const modelReadContext=new AsyncLocalStorage<{open:boolean}>()
   const modelReadOrder=<T>(signal:AbortSignal,effect:()=>Promise<T>):Promise<T>=>modelReadContext.getStore()?.open===true?effect():queue.read(signal,effect)
-  const refresh=new RefreshGate(2_000), project=new RefreshGate(2_000)
+  const reconciliationMs=2_000, project=new RefreshGate(reconciliationMs), modelEpoch=new RefreshGate(0)
   // The polling path (client readSession) rebuilds the whole projection and appends another
   // history observation per call — measured 68 readSession/s and 40-50 captures/s on an
   // otherwise idle profile, with per-row JSON stringification as the top self frame. The
@@ -182,7 +183,21 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // still the current projection.
   type CurrentRuntimeSnapshot = Omit<RuntimeSnapshot,'records'> & { readonly records: InstrumentCurrentSnapshot | null }
   type RuntimeReadSnapshot = Omit<RuntimeSnapshot,'records'> & { readonly records: ConsumptionSnapshot['records'] }
-  const projectionCache=new Map<string,{readonly key:string;readonly liveToken:string;readonly dependencies:readonly string[];readonly value:RuntimeReadSnapshot}>()
+  interface LiveProjectionProof { readonly liveToken:string; readonly dependencies:readonly string[] }
+  type StorageProof = readonly (number|null|undefined)[]
+  interface CurrentProof extends LiveProjectionProof {
+    readonly key:string; readonly epoch:number; readonly sources:StorageProof; readonly history:number|null|undefined
+    readonly observedAt:number; readonly eventDriven:boolean
+  }
+  const sameSources=(a:StorageProof,b:StorageProof):boolean=>a.length===b.length&&a.every((proof,i)=>proof===b[i])
+  const changedKnownSources=(a:StorageProof,b:StorageProof):boolean=>a.some((proof,i)=>typeof proof==='number'&&proof!==b[i])
+  const projectionCache=new Map<string,LiveProjectionProof & {readonly key:string;readonly value:RuntimeReadSnapshot;readonly current?:CurrentProof}>()
+  const verifiedCurrentCuts=new WeakMap<ConsumptionSnapshot,CurrentProof>()
+  const preparedCuts=new Map<string,CurrentProof & {readonly failure?:true}>()
+  const attachCurrentCut=<T extends ConsumptionSnapshot>(value:T,cut:CurrentProof|undefined):T=>{
+    if(cut!==undefined)verifiedCurrentCuts.set(value,cut)
+    return value
+  }
   // Weak numeric identities never retain borrowed Agent/Session graphs in a cache entry.
   const liveIdentities=new WeakMap<object,number>()
   let nextLiveIdentity=0
@@ -254,7 +269,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       [...new Set([...related,...dependencies,...(reusable?[]:rows.keys())])].sort().map(sid=>[sid,rows.get(sid)?.token??null])])
     return {reusable,token}
   }
-  const touchState=(instanceId?:string):void=>{refresh.touch(instanceId);project.touch(instanceId)}
+  const touchState=(instanceId?:string):void=>{project.touch(instanceId);modelEpoch.touch(instanceId)}
+  const pendingState=new Map<string|undefined,number>()
+  const stateWriting=(instance:string):boolean=>pendingState.has(undefined)||pendingState.has(instance)
+  const stateWrite=(instance?:string, modelOnly=false):(()=>void)=>{
+    const touch=()=>modelOnly?modelEpoch.touch(instance):touchState(instance)
+    touch();pendingState.set(instance,(pendingState.get(instance)??0)+1)
+    return ()=>{
+      const count=pendingState.get(instance)!
+      if(count===1)pendingState.delete(instance);else pendingState.set(instance,count-1)
+      touch()
+    }
+  }
   const associationAdmission=new AsyncLocalStorage<{readonly sessionId:string;readonly signal?:AbortSignal}>()
   const controls=new WorkspaceControls({
     read:()=>ports.controlsStorage.read(),
@@ -286,6 +312,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const observations=createWorktreeObservations(owner=>{const store=observationStores.get(owner);if(!store)throw new ControlsError('invalid-state','worktree observation storage unopened');return store})
   const openObservations=async(view:SessionControlsView)=>{const owner=view.instance.ownerSessionId;if(!observationStores.has(owner))observationStores.set(owner,await ports.openUnitStorage('worktree_observations_'+createHash('sha256').update(view.instance.instrumentInstanceId).digest('hex').slice(0,40),parseWorktreeObservationsDocument));return observations}
   const historyStores=new Map<string,Promise<VersionedStorage<HistoryDocument>>>()
+  const openedHistoryStores=new WeakMap<Promise<VersionedStorage<HistoryDocument>>,VersionedStorage<HistoryDocument>>()
+  const historyProof=(instance:string)=>{
+    const opening=historyStores.get(instance)
+    return versionedStorageProof(opening===undefined?undefined:openedHistoryStores.get(opening))
+  }
+  const sourceProof=(instance:InstrumentInstance,permission:InstrumentScope):StorageProof=>{
+    const coordinator=permission.kind==='coordinator', key=instance.instrumentInstanceId, owner=instance.ownerSessionId
+    const shared=ports.consumptionStorageProof?.(key,coordinator)??[undefined]
+    // Runtime rows share one document. Its only writer advances the affected owners'
+    // epochs; the shared document's current health still has to be proved separately.
+    return [...shared,versionedStorageProof(storage,true),...(coordinator?[versionedStorageProof(worktreeStores.get(owner)),versionedStorageProof(observationStores.get(owner))]:[])]
+  }
   const historyFor=async(view:SessionControlsView)=>{
     const key=view.instance.instrumentInstanceId
     let store=historyStores.get(key)
@@ -298,7 +336,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       })
       store=opening;historyStores.set(key,store)
     }
-    return new SessionHistory(view.instance,await store)
+    const opened=await store
+    openedHistoryStores.set(store,opened)
+    return new SessionHistory(view.instance,opened)
   }
   const capturePreparedHistory=async(history:SessionHistory,view:SessionControlsView,observations:readonly HistoryObservationInput[],signal?:AbortSignal,losslessHostJson?:true)=>{
     const verifyPrepared=()=>requireCapturePolicy(view,signal)
@@ -497,19 +537,22 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(candidate===old)return old
       const next=parseRuntimeDocument({...candidate,revision:increment(old.revision)})
       if(eligible!==undefined&&!await eligible())return old
+      // Compute affected owners before the CAS, while change() still retains immutable
+      // unchanged rows by identity. Notification-only background writes may not be tracked
+      // by a tool, but a prepared body must never outlive such a relevant in-flight write.
+      const before=new Set([...old.assignments,...old.bindings,...old.notifications,...old.nativeExecutions])
+      const after=new Set([...candidate.assignments,...candidate.bindings,...candidate.notifications,...candidate.nativeExecutions])
+      const owners=new Set([...before,...after].filter(row=>!before.has(row)||!after.has(row)).map(row=>row.instrumentInstanceId))
+      const settle=[...owners].map(owner=>stateWrite(owner,true))
       let swapped:boolean
-      if(candidate.assignments!==old.assignments){
-        const before=new Set(old.assignments),after=new Set(candidate.assignments)
-        const affected=new Set([...before,...after].filter(row=>!before.has(row)||!after.has(row)).map(row=>row.instrumentInstanceId))
-        swapped=await writeSnapshotAuthority(affected,()=>storage.compareAndSwap(old.revision,next))
-      }else swapped=await storage.compareAndSwap(old.revision,next)
+      try{
+        if(candidate.assignments!==old.assignments){
+          const beforeAssignments=new Set(old.assignments),afterAssignments=new Set(candidate.assignments)
+          const affected=new Set([...beforeAssignments,...afterAssignments].filter(row=>!beforeAssignments.has(row)||!afterAssignments.has(row)).map(row=>row.instrumentInstanceId))
+          swapped=await writeSnapshotAuthority(affected,()=>storage.compareAndSwap(old.revision,next))
+        }else swapped=await storage.compareAndSwap(old.revision,next)
+      }finally{for(const finish of settle)finish()}
       if(swapped){
-        // change() retains immutable rows it did not alter. Diff row identity before parsing
-        // (which detaches all rows) so owner-local notifications/assignments do not dirty
-        // every other instance. Removed rows invalidate their former owner too.
-        const before=new Set([...old.assignments,...old.bindings,...old.notifications,...old.nativeExecutions])
-        const after=new Set([...candidate.assignments,...candidate.bindings,...candidate.notifications,...candidate.nativeExecutions])
-        const owners=new Set([...before,...after].filter(row=>!before.has(row)||!after.has(row)).map(row=>row.instrumentInstanceId))
         for(const owner of owners)touchState(owner)
         // Capture only affected owner facts, never rebuild other owners merely because this
         // shared storage document acquired a new revision.
@@ -963,12 +1006,15 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const token=sourceVersion(permission)
     if(value.records!==null&&sourceVersion(value.records.scope)!==token||value.windows!==null&&sourceVersion(value.windows.scope)!==token||permission.kind==='assigned'&&value.assignment!==undefined&&sourceVersion({kind:'assigned',...value.assignment})!==token)throw new ControlsError('revision-conflict','snapshot authorization cut changed')
   }
-  const validateProjection=async(caller:HostCaller,value:RuntimeReadSnapshot,permission:InstrumentScope,signal:AbortSignal):Promise<void>=>{
-    const current=(await modelIdentity(caller,value.sessionId,signal)).identity
+  const validateProjection=async(caller:HostCaller,value:RuntimeReadSnapshot,permission:InstrumentScope,signal:AbortSignal,currentOnly=false):Promise<void>=>{
+    const {identity:current,view}=await modelIdentity(caller,value.sessionId,signal)
     if(canonical(current.instance)!==canonical(value.instance)||sourceVersion(current.scope)!==sourceVersion(permission))throw new ControlsError('revision-conflict','snapshot identity or authorization changed')
+    if(currentOnly&&sourceVersion(view.policy)!==sourceVersion(value.policy))throw new ControlsError('revision-conflict','effective policy changed during model projection')
     if(sourceVersion(value.ownerDecisionPolicy)!==sourceVersion(await readOwnerPolicy((await modelIdentity(caller,value.sessionId,signal)).view,signal)))throw new ControlsError('revision-conflict','owner policy source or expiry bucket changed during projection')
     assertProjectionScope(value,permission)
   }
+  const currentProjectionKey=(view:SessionControlsView,permission:InstrumentScope,ownerPolicy:OwnerDecisionPolicyPublic):string=>
+    sourceVersion([view.instance,view.policy,permission,ownerPolicy])
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly?:false):Promise<RuntimeSnapshot>
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true,timing?:ConsumptionReadTiming):Promise<CurrentRuntimeSnapshot>
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false,timing?:ConsumptionReadTiming):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
@@ -981,12 +1027,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const projectionBase=caller.principalId+'|'+sessionId+'|'+(currentOnly?'current':'full')
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const liveCut=captureLiveCut(view.instance.ownerSessionId)
-    const projectionKey=sourceVersion(ownerDecisionPolicy)+'|'+projectionBase+'|'+view.documentRevision+'|'+savedPolicy.revision+'|'+sourceVersion(permission)
-    const epoch=project.epoch(view.instance.instrumentInstanceId)
+    const projectionKey=currentOnly?currentProjectionKey(view,permission,ownerDecisionPolicy)
+      :sourceVersion(ownerDecisionPolicy)+'|'+projectionBase+'|'+view.documentRevision+'|'+savedPolicy.revision+'|'+sourceVersion(permission)
+    const epoch=(currentOnly?modelEpoch:project).epoch(view.instance.instrumentInstanceId)
+    const sources=currentOnly?sourceProof(view.instance,permission):[]
     const projection=projectionCache.get(projectionBase)
-    if(projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)&&!project.shouldRefresh(projectionBase,view.instance.instrumentInstanceId)){
-      await validateProjection(caller,projection.value,permission,signal)
-      if(liveCut.token(projection.dependencies)!==captureLiveCut(view.instance.ownerSessionId).token(projection.dependencies)){if(attempt===0)continue;throw new ControlsError('revision-conflict','live projection sources changed during validation')}
+    const prior=projection?.current
+    const currentProofMatches=prior!==undefined&&epoch===prior.epoch&&!stateWriting(view.instance.instrumentInstanceId)&&!sources.includes(null)&&sameSources(sources,prior.sources)
+    if(projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)
+      &&(currentOnly?currentProofMatches&&(prior.eventDriven||performance.now()-prior.observedAt<reconciliationMs):!project.shouldRefresh(projectionBase,view.instance.instrumentInstanceId))){
+      await validateProjection(caller,projection.value,permission,signal,currentOnly)
+      if(liveCut.token(projection.dependencies)!==captureLiveCut(view.instance.ownerSessionId).token(projection.dependencies)
+        ||currentOnly&&(epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||stateWriting(view.instance.instrumentInstanceId)||!sameSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during validation')}
       return projection.value
     }
     if(currentOnly)try{ports.reportConsumptionActivity?.('projectionBuilds')}catch{/* Diagnostics never change the result. */}
@@ -1114,16 +1166,22 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     const value=freeze({sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),
       capabilities:Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null})),health})
-    await validateProjection(caller,value,permission,signal)
+    await validateProjection(caller,value,permission,signal,currentOnly)
     const dependencies=[...new Set([
       ...bindingRows.flatMap(row=>[row.value.parentSessionId,row.value.plannedChildSessionId,...(row.value.actualChildSessionId===null?[]:[row.value.actualChildSessionId])]),
       ...observationRows.map(row=>row.value.creatorSessionId),
       ...runtimeDocument.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId).flatMap(row=>[row.sessionId,row.parentSessionId]),
     ])].sort()
     const liveToken=liveCut.token(dependencies)
-    if(liveToken!==captureLiveCut(view.instance.ownerSessionId).token(dependencies)){if(attempt===0)continue;throw new ControlsError('revision-conflict','live projection sources changed during construction')}
-    project.record(projectionBase,epoch,view.instance.instrumentInstanceId)
-    projectionCache.delete(projectionBase);projectionCache.set(projectionBase,{key:projectionKey,liveToken,dependencies,value})
+    if(liveToken!==captureLiveCut(view.instance.ownerSessionId).token(dependencies)
+      ||currentOnly&&(epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||stateWriting(view.instance.instrumentInstanceId)||changedKnownSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during construction')}
+    signal.throwIfAborted()
+    const current:CurrentProof|undefined=currentOnly?{key:projectionKey,liveToken,dependencies,epoch,sources,history:undefined,observedAt:performance.now(),
+      eventDriven:liveCut.reusable&&sources.every(proof=>typeof proof==='number')&&resources.length===0&&windowView?.S.countKnown===true
+        &&ownerDecisionPolicy.status!=='unknown'&&!health.some(row=>['stale','unknown','unavailable','error','failed'].includes(row.status))}:undefined
+    attachCurrentCut(value,current)
+    if(!currentOnly)project.record(projectionBase,epoch,view.instance.instrumentInstanceId)
+    projectionCache.delete(projectionBase);projectionCache.set(projectionBase,{key:projectionKey,liveToken,dependencies,value,...(current===undefined?{}:{current})})
     while(projectionCache.size>64)projectionCache.delete(projectionCache.keys().next().value as string)
     return value
     }
@@ -1133,12 +1191,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const raw=await snapshot(caller,caller.sessionId!,signal,true,timing)
     timing.finishProjection()
     const view=await identity(caller,caller.sessionId!,signal,false)
+    const cut=verifiedCurrentCuts.get(raw),instanceId=view.instance.instrumentInstanceId
+    const withCut=<T extends ConsumptionSnapshot>(value:T,history?:number|null):T=>attachCurrentCut(value,
+      cut===undefined?undefined:{...cut,history,eventDriven:cut.eventDriven&&typeof history==='number'})
     // Remote snapshots retain their original diagnostics; automatic model context does not forward them.
     const current={...raw,health:raw.health.map(row=>row.status==='unknown'&&PLUGIN_HEALTH_SCOPES.has(row.scope)?{...row,reason:row.scope+'-unavailable'}:row)}
     const records=current.records
-    if(!records||current.health.some(row=>row.scope==='history'&&row.status==='unknown'))return current
+    if(!records||current.health.some(row=>row.scope==='history'&&row.status==='unknown'))return withCut(current)
     try{
-      const rows=await (await historyFor(view)).activeContext(),included=new Set(rows.map(row=>JSON.stringify([row.kind,row.recordId])))
+      const history=await historyFor(view),proof=historyProof(instanceId)
+      const rows=await history.activeContext(),included=new Set(rows.map(row=>JSON.stringify([row.kind,row.recordId])))
+      if(proof!==historyProof(instanceId))throw new ControlsError('revision-conflict','active-context source changed during read')
       const decisions=records.decisions.filter(row=>row.value.pending===true||row.value.awaitingImplementation===true)
       // Context exclusions never swallow the identity of a held T or an active obligation.
       const required=new Set([...(current.windows?.tickets.filter(row=>row.held).map(row=>JSON.stringify([row.workflowId,row.localTicketId]))??[]),...decisions.flatMap(row=>(row.value.ticketIds??[]).map(ticket=>JSON.stringify([row.workflowId,ticket])))])
@@ -1148,8 +1211,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const taskReferences=records.taskReferences.filter(row=>required.has(JSON.stringify([row.workflowId,row.localTicketId]))||included.has(JSON.stringify(['task-reference',JSON.stringify([row.workflowId,row.localTicketId])])) )
       const contextConclusions=records.decisions.filter(row=>row.value.pending!==true&&row.value.awaitingImplementation!==true&&(row.value.result!=null||row.policySelection!==undefined)&&included.has(JSON.stringify(['decision',JSON.stringify([row.workflowId,row.decisionId])]))).map(row=>({decisionId:row.decisionId,workflowId:row.workflowId,result:row.value.result??null,references:row.provenance.references,...(row.value.ticketIds===undefined?{}:{ticketIds:row.value.ticketIds}),...(row.policySelection===undefined?{}:{policySelection:row.policySelection}),sourceRevision:row.revision,source:{kind:'authored',domain:'instruments',author:row.provenance.author,recordedAt:row.provenance.recordedAt}}))
       const statusCounts=records.summary.statusCounts.filter(row=>workflows.some(w=>w.workflowId===row.workflowId)).map(row=>{const active=tickets.filter(ticket=>ticket.workflowId===row.workflowId);return {...row,unreported:active.filter(ticket=>(ticket.value.statuses[row.axisKey]??[]).length===0).length,statuses:row.statuses.map(status=>({...status,count:active.filter(ticket=>ticket.value.statuses[row.axisKey]?.includes(status.statusKey)).length}))}})
-      return {...current,records:{...records,workflows,tickets,taskReferences,decisions,summary:{...records.summary,totalTickets:tickets.length,totalTaskReferences:taskReferences.length,statusCounts}},contextConclusions}
-    }catch(error){signal.throwIfAborted();return {...current,health:[...current.health,{scope:'active-context',status:'unknown',reason:modelDiagnosticCode(error,'active-context-unavailable')}]}}
+      return withCut({...current,records:{...records,workflows,tickets,taskReferences,decisions,summary:{...records.summary,totalTickets:tickets.length,totalTaskReferences:taskReferences.length,statusCounts}},contextConclusions},proof)
+    }catch(error){signal.throwIfAborted();return withCut({...current,health:[...current.health,{scope:'active-context',status:'unknown',reason:modelDiagnosticCode(error,'active-context-unavailable')}]})}
   }
   const consumption=new InstrumentConsumption({...(options.consumptionTimeoutMs===undefined?{}:{timeoutMs:options.consumptionTimeoutMs}),
     onTiming:sample=>ports.reportConsumptionTiming?.(sample),
@@ -1161,16 +1224,16 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       assertProjectionScope(value,current.scope)
       const readScopes=current.scope.kind==='coordinator'?new Set(['records','windows','resources','worktree-bindings','active-context']):new Set(['records','active-context'])
       if(value.health.some(row=>row.status==='unknown'&&readScopes.has(row.scope)))throw new Error('current instrument sources could not be read')
-      return {...value,authorizationScope:current.scope}
+      return attachCurrentCut({...value,authorizationScope:current.scope},verifiedCurrentCuts.get(value))
     }})
   // Resource rejections in the tracked paths are raised before any write (unknown or foreign
   // resource, unsupported legacy action), so they settle like other pre-commit rejections.
   const preCommit=(error:unknown):boolean=>isPreCommitRejection(error)||error instanceof ResourceError||error instanceof LocalHandleReadUnavailable
   const track=<T>(instanceId:string,effect:()=>Promise<T>):Promise<T>=>{
-    touchState(instanceId)
+    const settle=stateWrite(instanceId)
     // Also invalidate after settlement: an earlier read may still be resolving identity
     // when this effect is queued and must not stamp the pre-commit state as fresh.
-    const commit=queue.run(async()=>{try{return await effect()}finally{touchState(instanceId)}})
+    const commit=queue.run(async()=>{try{return await effect()}finally{settle()}})
     // The frontier guards reads against acknowledged-but-unpersisted writes. A command that
     // was rejected before its durable write claims nothing, so it must not degrade the next
     // snapshot to unknown durability. Real write outcomes stay unknown.
@@ -1568,13 +1631,15 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const baselines=new Map<string,SnapshotPresentation>()
   // A publication slot belongs to an exact Agent/Session and a monotonically admitted position.
   let stepSerial=0
-  interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number } }
+  interface CandidateProof { readonly cut:CurrentProof; readonly instance:InstrumentInstance; readonly permission:InstrumentScope; readonly ownerPolicy:OwnerDecisionPolicyPublic }
+  interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number; readonly freshness?:CandidateProof } }
   const snapshotSteps=new WeakMap<Agent,SnapshotStep>()
   const sameSnapshot=(a:UserMessage,b:UserMessage):boolean=>a===b||a.id===b.id&&canonical({source:a.source,content:a.content})===canonical({source:b.source,content:b.content})
   const discardSessionPresentation=(sessionId:string):void=>{
     const suffix=','+JSON.stringify(sessionId)+']'
     for(const key of baselines.keys())if(key.endsWith(suffix))baselines.delete(key)
     for(const [key,entry]of projectionCache)if(entry.value.sessionId===sessionId)projectionCache.delete(key)
+    for(const key of preparedCuts.keys())if(key.endsWith(suffix))preparedCuts.delete(key)
   }
   const failureReason=(error:unknown):string=>error instanceof ControlsError?error.code:error instanceof ResourceError?error.code:'internal-error'
   const prepare=async(caller:HostCaller,stepKey:string,signal:AbortSignal,acceptedMessages:readonly UserMessage[]=[])=>{
@@ -1605,10 +1670,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         ||!isCollaborating(cut.policy)||!isCollaborating(view.policy))return null
       rememberView(sessionId,view);return view
     }
-    const install=(text:string,baselineKey:string,instanceId?:string):readonly UserMessage[]=>{
+    const install=(text:string,baselineKey:string,instanceId?:string,freshness?:CandidateProof):readonly UserMessage[]=>{
       signal.throwIfAborted()
       if(!stillCurrent())return []
-      const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId)};step.published=true}
+      const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId),...(freshness===undefined?{}:{freshness})};step.published=true}
       const prior=baselines.get(identityKey)
       const presentation:SnapshotPresentation=prior?.agent===agent&&prior.session===session?prior:{agent,session}
       if(prior!==undefined&&prior!==presentation)baselines.delete(identityKey)
@@ -1669,13 +1734,22 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const key=consumptionIdentity(caller,view,permission,ownerDecisionPolicy)
     const instanceId=view.instance.instrumentInstanceId
-    const refreshKey=JSON.stringify([caller.principalId,sessionId,view.documentRevision,savedPolicy.revision,key.scopeFingerprint,key.sourceToken])
-    const refreshEpoch=refresh.epoch(instanceId)
-    const held=!historyFailures.has(instanceId)&&!refresh.shouldRefresh(refreshKey,instanceId)?consumption.prepared(key):null
+    const projectionKey=currentProjectionKey(view,permission,ownerDecisionPolicy)
+    const prepareEpoch=modelEpoch.epoch(instanceId)
+    const initialLive=captureLiveCut(view.instance.ownerSessionId)
+    const priorCut=preparedCuts.get(identityKey)
+    const initialSources=sourceProof(view.instance,permission),initialHistory=historyProof(instanceId)
+    const held=priorCut!==undefined&&priorCut.key===projectionKey&&priorCut.epoch===prepareEpoch&&!stateWriting(instanceId)&&!historyFailures.has(instanceId)
+      &&(priorCut.failure===true||!initialSources.includes(null)&&initialHistory!==null)
+      &&sameSources(priorCut.sources,initialSources)&&initialHistory===priorCut.history
+      &&priorCut.liveToken===initialLive.token(priorCut.dependencies)
+      &&(priorCut.eventDriven||performance.now()-priorCut.observedAt<reconciliationMs)?consumption.prepared(key):null
+    if(held===null)preparedCuts.delete(identityKey)
     if(held!==null){try{ports.reportConsumptionTiming?.({mode:'prepared-cache',outcome:held.fresh?'current':'degraded'})}catch{/* Reporting cannot fence publication. */}}
     const result=held===null?await consumption.readForConsumption(key,signal):null
     if(result?.reason==='superseded-read'||!stillCurrent())return []
     const failed=result===null?held!.failed:result.snapshot===undefined
+    const cut=failed?undefined:held!==null?priorCut:result?.snapshot===undefined?undefined:verifiedCurrentCuts.get(result.snapshot)
     const text=result===null?held!.text:result.text??consumption.cachedText(key)
     const publish=async():Promise<readonly UserMessage[]>=>{
       if(!stillCurrent()||authorityWriting(instanceId))return []
@@ -1691,11 +1765,27 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(authorityWriting(instanceId)||epoch!==snapshotAuthority.epoch(instanceId)||!stillCurrent()
         ||current.view.policy.configurationRevision!==view.policy.configurationRevision
         ||canonical(current.view.instance)!==canonical(view.instance)||sourceVersion(current.identity.scope)!==key.scopeFingerprint)return []
-      // A cache hit is not a refresh: continual steps cannot slide the retry deadline.
-      if(result!==null)refresh.record(refreshKey,refreshEpoch,instanceId)
+      if(!failed&&currentProjectionKey(current.view,current.identity.scope,ownerDecisionPolicy)!==projectionKey)return []
+      const latestLive=captureLiveCut(view.instance.ownerSessionId),latestEpoch=modelEpoch.epoch(instanceId)
+      const latestSources=sourceProof(view.instance,permission),latestHistory=historyProof(instanceId)
+      if(cut!==undefined&&(cut.key!==projectionKey||cut.liveToken!==latestLive.token(cut.dependencies)||stateWriting(instanceId)||cut.eventDriven&&historyFailures.has(instanceId)
+        ||cut.epoch!==latestEpoch||changedKnownSources(cut.sources,latestSources)
+        ||typeof cut.history==='number'&&cut.history!==latestHistory))return []
+      // A cache hit is not a refresh. Fallback uses the instant the body was actually
+      // observed, even if a different request reused the inner cache before publication.
+      if(result!==null){
+        preparedCuts.delete(identityKey)
+        if(cut!==undefined)preparedCuts.set(identityKey,cut)
+        else if(failed&&prepareEpoch===latestEpoch&&sameSources(initialSources,latestSources)&&initialHistory===latestHistory){
+          const dependencies=priorCut?.dependencies??[],liveToken=initialLive.token(dependencies)
+          if(liveToken===latestLive.token(dependencies))preparedCuts.set(identityKey,{key:projectionKey,epoch:prepareEpoch,
+            sources:initialSources,history:initialHistory,liveToken,dependencies,observedAt:performance.now(),eventDriven:false,failure:true})
+        }
+        while(preparedCuts.size>64)preparedCuts.delete(preparedCuts.keys().next().value as string)
+      }
       if(text===null)return []
       const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,key.scopeFingerprint])
-      try{return install(text,baselineKey,instanceId)}catch(error){signal.throwIfAborted()
+      try{return install(text,baselineKey,instanceId,cut===undefined?undefined:{cut,instance:view.instance,permission,ownerPolicy:ownerDecisionPolicy})}catch(error){signal.throwIfAborted()
         return install('Instrument snapshot exceeds its representation boundary. Current detail is unknown here, not zero or release proof. Accepted business input is retained; use instrument tools for detail.',baselineKey,instanceId)
       }
     }
@@ -1704,7 +1794,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     catch(error){signal.throwIfAborted();return owner?deliverOwnerFailure(error):[]}
   }
   const facade:RuntimeFacade={
-    async serializePolicyPermission(effect){touchState();return queue.run(async()=>{try{return await effect()}finally{touchState()}})},
+    async serializePolicyPermission(effect){const settle=stateWrite();return queue.run(async()=>{try{return await effect()}finally{settle()}})},
     async readPolicy(caller,signal){await check(caller,caller.kind==='agent'?caller.sessionId??undefined:undefined,signal);return controls.readPolicy(caller.principalId)},
     async savePolicy(caller,intent:PolicyIntent,expectedRevision,signal){
       await check(caller,undefined,signal)
@@ -1977,8 +2067,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     async preStep(caller,signal,acceptedMessages,stepKey){return prepare(caller,stepKey??('serial:'+(++stepSerial)),signal,acceptedMessages)},
     snapshotAdmissible(agent,stepKey,message){
       const step=snapshotSteps.get(agent),approved=step?.approved
-      return !closing&&step?.session===agent.session&&step.key===stepKey&&ports.liveAgent(agent.id)===agent
-        &&approved!==undefined&&!authorityWriting(approved.instanceId)&&approved.epoch===snapshotAuthority.epoch(approved.instanceId)&&sameSnapshot(message,approved.message)
+      if(closing||step?.session!==agent.session||step.key!==stepKey||ports.liveAgent(agent.id)!==agent
+        ||approved===undefined||authorityWriting(approved.instanceId)||approved.epoch!==snapshotAuthority.epoch(approved.instanceId)||!sameSnapshot(message,approved.message))return false
+      // Outer native middleware can await after prepare. Re-prove only a body candidate
+      // at the actual native iterator; short fact-free diagnostics need the authority fence only.
+      const proof=approved.freshness
+      if(proof===undefined)return true
+      const {cut,instance,permission,ownerPolicy}=proof,key=instance.instrumentInstanceId
+      if(ownerPolicy.expiresAt!==null&&(ownerPolicy.status==='active'&&now()>=ownerPolicy.expiresAt||ownerPolicy.status==='expired'&&now()<ownerPolicy.expiresAt))return false
+      try{return !stateWriting(key)&&cut.epoch===modelEpoch.epoch(key)&&(!cut.eventDriven||!historyFailures.has(key))
+        &&(cut.eventDriven||performance.now()-cut.observedAt<reconciliationMs)
+        &&!changedKnownSources(cut.sources,sourceProof(instance,permission))
+        &&(typeof cut.history!=='number'||cut.history===historyProof(key))
+        &&cut.liveToken===captureLiveCut(instance.ownerSessionId).token(cut.dependencies)
+      }catch{return false}
     },
     async postExecute(caller,exec,result,stepKey){await recordWorktreeObservation(caller,exec,result,stepKey)},
     context(caller){return caller.sessionId!==null&&cachedSessions.has(caller.sessionId)?'Collaboration instruments: use mattpocock_record for current records, mattpocock_history for scoped history, mattpocock_worktree for recorded bindings. Re-read with mattpocock_record when the injected snapshot is missing or stale.':''},

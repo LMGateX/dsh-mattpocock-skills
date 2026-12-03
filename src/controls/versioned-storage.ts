@@ -80,15 +80,42 @@ interface CachedAdapter {
 interface TableContext {
   tail: Promise<void>
   uncertain: boolean
+  readonly pending: Map<string, number>
   readonly adapters: Map<string, CachedAdapter>
 }
 // Identity is the actual handle, not its generic document type or record key.
 // Single-file backends can leave ALL rows uncertain after one rejected write.
 const tables = new WeakMap<object, TableContext>()
+const adapterProofs = new WeakMap<object, (healthOnly: boolean) => number | null | undefined>()
+const rowProofs = new WeakMap<object, number>()
+let nextRowProof = 0
 class CasConflict extends Error {}
 
 function assertReadable(context: TableContext): void {
   if (context.uncertain) throw new ControlsError('storage-uncertain', 'storage write outcome requires closing and reopening the domain')
+}
+
+/** Internal, synchronous lookup on an already-open, plugin-owned table. Undefined
+ * means no proof capability; null means currently unprovable/unsafe. Never opens
+ * a source, awaits a write, parses a body, or clears either storage failure latch. */
+export function versionedTableProof(table: Pick<VersionedTable<VersionedDocument>, 'get'>, key: string, healthOnly = false): number | null | undefined {
+  const context = tables.get(table)
+  if (context === undefined) return undefined
+  if (context.uncertain || !healthOnly && context.pending.has(key)) return null
+  try {
+    const row = table.get(key)
+    if (row === undefined || healthOnly) return 0
+    // This helper is used only on mounted, plugin-owned tables whose schemas already
+    // deeply validate and detach rows. A top-level frozen foreign object is not that proof.
+    if (row === null || typeof row !== 'object' || !Object.isFrozen(row)) return null
+    let proof = rowProofs.get(row)
+    if (proof === undefined) { proof = ++nextRowProof; rowProofs.set(row, proof) }
+    return proof
+  } catch { return null }
+}
+
+export function versionedStorageProof(storage: object | undefined, healthOnly = false): number | null | undefined {
+  return storage === undefined ? undefined : adapterProofs.get(storage)?.(healthOnly)
 }
 
 /** Same handle/key/parser returns the same adapter. The table-wide chain also
@@ -101,7 +128,7 @@ export function createDomainVersionedStorage<T extends VersionedDocument>(
   id(key, 'storage record key')
   let context = tables.get(table)
   if (!context) {
-    context = { tail: Promise.resolve(), uncertain: false, adapters: new Map() }
+    context = { tail: Promise.resolve(), uncertain: false, pending: new Map(), adapters: new Map() }
     tables.set(table, context)
   }
   const existing = context.adapters.get(key)
@@ -130,6 +157,7 @@ export function createDomainVersionedStorage<T extends VersionedDocument>(
     compareAndSwap(expectedRevision, next) {
       assertReadable(shared)
       const parsed = candidate(parse, expectedRevision, next)
+      shared.pending.set(key, (shared.pending.get(key) ?? 0) + 1)
       const result = shared.tail.then(async () => {
         assertReadable(shared)
         try {
@@ -152,11 +180,15 @@ export function createDomainVersionedStorage<T extends VersionedDocument>(
           shared.uncertain = true
           throw error
         }
+      }).finally(() => {
+        const pending = shared.pending.get(key)!
+        if (pending === 1) shared.pending.delete(key); else shared.pending.set(key, pending - 1)
       })
       shared.tail = result.then(() => undefined, () => undefined)
       return result
     },
   }
+  adapterProofs.set(storage, healthOnly => versionedTableProof(table, key, healthOnly))
   shared.adapters.set(key, { parse, storage })
   return storage
 }
