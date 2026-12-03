@@ -298,14 +298,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const touchState=(instanceId?:string):void=>{project.touch(instanceId);modelEpoch.touch(instanceId)}
   const pendingState=new Map<string|undefined,number>()
   const stateWriting=(instance:string):boolean=>pendingState.has(undefined)||pendingState.has(instance)
-  const stateWrite=(instance?:string, modelOnly=false):(()=>void)=>{
-    const touch=()=>modelOnly?modelEpoch.touch(instance):touchState(instance)
-    touch();pendingState.set(instance,(pendingState.get(instance)??0)+1)
+  const holdState=(instance?:string):(()=>void)=>{
+    pendingState.set(instance,(pendingState.get(instance)??0)+1)
     return ()=>{
       const count=pendingState.get(instance)!
       if(count===1)pendingState.delete(instance);else pendingState.set(instance,count-1)
-      touch()
     }
+  }
+  const stateWrite=(instance?:string, modelOnly=false):(()=>void)=>{
+    const touch=()=>modelOnly?modelEpoch.touch(instance):touchState(instance)
+    const release=holdState(instance)
+    touch()
+    return ()=>{release();touch()}
   }
   const associationAdmission=new AsyncLocalStorage<{readonly sessionId:string;readonly signal?:AbortSignal}>()
   const controls=new WorkspaceControls({
@@ -1972,10 +1976,15 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const facade:RuntimeFacade={
     async serializePolicyPermission(effect,options){
-      if(options?.explicitWrite===true)return queue.run(()=>effect(async write=>{
-        const settle=stateWrite()
-        try{return await writeSnapshotAuthority(new Set([undefined]),write)}finally{settle()}
-      }))
+      if(options?.explicitWrite===true){
+        // A queued permission command may write until its recheck proves otherwise.
+        // Fence readers while pending without dirtying their verified epoch on a no-op.
+        const release=holdState()
+        return queue.run(async()=>{try{return await effect(async write=>{
+          const settle=stateWrite()
+          try{return await writeSnapshotAuthority(new Set([undefined]),write)}finally{settle()}
+        })}finally{release()}})
+      }
       const settle=stateWrite()
       return queue.run(async()=>{try{return await effect()}finally{settle()}})
     },

@@ -25,7 +25,11 @@ for (const [name, readStorage] of Object.entries(readers)) test(`a mounted ${nam
     return open(descriptor)
   }
   const read = () => readStorage(f.mounted.ports)
-  await assert.rejects(read(), error => error === failure)
+  assert.deepEqual(await Promise.allSettled([read(), read()]), [
+    { status: 'rejected', reason: failure },
+    { status: 'rejected', reason: failure },
+  ])
+  assert.equal(attempts, 1)
   const first = read(), second = read()
   try {
     const result = await Promise.race([entered.promise.then(() => 'entered'), first.then(() => 'resolved', () => 'rejected')])
