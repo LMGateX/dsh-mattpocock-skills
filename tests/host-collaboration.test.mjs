@@ -402,6 +402,7 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
     import('../src/runtime.ts'), load('@deepseek-ai/dsh-tool-registry-ptc'),
   ])
   const ctx = new sdk.Context(), requests = [], admissions = [], postResults = [], typedValues = []
+  let recordFailure
   const tree = { created: true, path: '/fixture-tree-from-program', branch: 'program-tree', baseCommit: 'a'.repeat(40), repositoryRoot: '/fixture' }
   const outerId = 'snapshot-fixture-program'
   const owned = messages => messages.filter(message => message.source?.kind === 'mattpocock-controls')
@@ -420,8 +421,12 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
     language: 'typescript', programFormat: 'function-body',
     resolve: request => ({ ...request, timeoutMs: 60000 }),
     async run({ bindings }) {
-      const { read_fixture, check_fixture, enter_worktree } = bindings[0].functions
+      const { read_fixture, check_fixture, enter_worktree, mattpocock_record } = bindings[0].functions
       typedValues.push(await read_fixture({}), await check_fixture({}), await enter_worktree({}))
+      try {
+        await mattpocock_record({ request: { action: 'read', query: { kind: 'policy.detail' } } })
+      } catch (error) { recordFailure = error.message }
+      typedValues.push(await mattpocock_record({ request: { action: 'read' } }))
       return { output: [] }
     },
     async release() {},
@@ -485,8 +490,11 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
   assert.deepEqual(typedValues.slice(0, 2), ['Native result for read_fixture', 'Native result for check_fixture'])
   assert.deepEqual(typedValues[2].value, tree)
   assert.equal(typedValues[2].text, 'Native worktree creation receipt')
-  assert.deepEqual(postResults.map(post => post.name), [...peerMessages.keys()])
-  for (const { name, decision, result, rootCallId } of postResults) {
+  assert.match(recordFailure ?? '', /request[.]query[.]kind.*policy[.]detail.*locator/i, 'the PTC binding rejects with the model-usable repair')
+  assert.equal(typedValues[3].value.scope.kind, 'coordinator')
+  const nonRecordPosts = postResults.filter(post => post.name !== 'mattpocock_record')
+  assert.deepEqual(nonRecordPosts.map(post => post.name), [...peerMessages.keys()])
+  for (const { name, decision, result, rootCallId } of nonRecordPosts) {
     assert.equal(rootCallId, outerId)
     assert.equal(result.isError, false)
     assert.deepEqual(decision.additionalContexts, [peerMessages.get(name)], `${name} post-execute adds no owned contexts`)
@@ -511,9 +519,13 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
   }
   const outerResult = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === outerId)
   assert(outerResult, 'the native log records the outer result')
+  assert.equal(outerResult.data.message.isError, false, 'the program can catch the failed read and continue')
   const dispatches = events.filter(event => event.type === 'tool/ptc-dispatch')
-  assert(dispatches.every(event => event.data.isError === false))
-  assert.deepEqual(dispatches.map(event => event.data.name), ['read_fixture', 'check_fixture', 'enter_worktree'])
+  assert.deepEqual(dispatches.map(event => [event.data.name, event.data.isError]), [
+    ['read_fixture', false], ['check_fixture', false], ['enter_worktree', false],
+    ['mattpocock_record', true], ['mattpocock_record', false],
+  ])
+  assert(dispatches.every(event => event.data.rootCallId === outerId))
   const caller = { kind: 'agent', principalId: `agent:${agent.id}`, sessionId: agent.id }
   const observations = (await runtime.readSession(caller, agent.id, signal())).worktreeObservations
   assert.deepEqual(observations.map(row => [row.value.path, row.value.rootCallId, row.source]), [[tree.path, outerId, 'program']])
