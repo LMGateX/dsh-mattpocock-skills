@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
-import type { CaptureSource, ConsumptionStorage, HostEvent, HostPorts, RuntimeFacade, SupervisionFacts } from './host.js'
+import type { CaptureSource, ConsumptionStorage, HostEvent, HostPorts, NativeSubagentStop, RuntimeFacade, SupervisionFacts } from './host.js'
 import { WorkspaceControls } from './controls/index.js'
 import type { InstrumentInstance, SessionControlsView } from './controls/index.js'
 import { SessionInstruments } from './controls/instruments.js'
@@ -120,8 +120,10 @@ interface Dispatch {
 }
 const NATIVE_TOOLS = new Set(['subagent','subagent_fork','send_message'])
 const PLUGIN_HEALTH_SCOPES = new Set(['records','windows','resources','worktree-bindings','worktree-observations','native-executions','notifications','history'])
+type RuntimeStop = NonNullable<RuntimeSnapshot['nativeStops']>[number]
+type OutcomeView = Omit<RuntimeStop,'lane'> & Partial<Pick<RuntimeStop,'lane'>>
 /** An error observation names the native event, not the provider's arbitrary code/message. */
-function modelNativeStop<T extends NonNullable<RuntimeSnapshot['nativeStops']>[number]>(stop:T):T {
+function modelNativeStop<T extends Pick<OutcomeView,'outcome'|'observed'>>(stop:T):T {
   if(stop.outcome!=='error')return stop
   const observed=stop.observed.startsWith('turn/end:')?'turn/end: error':stop.observed.startsWith('subagent/end:')?'subagent/end: error':'error'
   const safe=modelBackendDiagnostic(stop)
@@ -702,7 +704,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
  * Mechanical outcome text for the main-agent health row. 'unobservable' states the absence of a
  * readable turn/end (with its evidence pointer) and is never rendered as a cause.
  */
-  const nativeOutcomeText=(stop:NonNullable<RuntimeSnapshot['nativeStops']>[number]):string=>{
+  const nativeOutcomeText=(stop:Pick<OutcomeView,'sessionId'|'turn'|'outcome'|'diagnostic'|'evidence'|'cancelCause'|'lane'>):string=>{
     const where='session '+stop.sessionId+(stop.turn===null?'':' turn '+stop.turn)
     const outcome=stop.outcome==='unobservable'
       ?'outcome unobservable (no readable turn/end'+(stop.evidence!==null&&stop.evidence.seq!==null?'; last observed seq '+stop.evidence.seq:'')+')'
@@ -710,7 +712,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       :stop.outcome==='interrupted'?'turn never ended normally (crash or forced stop)'
       :stop.outcome==='aborted'?'turn cancelled'+(stop.cancelCause===null?' (cancel cause unobservable)':' by '+stop.cancelCause)
       :'ended with '+stop.outcome
-    const lane=stop.lane===null||stop.lane.workflowId===null&&stop.lane.localTicketId===null?'':' (lane '+String(stop.lane.workflowId??'ticketless')+(stop.lane.localTicketId===null?'':'/'+stop.lane.localTicketId)+')'
+    const lane=stop.lane==null||stop.lane.workflowId===null&&stop.lane.localTicketId===null?'':' (lane '+String(stop.lane.workflowId??'ticketless')+(stop.lane.localTicketId===null?'':'/'+stop.lane.localTicketId)+')'
     return where+' '+outcome+lane
   }
 /** Absent and explicit null both mean "no ticket"; a present value must still be a real id. */
@@ -998,30 +1000,44 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const add=(kind:RecordQueryKind,rows:readonly ModelRow[],version:unknown,coverage:ModelCollection['coverage']='current',reason?:string)=>{
       collections[kind]={rows,version:sourceVersion(version),coverage,...(reason===undefined?{}:{reason})}
     }
-    // Retain witnessed rows when a secondary source is down, but do not promise a
-    // complete cut (or issue a reusable cursor over missing enrichment).
+    // This cut still knows the primary row set. Keep its pagination available, but
+    // authenticate the missing-enrichment state so recovery cannot mix representations.
     const addEnriched=(kind:RecordQueryKind,rows:readonly ModelRow[],version:unknown,missing?:string)=>{
-      if(missing===undefined||withHealth)add(kind,rows,version)
-      else add(kind,rows,[version,missing],'unknown',missing)
+      if(missing===undefined)add(kind,rows,version)
+      else {add(kind,rows,[version,missing],'current',missing);if(withHealth)health.push({scope:kind,status:'unknown',reason:missing})}
+    }
+    const checkSourceFailure=(error:unknown)=>{
+      signal.throwIfAborted()
+      if(error instanceof ControlsError&&['access-denied','unknown-session','unknown-workspace','association-conflict','feature-disabled','revision-conflict'].includes(error.code))throw error
     }
     let records:InstrumentCurrentSnapshot|null=null,windowView:RuntimeSnapshot['windows']=null
     if(recordKinds.some(wants)||wants('pending-release')){
-      try{records=await instruments.readCurrent(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
+      try{records=await instruments.readCurrent(caller.principalId,sessionId,signal)}catch(error){checkSourceFailure(error);health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
       for(const kind of recordKinds)if(wants(kind)){
         const version=kind==='status-count'?records?.revision??null:records===null?null:[records.revision,records.viewerRevision,...(kind==='decision'?[ownerDecisionPolicy]:[])]
         add(kind,records===null?[]:recordSources(records,ownerDecisionPolicy,kind),version,records===null?'unknown':'current')
       }
     }
     if(wants('window-ticket')||wants('window-execution')||wants('pending-release')||(wants('native-stop')&&coordinator)){
-      try{windowView=await windows.read(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
+      try{windowView=await windows.read(caller.principalId,sessionId,signal)}catch(error){checkSourceFailure(error);health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
     }
     if(wants('window-ticket'))add('window-ticket',windowView?.tickets.map(row=>({...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowView!.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
     if(wants('window-execution'))add('window-execution',windowView?.executions.map(row=>({...modelSource('windows',['execution',row.executionId],windowView!.revision,row),recordId:row.executionId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
-    // Scope always rechecks runtime authority. Only use the ledger as a data source
-    // when the selected projection needs its contents as well.
-    const runtime=withHealth||(coordinator&&(wants('worktree-observation')||wants('native-execution')||(wants('native-stop')&&windowView!==null)))?await load(signal):undefined
+    let stopFacts:readonly NativeSubagentStop[]|undefined
+    if(coordinator&&wants('native-stop')){
+      // The counter's witnessed outcomes are independent of durable window leases,
+      // the binding ledger, and created-tree observations. Read the actual source.
+      try{stopFacts=ports.nativeSubagentStops?.(view.instance.ownerSessionId)}catch(error){checkSourceFailure(error)}
+    }
+    const enrichStops=(stopFacts?.length??0)>0
+    let runtime:RuntimeDocument|undefined,runtimeMissing:string|undefined
+    if(withHealth||(coordinator&&(wants('worktree-observation')||wants('native-execution')||enrichStops))){
+      // Initial and final scope proof remain fail-closed. Only this distinct data
+      // read may degrade when, for example, storage briefly becomes unavailable.
+      try{runtime=await load(signal)}catch(error){checkSourceFailure(error);runtimeMissing='runtime-source-unavailable'}
+    }
     signal.throwIfAborted()
-    for(const kind of ['worktree-binding','worktree-observation','resource','native-execution'] as const)if(!coordinator&&wants(kind)){
+    for(const kind of ['worktree-binding','worktree-observation','resource','native-execution','native-stop'] as const)if(!coordinator&&wants(kind)){
       add(kind,[],null,'restricted');health.push({scope:kind,status:'restricted',reason:'coordinator registry is not assigned-child task data'})
     }
     let bindingRows:readonly WorktreeBindingCurrentRow[]=[],observationRows:readonly WorktreeObservationCurrentRow[]=[]
@@ -1033,20 +1049,26 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         // Live cleanup observations fence page cuts, never the durable binding body's version.
         if(wants('worktree-binding')){const projected=bindingRows.map(bindingSource);add('worktree-binding',projected,[registry.revision,projected.map(row=>[row.key,row.preview.cleanupDue])])}
       }catch(error){
-        signal.throwIfAborted();bindingMissing='worktree-binding-source-unavailable'
+        checkSourceFailure(error);bindingMissing='worktree-binding-source-unavailable'
         if(wants('worktree-binding'))add('worktree-binding',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))
       }
     }
-    if(coordinator&&(wants('worktree-observation')||(wants('native-stop')&&windowView!==null))){
+    if(coordinator&&(wants('worktree-observation')||enrichStops)){
       try{
         signal.throwIfAborted();const registryModule=await openObservations(view);signal.throwIfAborted()
         const registry=await registryModule.readCurrent(view.instance);signal.throwIfAborted();observationRows=registry.rows
-        if(wants('worktree-observation')&&runtime!==undefined)addEnriched('worktree-observation',observationRows.map(row=>{
-          const source=observationSource(row),agent=ports.liveAgent(row.value.creatorSessionId),assignment=runtime.assignments.find(item=>item.sessionId===row.value.creatorSessionId&&item.instrumentInstanceId===view.instance.instrumentInstanceId),binding=bindingRows.find(item=>item.value.plannedChildSessionId===row.value.creatorSessionId||item.value.actualChildSessionId===row.value.creatorSessionId)
-          return {...source,preview:{...source.preview,creatorActivity:agent===undefined?'gone':(agent as unknown as {status?:string}).status==='running'?'running':'idle',lane:assignment===undefined&&binding===undefined?null:{workflowId:assignment?.workflowId??null,ticketIds:assignment?.ticketIds??binding?.value.ticketIds??[],task:binding?.value.task??null,source:'inferred'},nativeChildren:nativeChildrenForObservation(row.value.creatorSessionId,runtime.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId))}}
-        }),[registry.revision,runtime.revision,bindingRows.map(row=>[row.bindingId,row.revision]),observationRows.map(row=>[row.value.creatorSessionId,(ports.liveAgent(row.value.creatorSessionId) as unknown as {status?:string}|undefined)?.status??'gone'])],bindingMissing)
+        if(wants('worktree-observation')){
+          const missing=[runtimeMissing,bindingMissing].filter(Boolean).join('; ')||undefined
+          const native=runtime?.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId)
+          const rows=observationRows.map(row=>{
+            const source=observationSource(row),agent=ports.liveAgent(row.value.creatorSessionId),assignment=runtime?.assignments.find(item=>item.sessionId===row.value.creatorSessionId&&item.instrumentInstanceId===view.instance.instrumentInstanceId),binding=bindingRows.find(item=>item.value.plannedChildSessionId===row.value.creatorSessionId||item.value.actualChildSessionId===row.value.creatorSessionId)
+            const lane=assignment===undefined&&binding===undefined?null:{workflowId:assignment?.workflowId??null,ticketIds:assignment?.ticketIds??binding?.value.ticketIds??[],task:binding?.value.task??null,source:'inferred'}
+            return {...source,preview:{...source.preview,creatorActivity:agent===undefined?'gone':(agent as unknown as {status?:string}).status==='running'?'running':'idle',...(missing===undefined?{lane}:{}),...(native===undefined?{}:{nativeChildren:nativeChildrenForObservation(row.value.creatorSessionId,native)})}}
+          })
+          addEnriched('worktree-observation',rows,[registry.revision,runtime?.revision,bindingRows.map(row=>[row.bindingId,row.revision]),observationRows.map(row=>[row.value.creatorSessionId,(ports.liveAgent(row.value.creatorSessionId) as unknown as {status?:string}|undefined)?.status??'gone'])],missing)
+        }
       }catch(error){
-        signal.throwIfAborted();observationMissing='worktree-observation-source-unavailable'
+        checkSourceFailure(error);observationMissing='worktree-observation-source-unavailable'
         if(wants('worktree-observation'))add('worktree-observation',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))
       }
     }
@@ -1056,27 +1078,38 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(coordinator&&wants('native-execution')&&runtime!==undefined){
       // The durable collection already has one current fact per child; the injection/UI cap is not a model query limit.
       const facts=runtime.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId)
-      const nativeRows=facts.map(fact=>{const assignment=runtime.assignments.find(row=>row.sessionId===fact.sessionId),binding=bindingRows.find(row=>row.value.plannedChildSessionId===fact.sessionId||row.value.actualChildSessionId===fact.sessionId),value=projectNativeExecution(fact,assignment,binding?.value,ports.liveAgent(fact.sessionId) as unknown as {readonly status?:string}|undefined);return {...modelSource('native-execution',[fact.sessionId],sourceVersion([runtime.revision,binding?.revision??null,value.activity,fact.recordedAt]),value),recordId:fact.sessionId,durable:false,preview:{...value}}})
+      const nativeRows=facts.map(fact=>{
+        const assignment=runtime.assignments.find(row=>row.sessionId===fact.sessionId),binding=bindingRows.find(row=>row.value.plannedChildSessionId===fact.sessionId||row.value.actualChildSessionId===fact.sessionId)
+        const {lane,...primary}=projectNativeExecution(fact,assignment,binding?.value,ports.liveAgent(fact.sessionId) as unknown as {readonly status?:string}|undefined)
+        const value=bindingMissing===undefined?{...primary,lane}:primary
+        return {...modelSource('native-execution',[fact.sessionId],sourceVersion([runtime.revision,binding?.revision??null,value.activity,fact.recordedAt]),value),recordId:fact.sessionId,durable:false,preview:{...value}}
+      })
       addEnriched('native-execution',nativeRows,nativeRows.map(row=>[row.key,row.sourceVersion]),bindingMissing)
-    }
+    }else if(coordinator&&wants('native-execution'))add('native-execution',[],null,'unknown',runtimeMissing)
     if(wants('pending-release')){
       const releases=records===null||windowView===null?[]:pendingReleaseFor(records as unknown as NonNullable<RuntimeSnapshot['records']>,windowView)
       add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion([records?.revision,windowView?.revision]),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),[records?.revision,windowView?.revision],records===null||windowView===null?'unknown':'current')
     }
-    const stops=!wants('native-stop')||windowView===null||!coordinator||runtime===undefined?[]:(ports.nativeSubagentStops?.(view.instance.ownerSessionId)??[]).map(stop=>{
-      const managed=managedExecutions.get(stop.sessionId),binding=runtime.bindings.find(row=>row.sessionId===stop.sessionId&&!row.released),lease=binding===undefined?undefined:windowView!.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
-      const createdWorktrees=observationMissing!==undefined&&!withHealth?{}:{createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))}
-      return modelNativeStop({...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.localTicketId}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},...createdWorktrees})
+    const stops=(stopFacts??[]).map(stop=>{
+      const managed=managedExecutions.get(stop.sessionId)
+      const binding=runtime?.bindings.find(row=>row.sessionId===stop.sessionId&&row.instrumentInstanceId===view.instance.instrumentInstanceId&&!row.released)
+      const lease=binding===undefined?undefined:windowView?.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
+      const lane=managed?.token.instrumentInstanceId===view.instance.instrumentInstanceId?{lane:{workflowId:managed.workflowId,localTicketId:managed.localTicketId}}:lease!==undefined?{lane:{workflowId:lease.workflowId,localTicketId:lease.localTicketId}}:runtime===undefined||windowView===null?{}:{lane:null}
+      const createdWorktrees=observationMissing!==undefined?{}:{createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))}
+      return modelNativeStop({...stop,...lane,...createdWorktrees})
     })
-    if(wants('native-stop')){
+    if(coordinator&&wants('native-stop')){
       const stopRows=stops.map((row,index)=>({...modelSource('native-stop',[row.sessionId,index],sourceVersion(row),row),recordId:row.sessionId,durable:false,preview:{...row}}))
-      if(!coordinator&&!withHealth)add('native-stop',[],null,'restricted')
-      else if(windowView===null)add('native-stop',stopRows,stops,'unknown')
-      else addEnriched('native-stop',stopRows,stops,observationMissing)
+      const missing=enrichStops ? [windowView===null?'windows-source-unavailable':undefined,runtimeMissing,observationMissing].filter(Boolean).join('; ')||undefined : undefined
+      if(stopFacts===undefined)add('native-stop',[],null,'unknown','native-stop-source-unavailable')
+      else addEnriched('native-stop',stopRows,stops,missing)
     }
-    if(withHealth&&runtime!==undefined){
-      const notificationRows=runtime.notifications.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId),pending=notificationRows.filter(row=>row.state==='pending').length,accepted=notificationRows.filter(row=>row.state==='accepted').length
-      health.push({scope:'notifications',status:pending>0?'pending':accepted>0?'accepted':'current',reason:pending>0||accepted>0?'pending='+pending+', accepted-not-consumed='+accepted:null})
+    if(withHealth){
+      if(runtime===undefined)health.push({scope:'notifications',status:'unknown',reason:'runtime-source-unavailable'})
+      else {
+        const notificationRows=runtime.notifications.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId),pending=notificationRows.filter(row=>row.state==='pending').length,accepted=notificationRows.filter(row=>row.state==='accepted').length
+        health.push({scope:'notifications',status:pending>0?'pending':accepted>0?'accepted':'current',reason:pending>0||accepted>0?'pending='+pending+', accepted-not-consumed='+accepted:null})
+      }
       for(const [kind,collection]of Object.entries(collections))if(collection.coverage==='unknown')health.push({scope:kind,status:'unknown',reason:collection.reason??'source-unavailable'})
       for(const stop of stops)health.push({scope:'native-subagent-outcome',status:'unsupported',reason:nativeOutcomeText(stop)})
       if(windowView)health.push({scope:'native-count',status:windowView.S.countKnown?'current':'unknown',reason:windowView.S.countReason},{scope:'execution-admission',status:windowView.S.countKnown?'current':'unsupported',reason:windowView.S.countReason})

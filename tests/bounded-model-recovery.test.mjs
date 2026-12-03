@@ -95,9 +95,9 @@ test('a native-stop page keeps witnessed outcomes when worktree enrichment is un
   const calls = observeRecordSources(f, new Set(['worktree_observations']))
   f.stop({ itemId: 'stop-1', sessionId: 'worker', turn: 1, outcome: 'error', observed: 'subagent/end: error', cancelCause: null, diagnostic: null, evidence: null })
   const page = await model.current(caller('root'), { kind: 'native-stop' }, signal())
-  assert.equal(page.coverage, 'unknown')
+  assert.equal(page.coverage, 'current')
   assert.equal(page.reason, 'worktree-observation-source-unavailable')
-  assert.equal(page.total, null)
+  assert.equal(page.total, 1)
   assert.equal(page.nextCursor, null)
   assert.equal(page.rows[0].outcome, 'error')
   assert.equal(page.rows[0].createdWorktrees, undefined, 'unreadable tree enrichment must not claim none')
@@ -368,6 +368,136 @@ for (const outcome of ['error', 'unobservable']) {
     assert(health.rows.some(row => row.scope === 'native-subagent-outcome' && row.status === 'unsupported'))
   })
 }
+
+test('mounted native stops preserve witnessed facts across enrichment failures but not authority loss', { timeout: 15000 }, async t => {
+  let observationFailed = false, bindingFailed = false
+  const f = await mountedFixture(t, { configureBeforeMount({ ctx, agents, child }) {
+    child.status = 'running'
+    const second = actualAgent('second-worker', { parent: 'root', managed: true })
+    second.status = 'running'
+    agents.set(second.id, second)
+    ctx.provide('subagents', { async listDescendants() { return [catalog(child.id), catalog(second.id)] } })
+  }, runtimeCreated(_runtime, ports) {
+    const open = ports.openUnitStorage.bind(ports)
+    ports.openUnitStorage = async (name, parse) => {
+      const store = await open(name, parse)
+      const observations = name.startsWith('worktree_observations_'), bindings = name.startsWith('worktrees_')
+      if (observations || bindings) {
+        const read = store.read.bind(store)
+        store.read = async (...args) => {
+          if (observations && observationFailed || bindings && bindingFailed) throw new Error('private fixture worktree fault')
+          return read(...args)
+        }
+      }
+      return store
+    }
+  } })
+  const noticed = deferred()
+  f.mounted.ports.notifyOwner = async input => { noticed.resolve(); return { status: 'accepted', messageId: 'stop-fault-wake' } }
+  await f.saveEnabledFixturePolicy(policy())
+  await modelRead(f)
+  await f.runtime.postExecute(caller(f.child.id), { name: 'create_worktree', arguments: { name: 'stop-tree' }, callId: 'stop-tree-call', rootCallId: 'stop-tree-call', token: {}, agent: f.child, signal: signal(), deferContext() {}, concludeTurn() {} }, { isError: false, value: { path: '/trees/stop-tree', branch: 'stop-tree', baseCommit: 'b'.repeat(40), repositoryRoot: '/repo' } }, '1:1')
+  f.ctx.emit('subagent/end', { id: f.child.id, runId: 'stop-fault-run', provider: 'spawn', local: true, stopReason: 'error' })
+  await noticed.promise
+  const query = { kind: 'native-stop' }
+  const healthy = await modelRead(f, query)
+  assert.equal(healthy.total, 1)
+  assert.equal(healthy.rows[0].createdWorktrees[0].branch, 'stop-tree')
+
+  const assigned = await modelRead(f, undefined, f.child)
+  assert.equal(assigned.collections['native-stop'].coverage, 'restricted')
+  assert.equal(assigned.collections['native-stop'].query, null)
+  assert.equal((await modelRead(f, query, f.child)).total, null)
+  const assignedHealth = await modelRead(f, { kind: 'health', limit: 100 }, f.child)
+  assert(assignedHealth.rows.some(row => row.scope === 'native-stop' && row.status === 'restricted'))
+  assert(!assignedHealth.rows.some(row => row.scope === 'native-subagent-outcome'))
+
+  bindingFailed = true
+  try {
+    const partial = await modelRead(f)
+    for (const kind of ['worktree-observation', 'native-execution']) {
+      assert.equal(partial.collections[kind].coverage, 'current', 'the primary source remains readable')
+      assert.equal(partial.collections[kind].total, 1)
+      assert.equal(partial.collections[kind].reason, 'worktree-binding-source-unavailable')
+      const detail = await modelRead(f, { kind })
+      assert.equal(detail.rows[0].lane, undefined, 'the unrelated binding outage prevents complete lane inference')
+    }
+    assert.equal(partial.collections['native-stop'].reason, null, 'the separate binding ledger is not a native stop source')
+  } finally { bindingFailed = false }
+
+  const windows = f.mounted.ports.windowStorage, readWindows = windows.read.bind(windows)
+  const runtime = f.runtimeStorage, readRuntime = runtime.read.bind(runtime)
+  let fault, runtimeFailures = 0
+  windows.read = async (...args) => {
+    if (fault === 'windows') throw new Error('private fixture windows fault')
+    if (fault === 'runtime-once') runtimeFailures = 1
+    if (fault === 'runtime-unverified') runtimeFailures = Infinity
+    return readWindows(...args)
+  }
+  runtime.read = async (...args) => {
+    if (runtimeFailures > 0) { runtimeFailures--; throw new Error('private fixture runtime fault') }
+    return readRuntime(...args)
+  }
+  for (const [failure, reason] of [['windows', 'windows-source-unavailable'], ['runtime-once', 'runtime-source-unavailable'], ['observations', 'worktree-observation-source-unavailable']]) {
+    await t.test(failure, async () => {
+      fault = failure
+      observationFailed = failure === 'observations'
+      try {
+        const page = await modelRead(f, query)
+        assert.equal(page.rows[0]?.outcome, 'error', 'still emit the actual observed outcome')
+        assert.equal(page.coverage, 'current', 'the primary set of witnessed stops is still known')
+        assert.equal(page.reason, reason)
+        assert.equal(page.total, 1)
+        assert.equal(page.more, false)
+        assert.equal(page.nextCursor, null)
+        if (observationFailed) assert.equal(page.rows[0].createdWorktrees, undefined)
+        else {
+          assert.equal(page.rows[0].lane, undefined)
+          assert.equal(page.rows[0].createdWorktrees[0].branch, 'stop-tree')
+        }
+        const overview = await modelRead(f)
+        assert.equal(overview.collections['native-stop'].rows[0]?.outcome, 'error')
+        assert.equal(overview.collections['native-stop'].coverage, 'current')
+        assert.equal(overview.collections['native-stop'].total, 1)
+        assert.equal(overview.collections['native-stop'].reason, reason)
+        const health = await modelRead(f, { kind: 'health', limit: 100 })
+        assert(health.rows.some(row => row.scope === 'native-stop' && row.reason === reason))
+        assert(health.rows.some(row => row.scope === 'native-subagent-outcome'))
+        assert.doesNotMatch(JSON.stringify({ overview, health, page }), /private fixture/)
+      } finally { fault = undefined; observationFailed = false; runtimeFailures = 0 }
+    })
+  }
+  const appeared = deferred()
+  f.mounted.ports.notifyOwner = async () => { appeared.resolve(); return { status: 'accepted', messageId: 'second-stop-wake' } }
+  f.ctx.emit('subagent/end', { id: 'second-worker', runId: 'stop-second-run', provider: 'spawn', local: true, stopReason: 'error' })
+  await appeared.promise
+  observationFailed = true
+  try {
+    const first = await modelRead(f, { ...query, limit: 1 })
+    assert.equal(first.total, 2)
+    assert.equal(first.shown, 1)
+    assert.equal(first.more, true)
+    assert.equal(first.reason, 'worktree-observation-source-unavailable')
+    const second = await modelRead(f, first.next.request.query)
+    assert.equal(second.rows.length, 1)
+    assert.notEqual(second.rows[0].sessionId, first.rows[0].sessionId)
+    assert.equal(second.nextCursor, null)
+    observationFailed = false
+    const stale = await f.execute(first.next.tool, { request: first.next.request })
+    assert.equal(stale.isError, true, 'restored enrichment invalidates the pagination cut')
+    assert.match(stale.error.message, /changed/i)
+    const recovered = await modelRead(f, { ...query, limit: 1 })
+    assert.equal(recovered.reason, null)
+    assert.equal(recovered.total, 2)
+  } finally { observationFailed = false }
+
+  fault = 'runtime-unverified'
+  try {
+    const denied = await f.execute('mattpocock_record', { request: { action: 'read', query } })
+    assert.equal(denied.isError, true)
+    assert.doesNotMatch(JSON.stringify(denied.content), /stop-tree|private fixture|subagent[/]end/)
+  } finally { fault = undefined; runtimeFailures = 0 }
+})
 
 test('record recovery exposes a native worktree creation observation for disposition without claiming physical verification', async t => {
   const f = await mountedFixture(t)
