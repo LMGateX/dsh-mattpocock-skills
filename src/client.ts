@@ -248,6 +248,7 @@ interface SummaryEntry {
   policyRevision: number | undefined
   version: string | undefined
   holds: number
+  foregroundHolds: number
   /** A continuously held cohort; refresh changes generation, reacquisition changes lifetime. */
   lifetime: number
   generation: number
@@ -265,6 +266,7 @@ interface SummaryFlight {
   readonly deadline: number
   expired: boolean
 }
+type SummaryPriority = 'background' | 'foreground'
 type SummaryRead = (request: { readonly sessions: readonly { readonly sessionId: string; readonly version?: string }[] }, signal?: AbortSignal) => Promise<RemoteResult<SessionSummaryBatch>>
 const SUMMARY_UNKNOWN: Observation<SessionSummary> = Object.freeze({ status: 'unknown', value: null, error: null })
 const SUMMARY_READ_DEADLINE_MS = 10_000
@@ -282,7 +284,7 @@ export class SummaryObserver {
   getDisplay = (): EffectivePolicy['display'] | undefined => this.scheduler.display(this.sessionId)
   getConfigurationRevision = (): number | undefined => this.scheduler.configurationRevision(this.sessionId)
   subscribe = (listener: () => void): (() => void) => this.scheduler.subscribe(this.sessionId, listener)
-  retain = (): (() => void) => this.scheduler.retain(this.sessionId)
+  retain = (priority?: SummaryPriority): (() => void) => this.scheduler.retain(this.sessionId, priority)
   refresh = (): void => this.scheduler.refresh(this.sessionId)
 }
 /** One scheduler per mounted plugin namespace: 32 identities per batch, two requests in flight,
@@ -294,11 +296,13 @@ export class SummaryScheduler {
   private timer: ReturnType<typeof setTimeout> | undefined
   private closed = false
   private hidden = documentHidden()
+  private backgroundTurnOwed = false
   private readonly onVisibility = (): void => {
     const hidden = documentHidden()
     if (hidden === this.hidden) return
     this.hidden = hidden
     if (!hidden) { this.refresh(); return }
+    this.backgroundTurnOwed = false
     const now = Date.now()
     for (const entry of this.entries.values()) if (entry.holds > 0) {
       this.expireConfirmation(entry, now)
@@ -330,17 +334,22 @@ export class SummaryScheduler {
     const entry = this.entry(sessionId); entry.listeners.add(listener)
     return () => { entry.listeners.delete(listener); this.prune() }
   }
-  retain(sessionId: string): () => void {
+  retain(sessionId: string, priority: SummaryPriority = 'background'): () => void {
     if (this.closed) throw new Error('Summary scheduler has been disposed')
     const entry = this.entry(sessionId)
+    if (priority === 'foreground') entry.foregroundHolds++
     if (entry.holds++ === 0) { entry.lifetime++; entry.generation++; entry.due = Date.now(); this.publish(entry, SUMMARY_UNKNOWN); this.arm() }
     let released = false
     return () => {
       if (released || this.closed) return
       released = true
+      if (priority === 'foreground') entry.foregroundHolds--
       if (--entry.holds === 0) {
         entry.generation++; entry.state = SUMMARY_UNKNOWN; this.clearConfirmation(entry); entry.failures = 0; entry.idleSince = Date.now()
+        // End the logical attachment, not the physical transport. The next holder
+        // can use another slot, and old members cannot fail or detach the new read.
         const flight = entry.flight
+        entry.flight = undefined
         if (flight !== undefined && !flight.members.some(member => this.current(member, flight))) flight.controller.abort()
         this.prune(); this.arm()
       }
@@ -367,7 +376,7 @@ export class SummaryScheduler {
     if (entry === undefined) {
       this.prune()
       entry = { sessionId, handle: new SummaryObserver(sessionId, this), listeners: new Set(), state: SUMMARY_UNKNOWN, display: undefined, policyRevision: undefined, version: undefined,
-        holds: 0, lifetime: 0, generation: 0, failures: 0, served: 0, due: Infinity, confirmedAt: 0, readyUntil: Infinity, idleSince: Date.now(), flight: undefined }
+        holds: 0, foregroundHolds: 0, lifetime: 0, generation: 0, failures: 0, served: 0, due: Infinity, confirmedAt: 0, readyUntil: Infinity, idleSince: Date.now(), flight: undefined }
       this.entries.set(sessionId, entry)
     }
     return entry
@@ -384,12 +393,28 @@ export class SummaryScheduler {
     this.clearTimer()
     if (this.closed) return
     let next = Infinity
-    for (const flight of this.flights) if (!flight.expired) next = Math.min(next, flight.deadline)
+    for (const flight of this.flights) if (!flight.expired && flight.members.some(member => this.attached(member, flight))) next = Math.min(next, flight.deadline)
     for (const entry of this.entries.values()) if (entry.holds > 0) {
       next = Math.min(next, entry.readyUntil)
       if (this.flights.size < 2 && entry.flight === undefined) next = Math.min(next, entry.due)
     }
     if (Number.isFinite(next)) this.timer = setTimeout(() => this.pump(), Math.max(0, next - Date.now()))
+  }
+  private isForeground(entry: SummaryEntry): boolean { return !this.hidden && entry.foregroundHolds > 0 }
+  private dueBatch(now: number): SummaryEntry[] {
+    const due = [...this.entries.values()].filter(entry => entry.holds > 0 && entry.flight === undefined && entry.due <= now).sort((a, b) => a.due - b.due || a.served - b.served)
+    if (due.length === 0) return due
+    const foreground = due.find(entry => this.isForeground(entry))
+    if (foreground === undefined) { this.backgroundTurnOwed = false; return due.slice(0, SUMMARY_BATCH_LIMIT) }
+    // A standalone input poll cannot be held up by another member of the same
+    // batch. Under sustained contention, alternate with whole background batches.
+    const background = due.filter(entry => !this.isForeground(entry))
+    if (!this.backgroundTurnOwed || background.length === 0) {
+      this.backgroundTurnOwed = background.length > 0
+      return [foreground]
+    }
+    this.backgroundTurnOwed = false
+    return background.slice(0, SUMMARY_BATCH_LIMIT)
   }
   private pump(): void {
     this.clearTimer()
@@ -398,9 +423,12 @@ export class SummaryScheduler {
     const now = Date.now()
     for (const entry of this.entries.values()) if (entry.holds > 0) this.expireConfirmation(entry, now)
     while (this.flights.size < 2) {
-      const entries = [...this.entries.values()].filter(entry => entry.holds > 0 && entry.flight === undefined && entry.due <= Date.now()).sort((a, b) => a.due - b.due || a.served - b.served).slice(0, SUMMARY_BATCH_LIMIT)
+      const startedAt = Date.now(), deadline = startedAt + SUMMARY_READ_DEADLINE_MS
+      const entries = this.dueBatch(startedAt)
       if (entries.length === 0) break
-      const flight: SummaryFlight = { controller: new AbortController(), members: entries.map(entry => ({ entry, lifetime: entry.lifetime, generation: entry.generation, version: entry.version })), deadline: Date.now() + SUMMARY_READ_DEADLINE_MS, expired: false }
+      const members = entries.map(entry => ({ entry, lifetime: entry.lifetime, generation: entry.generation,
+        version: entry.readyUntil <= startedAt || (this.isForeground(entry) && entry.readyUntil < deadline) ? undefined : entry.version }))
+      const flight: SummaryFlight = { controller: new AbortController(), members, deadline, expired: false }
       for (const entry of entries) { entry.flight = flight; entry.due = Infinity; entry.served = ++this.sequence }
       this.flights.add(flight); void this.run(flight)
     }
@@ -420,8 +448,8 @@ export class SummaryScheduler {
     // refresh priority so it can recover as soon as a physical slot is free.
     this.publish(entry, SUMMARY_EXPIRED)
   }
-  private expireFlight(flight: SummaryFlight): boolean {
-    if (!flight.expired && Date.now() >= flight.deadline) {
+  private expireFlight(flight: SummaryFlight, now = Date.now()): boolean {
+    if (!flight.expired && now >= flight.deadline) {
       flight.expired = true; flight.controller.abort()
       // The physical transport remains tracked until run() settles. A new hold
       // lifetime is not attached to the old transport for timeout/backoff.
@@ -445,15 +473,21 @@ export class SummaryScheduler {
       boundedSummaryBytes(value)
       const batch = parseSessionSummaryBatch(value), expected = new Set(flight.members.map(member => member.entry.sessionId))
       if (batch.rows.length !== expected.size || batch.rows.some(row => !expected.has(row.sessionId))) throw new Error('Summary batch does not match requested Sessions')
-      if (this.expireFlight(flight)) return
       const confirmedAt = Date.now()
+      if (this.expireFlight(flight, confirmedAt)) return
       for (const member of flight.members) {
         if (!this.current(member, flight)) continue
         const row = batch.rows.find(row => row.sessionId === member.entry.sessionId)!, entry = member.entry
         this.expireConfirmation(entry, confirmedAt)
         if (!this.current(member, flight)) continue
         if (row.status === 'unavailable') { this.failWith(entry, row.reason); continue }
-        if (row.status === 'unchanged' && (member.version !== row.version || entry.version !== row.version || entry.state.status !== 'ready')) { this.failWith(entry, new Error('Unchanged summary has no matching current base')); continue }
+        if (row.status === 'unchanged' && (member.version !== row.version || entry.version !== row.version || entry.state.status !== 'ready')) {
+          // A timely, matching conditional receipt cannot reconstruct an expired base.
+          // The original version is gone, so this schedules exactly one unconditional read.
+          if (member.version === row.version && entry.state === SUMMARY_EXPIRED) entry.due = confirmedAt
+          else this.failWith(entry, new Error('Unchanged summary has no matching current base'))
+          continue
+        }
         entry.failures = 0; entry.confirmedAt = confirmedAt; entry.due = confirmedAt + this.delay(entry); entry.readyUntil = entry.due + SUMMARY_READ_DEADLINE_MS
         if (row.status === 'current') {
           entry.version = row.version; entry.display = row.summary.policy.display; entry.policyRevision = row.summary.policy.configurationRevision; this.publish(entry, { status: 'ready', value: row.summary, error: null })
@@ -573,9 +607,9 @@ function decisionTemplateAccess(props: DecisionInputFace & { readonly sessionId:
 interface SessionFace extends DecisionInputFace, SubagentFace, RecommendationPolicyFace { readonly observer: SessionObservation; readonly openDetails: () => void }
 interface SummaryFace extends DecisionInputFace, SubagentFace, RecommendationPolicyFace { readonly summary: SummaryObserver; readonly observe: () => SessionObservation; readonly openDetails: () => void }
 type HeaderProps = PropsRuntime<'conversation.session.header.utilities'> & SummaryFace
-function useSummaryObservation(incoming: SummaryObserver, active = true): Observation<SessionSummary> {
+function useSummaryObservation(incoming: SummaryObserver, priority: SummaryPriority = 'background'): Observation<SessionSummary> {
   const { observer } = useStableObservation(incoming)
-  useEffect(() => active ? observer.retain() : undefined, [observer, active])
+  useEffect(() => observer.retain(priority), [observer, priority])
   return useSyncExternalStore(observer.subscribe, observer.getSnapshot, observer.getSnapshot)
 }
 function permitsCollaboration(observation: Observation<SessionSummary>, sessionId: string): observation is Extract<Observation<SessionSummary>, { status: 'ready' }> {
@@ -765,10 +799,10 @@ function workflowSummaryLine(workflowId: string, axis: InputSummaryAxis): ReactE
 }
 export function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null {
   const { observer: summary, key } = useStableObservation(props.summary)
-  const observation = useSummaryObservation(summary)
+  const observation = useSummaryObservation(summary, 'foreground')
   if (summary.sessionId !== props.sessionId || !permitsSummaryDisplay(observation, props.sessionId, 'inputSummary')) return null
   const identity = summaryReadingIdentity(observation.value)
-  return h(InputSnapshot, { ...props, summary, key: key + ':' + identity, summaryAvailable: true, summaryIdentity: identity })
+  return h(InputSnapshot, { ...props, summary, key, summaryAvailable: true, summaryIdentity: identity })
 }
 function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly summaryAvailable: boolean; readonly summaryIdentity: string }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observe())

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import { buildClient } from '../scripts/build-client.mjs'
 import { PRIMITIVES_ID, clientPrimitives } from './fixtures/client-primitives.mjs'
 
-const built = await buildClient()
+const built = process.env.DSH_CONTROLS_CLIENT_BUNDLE ? { code: await readFile(process.env.DSH_CONTROLS_CLIENT_BUNDLE, 'utf8') } : await buildClient()
 const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)) }
 const version = 'a'.repeat(64)
 const ok = value => ({ ok: true, value })
@@ -83,26 +84,54 @@ test('release cancels a flight when its last generation-matching member leaves a
   assert.equal(a.getSnapshot().status, 'ready')
 })
 
-for (const outcome of ['transport failure', 'deadline']) test('a reacquired summary lease ignores an old lease ' + outcome + ' without losing its immediate refresh', async t => {
+for (const outcome of ['transport failure', 'deadline', 'late success']) test('a reacquired summary lease starts in a free slot and ignores old ' + outcome, async t => {
   const h = harness(), requests = []
   const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
   const a = scheduler.observe('A'), releaseOld = a.retain()
   t.after(() => scheduler.dispose())
   await h.tick(); assert.equal(requests.length, 1)
-  releaseOld(); assert.equal(requests[0].signal.aborted, true)
+  await h.tick(1000); releaseOld(); assert.equal(requests[0].signal.aborted, true)
   const releaseNew = a.retain(); t.after(releaseNew)
-  assert.equal(a.getSnapshot().status, 'unknown'); assert.equal(a.getSnapshot().error, null)
-  if (outcome === 'deadline') {
-    await h.tick(10_000)
-    assert.equal(a.getSnapshot().error, null, 'an obsolete deadline cannot fail a new lease')
-    assert.equal(requests.length, 1, 'old uncooperative transport still occupies its physical slot')
-    requests[0].resolve(ok({ rows: [current('A')] }))
-  } else requests[0].resolve({ ok: false, error: { code: 'gateway/unavailable', message: 'obsolete lease transport error' } })
-  await settle()
-  assert.equal(a.getSnapshot().error, null, 'an obsolete result cannot publish an error to a new lease')
   await h.tick()
-  assert.equal(requests.length, 2, 'the new lease refresh must not inherit old error backoff')
-  requests[1].resolve(ok({ rows: [current('A')] })); await settle()
+  assert.equal(requests.length, 2, 'new hold lifetime reads immediately in the other physical slot')
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[1].request.sessions)), [{ sessionId: 'A' }])
+  assert.equal(a.getSnapshot().status, 'unknown'); assert.equal(a.getSnapshot().error, null)
+  const b = scheduler.observe('B'); t.after(b.retain())
+  await h.tick(); assert.equal(requests.length, 2, 'the obsolete aborted transport still owns its physical slot')
+  if (outcome === 'deadline') {
+    await h.tick(9000)
+    assert.equal(a.getSnapshot().error, null, 'an obsolete deadline cannot fail an in-flight new lease')
+    assert.equal(requests.length, 2, 'reaching the old deadline does not release its physical slot')
+  }
+  if (outcome === 'transport failure') requests[0].resolve({ ok: false, error: { code: 'gateway/unavailable', message: 'obsolete lease transport error' } })
+  else requests[0].resolve(ok({ rows: [current('A')] }))
+  await settle(); await h.tick()
+  assert.equal(a.getSnapshot().status, 'unknown', 'obsolete success or failure cannot publish to a new lease')
+  assert.equal(a.getSnapshot().error, null)
+  assert.equal(requests.length, 3, 'only the unrelated waiting Session enters the newly vacated slot')
+  assert.equal(requests[2].request.sessions[0].sessionId, 'B')
+  requests[1].resolve(ok({ rows: [current('A')] })); await settle(); await h.tick()
+  assert.equal(a.getSnapshot().status, 'ready', 'old-flight cleanup cannot detach the new same-Session flight')
+  await h.tick(5000); assert.equal(requests.length, 4)
+  assert.equal(requests[3].request.sessions[0].version, version, 'the new lease refresh does not inherit old backoff or a previous invalidation')
+})
+
+test('reacquiring a released batch member waits for physical settlement without cancelling its old siblings', async t => {
+  const h = harness(), requests = []
+  const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
+  t.after(() => scheduler.dispose())
+  const a = scheduler.observe('A'), b = scheduler.observe('B'), releaseOld = a.retain()
+  t.after(b.retain()); await h.tick()
+  assert.deepEqual(Array.from(requests[0].request.sessions, row => row.sessionId), ['A', 'B'])
+  t.after(scheduler.observe('C').retain()); await h.tick(); assert.equal(requests.length, 2)
+  releaseOld(); assert.equal(requests[0].signal.aborted, false, 'B still needs the old batch')
+  t.after(a.retain()); await h.tick(); assert.equal(requests.length, 2)
+  requests[1].resolve(ok({ rows: [current('C')] })); await settle(); await h.tick()
+  assert.equal(requests.length, 3, 'new A does not wait for B once another physical slot settles')
+  assert.deepEqual(Array.from(requests[2].request.sessions, row => row.sessionId), ['A'])
+  requests[0].resolve(ok({ rows: [current('A'), current('B')] })); await settle(); await h.tick()
+  assert.equal(b.getSnapshot().status, 'ready'); assert.equal(a.getSnapshot().status, 'unknown')
+  requests[2].resolve(ok({ rows: [current('A')] })); await settle(); await h.tick()
   assert.equal(a.getSnapshot().status, 'ready')
 })
 
@@ -228,6 +257,88 @@ test('unchanged reuses only its requested matching current version without publi
   mode = 'unchanged'; await h.tick(5000)
   assert.equal(Object.hasOwn(requests[3].sessions[0], 'version'), false, 'no validated base is sent after invalidation')
   assert.equal(a.getSnapshot().status, 'unknown')
+})
+
+for (const order of ['timer-first', 'receipt-first']) test('one timely matching unchanged after expiry immediately obtains a shared current read: ' + order, async t => {
+  const h = harness(), requests = []
+  const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
+  const a = scheduler.observe('A'), b = scheduler.observe('A')
+  t.after(a.retain()); t.after(b.retain()); t.after(() => scheduler.dispose())
+  await h.tick(); requests[0].resolve(ok({ rows: [current('A')] })); await settle()
+  assert.equal(a.getSnapshot().status, 'ready')
+  h.advance(8000); await h.tick() // The refresh was due at 5 s, but did not dispatch until 8 s.
+  assert.equal(requests.length, 2); assert.equal(requests[1].request.sessions[0].version, version)
+  if (order === 'timer-first') await h.tick(7000)
+  else h.advance(7000)
+  assert.equal(a.getSnapshot().status, 'unknown', 'old authorization expires at 15 s while the new request is still live')
+  assert.equal(b.getSnapshot(), a.getSnapshot()); assert.match(a.getSnapshot().error, /confirmation expired/)
+  h.advance(200)
+  requests[1].resolve(ok({ rows: [{ sessionId: 'A', status: 'unchanged', version }] })); await settle(); await h.tick()
+  assert.equal(requests.length, 3, 'no additional five-second wait after a legal unchanged without its base')
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].request.sessions)), [{ sessionId: 'A' }])
+  assert.match(a.getSnapshot().error, /confirmation expired/, 'no prior bodies or extra error are published during the recovery read')
+  requests[2].resolve(ok({ rows: [current('A')] })); await settle(); await h.tick()
+  assert.equal(a.getSnapshot().status, 'ready'); assert.equal(b.getSnapshot(), a.getSnapshot())
+  assert.equal(requests.length, 3); assert.equal(h.timers.size, 1)
+})
+
+test('the delayed foreground input does not send a conditional version without a full request budget', async t => {
+  const h = harness(), requests = []
+  const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
+  const a = scheduler.observe('A'); t.after(a.retain('foreground')); t.after(() => scheduler.dispose())
+  await h.tick(); requests[0].resolve(ok({ rows: [current('A')] })); await settle()
+  assert.equal(a.getSnapshot().status, 'ready')
+  h.advance(8000); await h.tick()
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[1].request.sessions)), [{ sessionId: 'A' }], 'the 10 s request deadline would outlive the 7 s confirmation left at dispatch')
+  await h.tick(7000); assert.equal(a.getSnapshot().status, 'unknown'); assert.match(a.getSnapshot().error, /confirmation expired/)
+  await h.tick(200); requests[1].resolve(ok({ rows: [current('A')] })); await settle(); await h.tick()
+  const recovered = a.getSnapshot(); assert.equal(recovered.status, 'ready'); assert.equal(requests.length, 2)
+  await h.tick(5000)
+  assert.equal(requests[2].request.sessions[0].version, version, 'a normal on-time poll keeps the bandwidth hint')
+  h.advance(9900); requests[2].resolve(ok({ rows: [{ sessionId: 'A', status: 'unchanged', version }] })); await settle(); await h.tick()
+  assert.equal(a.getSnapshot(), recovered, 'a matching unchanged 100 ms before the confirmation deadline preserves the exact snapshot')
+  assert.equal(requests.length, 3); assert.equal(h.timers.size, 1)
+})
+
+for (const [name, receiptAt, result, error] of [
+  ['wrong version', 15_200, ok({ rows: [{ sessionId: 'A', status: 'unchanged', version: 'b'.repeat(64) }] }), /matching current base/],
+  ['revocation', 15_200, ok({ rows: [{ sessionId: 'A', status: 'unavailable', reason: 'access denied' }] }), /access denied/],
+  ['transport error', 15_200, { ok: false, error: { code: 'gateway/unavailable', message: 'offline' } }],
+  ['true request timeout', 18_001, ok({ rows: [{ sessionId: 'A', status: 'unchanged', version }] }), /confirmation expired/],
+]) test('an expired conditional read does not fast-retry after ' + name, async t => {
+  const h = harness(), requests = []
+  const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
+  t.after(() => scheduler.dispose())
+  const a = scheduler.observe('A'); t.after(a.retain())
+  await h.tick(); requests[0].resolve(ok({ rows: [current('A')] })); await settle()
+  h.advance(8000); await h.tick()
+  assert.equal(requests[1].request.sessions[0].version, version)
+  await h.tick(receiptAt - 8000)
+  requests[1].resolve(result); await settle(); await h.tick()
+  const view = a.getSnapshot(); assert.equal(view.status, 'unknown'); assert(view.error)
+  if (error) assert.match(view.error, error)
+  assert.equal(requests[1].signal.aborted, name === 'true request timeout')
+  assert.equal(requests.length, 2, 'ordinary failures do not schedule the special retry')
+  const elapsedSinceFailure = name === 'true request timeout' ? 1 : 0
+  await h.tick(4999 - elapsedSinceFailure); assert.equal(requests.length, 2)
+  await h.tick(1); assert.equal(requests.length, 3)
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].request.sessions)), [{ sessionId: 'A' }])
+})
+
+test('a failed unconditional recovery does not start a loop of immediate retries', async t => {
+  const h = harness(), requests = []
+  const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
+  t.after(() => scheduler.dispose())
+  const a = scheduler.observe('A'); t.after(a.retain())
+  await h.tick(); requests[0].resolve(ok({ rows: [current('A')] })); await settle()
+  h.advance(8000); await h.tick(); await h.tick(7200)
+  const unchanged = ok({ rows: [{ sessionId: 'A', status: 'unchanged', version }] })
+  requests[1].resolve(unchanged); await settle(); await h.tick()
+  assert.equal(requests.length, 3); assert.equal(Object.hasOwn(requests[2].request.sessions[0], 'version'), false)
+  requests[2].resolve(unchanged); await settle(); await h.tick()
+  assert.match(a.getSnapshot().error, /matching current base/)
+  await h.tick(4999); assert.equal(requests.length, 3)
+  await h.tick(1); assert.equal(requests.length, 4)
 })
 
 test('summary errors back off exponentially at sixty seconds, hidden at thirty seconds, and restore once', async t => {
@@ -372,6 +483,80 @@ test('a warm row waiting for both occupied slots expires once and gets a fair cu
   assert.deepEqual(JSON.parse(JSON.stringify(requests[5].request.sessions[0])), { sessionId: 's64' }, 'the overdue unsent row goes first without an expired conditional base')
   requests[5].resolve(reply(requests[5].request)); await settle()
   assert.equal(waiting.getSnapshot().status, 'ready'); assert.equal(notifications.length, 2)
+})
+
+for (const count of [1, 64, 65]) test(`one foreground Session has an isolated poll with ${count} warm holders`, async t => {
+  const h = harness(), requests = []; let parked = false
+  const reply = request => ok({ rows: request.sessions.map(row => current(row.sessionId)) })
+  const scheduler = h.scheduler((request, signal) => {
+    const call = { request, signal }; requests.push(call)
+    return parked ? new Promise(resolve => { call.resolve = resolve }) : reply(request)
+  })
+  t.after(() => scheduler.dispose())
+  const ids = Array.from({ length: count }, (_, i) => 's' + i), selected = ids.at(-1)
+  for (const id of ids) t.after(scheduler.observe(id).retain())
+  await h.tick(); const start = requests.length; assert.equal(start, Math.ceil(count / 32))
+  const input = scheduler.observe(selected), view = input.getSnapshot(); assert.equal(view.status, 'ready')
+  const releaseInput = input.retain('foreground')
+  t.after(scheduler.observe(selected).retain('foreground')); releaseInput()
+  parked = true; await h.tick(5000)
+  const poll = requests[start]
+  assert.deepEqual(JSON.parse(JSON.stringify(poll.request.sessions)), [{ sessionId: selected, version }])
+  assert.equal(requests.length - start, count === 1 ? 1 : 2, 'a slow list batch can occupy the other slot')
+  assert(requests.slice(start + 1).every(({ request }) => request.sessions.length === 32 && request.sessions.every(row => row.sessionId !== selected)))
+  poll.resolve(ok({ rows: [{ sessionId: selected, status: 'unchanged', version }] })); await settle(); await h.tick()
+  assert.equal(input.getSnapshot(), view); assert.equal(h.timers.size, 1)
+  assert.deepEqual(requests.slice(start).map(({ request }) => request.sessions.length), count === 1 ? [1] : [1, 32, count - 33])
+  assert.equal(requests.slice(start).flatMap(({ request }) => request.sessions).filter(row => row.sessionId === selected).length, 1, 'all holders of one Session share the foreground poll')
+})
+
+test('a newly foreground due Session takes the next free slot and yields the next contested turn to the list', async t => {
+  const h = harness(), requests = []; let parked = false
+  const reply = request => ok({ rows: request.sessions.map(row => current(row.sessionId)) })
+  const scheduler = h.scheduler((request, signal) => {
+    const call = { request, signal }; requests.push(call)
+    return parked ? new Promise(resolve => { call.resolve = resolve }) : reply(request)
+  })
+  t.after(() => scheduler.dispose())
+  for (let i = 0; i < 65; i++) t.after(scheduler.observe('s' + i).retain())
+  await h.tick(); assert.equal(requests.length, 3)
+  parked = true; await h.tick(5000); assert.equal(requests.length, 5)
+  const input = scheduler.observe('s64'); t.after(input.retain('foreground'))
+  scheduler.refresh('s0'); await h.tick()
+  assert.equal(requests.length, 5, 'priority does not steal either occupied physical slot')
+  assert(requests.slice(3).every(({ signal }) => !signal.aborted), 'priority does not split or replace an in-flight list batch')
+  requests[3].resolve(reply(requests[3].request)); await settle(); await h.tick()
+  assert.equal(requests.length, 6)
+  assert.deepEqual(Array.from(requests[5].request.sessions, row => row.sessionId), ['s64'], 'a pending input is not put behind or into a slow list batch')
+  input.refresh(); await h.tick()
+  assert.equal(requests[5].signal.aborted, true); assert.equal(requests.length, 6, 'even the cancelled input still owns its slot until settlement')
+  requests[5].resolve(reply(requests[5].request)); await settle(); await h.tick()
+  assert.equal(requests.length, 7)
+  assert.deepEqual(Array.from(requests[6].request.sessions, row => row.sessionId), ['s0'], 'a queued list Session has a turn despite another pending input read')
+  requests[6].resolve(reply(requests[6].request)); await settle(); await h.tick()
+  assert.equal(requests.length, 8)
+  assert.deepEqual(Array.from(requests[7].request.sessions, row => row.sessionId), ['s64'])
+  assert.equal(h.timers.size, 1)
+})
+
+test('hiding groups input with list polls; returning visible restores priority until the last input seat releases', async t => {
+  const h = harness(), requests = []
+  const scheduler = h.scheduler(request => { requests.push(request); return ok({ rows: request.sessions.map(row => current(row.sessionId)) }) })
+  t.after(() => scheduler.dispose())
+  for (let i = 0; i < 64; i++) t.after(scheduler.observe('s' + i).retain())
+  const releaseInput = scheduler.observe('s63').retain('foreground'); t.after(releaseInput)
+  await h.tick()
+  assert.deepEqual(requests.map(({ sessions }) => sessions.length), [1, 32, 31])
+  await h.visibility('hidden'); await h.tick(29_999); assert.equal(requests.length, 3)
+  await h.tick(1)
+  assert.deepEqual(requests.slice(3).map(({ sessions }) => sessions.length), [32, 32], 'hidden polling keeps ordinary background batches and the slower cadence')
+  await h.visibility('visible'); await h.tick()
+  assert.deepEqual(requests.slice(5).map(({ sessions }) => sessions.length), [1, 32, 31])
+  assert.equal(requests[5].sessions[0].sessionId, 's63'); assert.equal(h.timers.size, 1)
+  releaseInput(); assert.equal(scheduler.observe('s63').getSnapshot().status, 'ready', 'the remaining list holder still shares the confirmed result')
+  await h.tick(5000)
+  assert.deepEqual(requests.slice(8).map(({ sessions }) => sessions.length), [32, 32])
+  assert.equal(h.timers.size, 1)
 })
 
 test('summary injection handles allocate no entries and idle eviction never breaks later same-session sharing', async t => {
