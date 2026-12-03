@@ -113,6 +113,8 @@ type InstrumentCurrentCut = Pick<InstrumentCurrentSnapshot, 'instance' | 'scope'
  * Unselected fields are absent, not empty or calculated from an incomplete view.
  */
 export type InstrumentModelCurrent = InstrumentCurrentCut & ({
+    readonly selection: 'source-health';
+} | {
     readonly selection: 'workflow';
     readonly workflows: InstrumentCurrentSnapshot['workflows'];
 } | {
