@@ -101,6 +101,12 @@ function sameInputTarget(a: InputReadIdentity | undefined, b: InputReadIdentity 
 function fullInputTarget(view: ClientSessionSnapshot): InputReadIdentity {
   return { identity: summaryReadingIdentity(view), scope: inputRecords(view)?.summary.countingScope ?? null }
 }
+function summaryInputIdentity(summary: SessionSummary): InputReadIdentity {
+  return { identity: summaryReadingIdentity(summary), scope: summary.records?.summary.countingScope ?? null }
+}
+function provesInputTarget(proof: InputReadIdentity | undefined, target: InputReadIdentity): boolean {
+  return proof?.identity === target.identity && (target.scope === null || proof.scope === target.scope)
+}
 function matchesInputRead(view: ClientSessionSnapshot, target: InputReadTarget): boolean {
   return sameInputTarget(fullInputTarget(view), target) && view.policy.collaborationEnabled === true && view.policy.display.inputSummary
 }
@@ -122,13 +128,13 @@ export class SessionObserver {
   private readonly inputWitnesses = new Map<() => InputReadTarget | undefined, () => void>()
   private inputProof: InputReadTarget | undefined
   private inputGoal: InputReadTarget | undefined
-  private requestTarget: InputReadTarget | undefined
-  private hasRead = false
+  private requestTarget: InputReadIdentity | undefined
   get pending(): number { return this.inFlight }
   getDisplay = (): EffectivePolicy['display'] | undefined => this.lastPolicy?.display
   constructor(readonly sessionId: string, private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
     private readonly takeReadSlot: () => (() => void) | undefined = () => () => {},
-    private readonly waitForReadSlot?: (retry: () => void) => () => void) {}
+    private readonly waitForReadSlot?: (retry: () => void) => () => void,
+    private readonly getSummary?: () => Observation<SessionSummary> | undefined) {}
   // Wall time also catches suspension, before the browser has delivered delayed timer callbacks.
   getSnapshot = (): Observation<ClientSessionSnapshot> => this.deadline !== undefined && Date.now() >= this.deadline ? FULL_READ_TIMEOUT : this.state
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
@@ -140,7 +146,7 @@ export class SessionObserver {
       if (released || this.closed) return
       released = true
       if (--this.holds !== 0) return
-      this.cancelRead(); this.clearTimer(); this.inputGoal = this.requestTarget = undefined; this.hasRead = false; this.state = SESSION_UNKNOWN
+      this.cancelRead(); this.clearTimer(); this.inputGoal = this.requestTarget = undefined; this.state = SESSION_UNKNOWN
     }
   }
   /** Joined by authorized input seats; all lazy handles for this Session share the target. */
@@ -170,14 +176,14 @@ export class SessionObserver {
     }
     const state = this.getSnapshot()
     if (state.status === 'ready' && matchesInputRead(state.value, target)) return
-    // A normal read observes whichever identity the Host authenticates. Coalesce
-    // only when it started with this witness (or genuinely has no prior reader).
+    // An empty full cache proves nothing about the caller of its first flight.
+    // Join only when the summary at dispatch proved the requested reader/scope.
     if (this.controller !== undefined && !this.controller.signal.aborted && Date.now() < (this.deadline ?? 0)
-      && (sameInputTarget(this.requestTarget, target) || this.requestTarget === undefined && !this.hasRead)) {
-      this.inputGoal = target; this.requestTarget = target; this.publish(SESSION_UNKNOWN)
+      && provesInputTarget(this.requestTarget, target)) {
+      this.inputGoal = target; this.publish(SESSION_UNKNOWN)
       return
     }
-    if (this.inputGoal !== undefined && sameInputTarget(this.inputGoal, target)) return
+    if (provesInputTarget(this.inputGoal, target)) return
     this.inputGoal = target
     void this.refresh(true)
   }
@@ -194,7 +200,6 @@ export class SessionObserver {
     else if (this.deadline !== undefined && Date.now() >= this.deadline) this.publish(FULL_READ_TIMEOUT)
     this.clearTimer(); this.cancelRead()
     const generation = this.generation
-    const target = this.currentInputTarget()
     if (this.inputGoal !== undefined && !this.currentGoal(this.inputGoal)) this.inputGoal = undefined
     // A superseding read can recover from one parked call, but abort/deadline is not
     // physical settlement. Retain that slot until the underlying transport finishes.
@@ -210,7 +215,8 @@ export class SessionObserver {
     this.inFlight++
     const complete = () => { this.inFlight--; releaseSlot(); if (this.retryOnSettlement) void this.refresh() }
     const request = new AbortController(); this.controller = request
-    this.requestTarget = target
+    const summary = this.getSummary?.()
+    this.requestTarget = summary !== undefined && permitsCollaboration(summary, this.sessionId) ? summaryInputIdentity(summary.value) : this.currentInputTarget()
     const deadline = Date.now() + FULL_READ_DEADLINE_MS, timeout = new Error('Session read timed out')
     this.deadline = deadline
     const timer = setTimeout(() => request.abort(timeout), FULL_READ_DEADLINE_MS)
@@ -229,7 +235,6 @@ export class SessionObserver {
         this.publish(FULL_INPUT_UNVERIFIED)
         return
       }
-      this.hasRead = true
       this.lastPolicy = value.policy
       this.publish({ status: 'ready', value, error: null })
     } catch (error) {
@@ -297,7 +302,8 @@ export class SessionObserverCache {
     return () => { this.waiting.delete(retry) }
   }
   constructor(private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
-    private readonly idleTtlMs = 60_000, private readonly maxIdle = 64) { this.visibilityDocument?.addEventListener('visibilitychange', this.onVisibility) }
+    private readonly idleTtlMs = 60_000, private readonly maxIdle = 64,
+    private readonly getSummary?: (sessionId: string) => Observation<SessionSummary>) { this.visibilityDocument?.addEventListener('visibilitychange', this.onVisibility) }
   get size(): number { return this.entries.size }
   observe(sessionId: string): SessionObservation {
     nonempty(sessionId)
@@ -305,7 +311,10 @@ export class SessionObserverCache {
       if (this.closed) throw new Error('Session observer cache has been disposed')
       this.prune()
       let entry = this.entries.get(sessionId)
-      if (entry === undefined) { entry = { observer: new SessionObserver(sessionId, this.read, this.intervalMs, this.takeReadSlot, this.waitForReadSlot), active: 0, idleSince: Date.now() }; this.entries.set(sessionId, entry) }
+      if (entry === undefined) {
+        const observer = new SessionObserver(sessionId, this.read, this.intervalMs, this.takeReadSlot, this.waitForReadSlot, () => this.getSummary?.(sessionId))
+        entry = { observer, active: 0, idleSince: Date.now() }; this.entries.set(sessionId, entry)
+      }
       entry.active++
       const cleanup = action(entry.observer), held = entry
       let released = false
@@ -722,7 +731,7 @@ function permitsSummaryDisplay(observation: Observation<SessionSummary>, session
 function verifiedInputTarget(summary: SummaryObserver, sessionId: string, requireInputDisplay = true): InputReadTarget | undefined {
   const proof = summary.getSnapshot()
   if (summary.sessionId !== sessionId || !permitsCollaboration(proof, sessionId) || requireInputDisplay && !proof.value.policy.display.inputSummary) return undefined
-  return { identity: summaryReadingIdentity(proof.value), scope: proof.value.records?.summary.countingScope ?? null, summary }
+  return { ...summaryInputIdentity(proof.value), summary }
 }
 function countText(value: unknown): string { return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : '未知' }
 function capacityText(value: unknown): string { return value === null ? '未配置' : typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : '未知' }
@@ -2621,7 +2630,8 @@ export async function apply(ctx: Context): Promise<void> {
   // prevent apply from running; all consumers instead belong to this child scope.
   await ctx.inject(['remote.mattpocockControls'], (ctx) => {
     const remote = (ctx.remote as typeof ctx.remote & { readonly mattpocockControls: ControlsRemote }).mattpocockControls
-    const observers = new SessionObserverCache((id, signal) => remote.readSession(id, signal))
+    const summaries = new SummaryScheduler((request, signal) => remote.readSummaries(request, signal))
+    const observers = new SessionObserverCache((id, signal) => remote.readSession(id, signal), undefined, undefined, undefined, id => summaries.snapshot(id))
     const notificationReading = createNotificationReading()
     const observe = (sessionId: string): SessionObservation => observers.observe(sessionId)
     const navigation = createSubagentNavigationSource(observe)
@@ -2629,7 +2639,6 @@ export async function apply(ctx: Context): Promise<void> {
     void ctx.inject(['sessions'], scoped => {
       scoped.effect(() => navigation.publish(scoped), 'collaboration: native subagent navigation')
     })
-    const summaries = new SummaryScheduler((request, signal) => remote.readSummaries(request, signal))
     const observeSummary = (sessionId: string): SummaryObserver => summaries.observe(sessionId)
     const visibility = new PolicyObserver(() => remote.readPolicy())
     ctx.effect(() => { void visibility.refresh(); return () => visibility.dispose() }, 'collaboration: committed policy visibility')

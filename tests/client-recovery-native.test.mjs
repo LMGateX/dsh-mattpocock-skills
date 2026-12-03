@@ -246,6 +246,38 @@ nativeTest('native full-first identity and same-reader revisions do not request 
   assert.strictEqual(f.container.querySelector(regionSelector), region)
 })
 
+nativeTest('native first Header read for A is not a matching B flight when input becomes enabled', async t => {
+  const initial = nativeReader('reader A')
+  initial.policy.display.inputSummary = false
+  const f = await mount(t, { components: [3], view: initial, fullMode: 'pending' })
+  assert.equal(f.initial.fullCalls.length, 1, 'the independently authorized Header has started its cold A read')
+  const [pendingA] = f.initial.pending
+  assert.equal(pendingA.signal.aborted, false)
+  assert.equal(f.container.querySelector(sectionSelector), null)
+  const composer = f.container.querySelector('textarea')
+  composer.value = 'draft while Header loads'; composer.focus()
+  const next = nativeReader('reader B'); next.policy.configurationRevision++
+  f.initial.view = next; await f.refreshSummary()
+  assert.equal(f.initial.fullCalls.length, 1, 'input has not mounted; summary B alone does not turn every Header refresh into recovery')
+  await f.render(f.initial, next.sessionId, [0, 3])
+  assert.equal(f.initial.fullCalls.length, 2, 'one B starts immediately even though Header has never completed any full read')
+  const [, pendingB] = f.initial.pending
+  assert.equal(pendingA.signal.aborted, true)
+  assert.ok(pendingB && !pendingB.signal.aborted)
+  const neutral = f.container.querySelector(sectionSelector)
+  assert.match(neutral?.textContent ?? '', /正在加载/)
+  assert.equal(neutral.querySelector('button,a'), null)
+  await React.act(async () => { pendingA.resolve(ok(initial)); await settle() })
+  assert.equal(f.container.querySelector(headerSelector), null, 'old A never appears on either seat')
+  assert.strictEqual(f.container.querySelector(sectionSelector), neutral)
+  await React.act(async () => { pendingB.resolve(ok(next)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), neutral)
+  assert.ok(neutral.querySelector(entrySelector))
+  assert.equal(f.initial.fullCalls.length, 2)
+  assert.strictEqual(f.container.querySelector('textarea'), composer)
+  assert.equal(composer.value, 'draft while Header loads'); assert.strictEqual(window.document.activeElement, composer)
+})
+
 nativeTest('native verified B coalesces with an already started matching full read', async t => {
   const f = await mount(t, { components: [3] })
   const { summary, observe } = f.props()[3]
@@ -254,10 +286,11 @@ nativeTest('native verified B coalesces with an already started matching full re
   t.after(summary.subscribe(() => {
     if (!started && summary.getSnapshot().value?.caller.principalId === next.caller.principalId) { started = true; void observe().refresh() }
   }))
-  await f.render(f.initial, next.sessionId, [0, 3])
   f.initial.mode = 'pending'; f.initial.view = next; await f.refreshSummary()
   assert.equal(started, true, 'another seat already dispatched a full request under the B light proof')
   assert.equal(f.initial.fullCalls.length, 2)
+  await f.render(f.initial, next.sessionId, [0, 3])
+  assert.equal(f.initial.fullCalls.length, 2, 'proof captured outside a mounted input also coalesces')
   assert.equal(f.initial.pending[0].signal.aborted, false, 'join, do not supersede a matching B flight')
   const neutral = f.container.querySelector(sectionSelector)
   assert.match(neutral?.textContent ?? '', /正在加载/)
