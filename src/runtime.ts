@@ -2017,14 +2017,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         signal.throwIfAborted();await check(caller,sessionId,signal).catch(error=>{signal.throwIfAborted();throw error})
         // Preparation, denial and a known replay have not issued a durable write.
         // Register synchronously before the adapter call, but keep the whole effect on this FIFO.
-        const issueCommit=(write:()=>Promise<boolean>):Promise<boolean>=>{
-          const settle=stateWrite(instanceId)
-          let resolve!:(committed:boolean)=>void,reject!:(error:unknown)=>void
-          const issued=new Promise<boolean>((yes,no)=>{resolve=yes;reject=no}).finally(settle)
-          consumptionProgram.trackCommit(instanceId,issued.then(()=>undefined))
-          try{void write().then(resolve,reject)}catch(error){reject(error)}
-          return issued
-        }
+        const issueCommit=(write:()=>Promise<boolean>)=>committing(instanceId,write)
         const applied=await instruments.apply(caller.principalId,sessionId,command,signal,issueCommit)
         let notificationFailure:string|null=null
         const canNotify=async()=>await allowsView(view,sessionId)&&await allowsView(view,view.instance.ownerSessionId)
@@ -2032,7 +2025,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const notificationId=createHash('sha256').update(JSON.stringify([view.instance.instrumentInstanceId,command.operationId])).digest('hex')
           try{await update(old=>old.notifications.some(n=>n.notificationId===notificationId)?old:{...old,notifications:[...old.notifications,{notificationId,instrumentInstanceId:view.instance.instrumentInstanceId,ownerSessionId:view.instance.ownerSessionId,businessRevision:applied.snapshot.businessRevision,authorPrincipalId:caller.principalId,state:'pending',messageId:null}]},canNotify)}catch(error){notificationFailure=String(error).slice(0,1024)}
         }
-        const historyCapture=await captureSafely(view,()=>captureBusiness(view,applied.snapshot))
+        const historyCapture=await captureSafely(view,()=>captureBusiness(view,applied.snapshot,undefined,issueCommit))
         const completed=notificationFailure===null?applied:{...applied,notificationRecording:'failed',diagnostic:notificationFailure}
         modelMutationOutcomes.set(completed,{historyCapture})
         return completed
