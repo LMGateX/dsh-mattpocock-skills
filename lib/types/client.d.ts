@@ -153,8 +153,12 @@ export declare class SummaryScheduler {
     private pump;
     private attached;
     private current;
+    private clearConfirmation;
+    private expireConfirmation;
+    private expireFlight;
     private delay;
     private fail;
+    private failWith;
     private publish;
     private run;
 }
@@ -230,13 +234,17 @@ export declare function compactInstrumentSummary(view: ClientSessionSnapshot): {
     readonly detail: string;
 };
 export declare function HeaderEntry(props: HeaderProps): ReactElement | null;
-export declare function ObservedHeaderEntry(props: PropsRuntime<'conversation.session.header.utilities'> & SessionFace): ReactElement | null;
+export declare function ObservedHeaderEntry(props: PropsRuntime<'conversation.session.header.utilities'> & SessionFace & {
+    readonly summaryGate?: SummaryObserver;
+    readonly summaryIdentity?: string;
+}): ReactElement | null;
 export declare function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null;
 interface NotificationReadingValue {
     readonly sessionId: string | null;
     readonly scope: string | null;
     readonly key: string | null;
     readonly identity: string | null;
+    readonly summaryIdentity: string | null;
 }
 interface NotificationReading {
     readonly getSnapshot: () => NotificationReadingValue;

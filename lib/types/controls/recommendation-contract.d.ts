@@ -31,7 +31,7 @@ export interface OwnerDecisionPolicyState {
     readonly epoch: OwnerDecisionPolicyEpoch | null;
 }
 export interface DecisionPolicyReader {
-    read(instance: InstrumentInstance): Promise<OwnerDecisionPolicyState>;
+    read(instance: InstrumentInstance, signal?: AbortSignal): Promise<OwnerDecisionPolicyState>;
 }
 export interface OwnerDecisionPolicySnapshot {
     readonly schemaVersion: 1;

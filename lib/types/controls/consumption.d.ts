@@ -4,11 +4,13 @@ import type { OwnerDecisionPolicyPublic } from './recommendation-contract.js';
 import type { EffectivePolicy } from './policy.js';
 import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentScope } from './instruments.js';
 import type { WindowSnapshot } from './windows.js';
-import type { ResourceView } from './resources.js';
+import type { ResourceRecord, ResourceView } from './resources.js';
 import type { WorktreeBindingCurrent } from './worktree-bindings.js';
 import type { WorktreeObservationView } from './worktree-observations.js';
 import type { NativeStopRow } from './remote-contract.js';
 import type { NativeExecutionView } from './native-executions.js';
+/** @internal Model display policy: retired borrowed claims still carry actionable lease facts. */
+export declare function resourceContributesToConsumption(row: ResourceRecord): boolean;
 /** Supplied by authenticated host associations, never parsed from a model/wire command. */
 export interface ConsumptionIdentity {
     readonly principalId: string;
@@ -114,6 +116,8 @@ export interface ConsumptionOptions {
 export interface ConsumptionResult {
     /** null means unchanged successful facts; diagnostics are always explicit text. */
     readonly text: string | null;
+    /** Program-only equality for recipient actions, never an authorization or delivery receipt. */
+    readonly actionKey?: string;
     readonly snapshot?: ConsumptionSnapshot;
     readonly freshness: 'current' | 'stale' | 'unavailable';
     readonly reason?: string;
@@ -129,6 +133,7 @@ export declare class InstrumentConsumption {
         readonly fresh: boolean;
         readonly failed: boolean;
         readonly reason?: string;
+        readonly actionKey?: string;
     } | null;
     /** A stale notice for this exact identity, or null when no snapshot was captured. */
     degraded(identity: ConsumptionIdentity, reason: string): string | null;

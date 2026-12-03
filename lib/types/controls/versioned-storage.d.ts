@@ -16,6 +16,10 @@ export interface VersionedStorage<T extends VersionedDocument> {
     read(): Promise<unknown | undefined>;
     compareAndSwap(expectedRevision: number, next: T): Promise<boolean>;
 }
+/** Trusted cleanup coordination only. Report absence after a scoped replay lookup,
+ * uncertainty at CAS submission, and no commit after an explicit CAS refusal.
+ * A rejected CAS does not clear the issued state. Never transported as request data. */
+export type CleanupWriteProgress = (issued: boolean) => void;
 /** Structural slice of DSH KvTable. The host owns schema/open/close. Every key
  * used by these adapters must be exclusively owned: no external put/delete.
  * One actual table handle in a dedicated SINGLE-TABLE unit/domain in one host.
@@ -35,6 +39,8 @@ export declare class MemoryVersionedStorage<T extends VersionedDocument> impleme
     read(): Promise<T | undefined>;
     compareAndSwap(expectedRevision: number, next: T): Promise<boolean>;
 }
+/** @internal A validated multi-row adapter owns this table even before its first row is read. */
+export declare function registerVersionedTable(table: VersionedTable<VersionedDocument>): void;
 /** Internal, synchronous lookup on an already-open, plugin-owned table. Undefined
  * means no proof capability; null means currently unprovable/unsafe. Never opens
  * a source, awaits a write, parses a body, or clears either storage failure latch. */

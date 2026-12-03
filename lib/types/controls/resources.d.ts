@@ -151,10 +151,12 @@ export interface ResourceProgram {
     /** Inspect interrupted operations, quarantine rather than auto-delete or infer idle. */
     recover(): Promise<ResourceDocument>;
 }
-export declare function parseResourceDocument(value: unknown): ResourceDocument;
+export declare const parseResourceDocument: (value: unknown) => ResourceDocument;
 export declare class MemoryResourceStorage extends MemoryVersionedStorage<ResourceDocument> {
     constructor(seed?: unknown);
 }
+/** @internal Prove the owner rows needed by automatic consumption, not Remote retirement eligibility. */
+export declare function resourceConsumptionProof(storage: ResourceStorage | undefined, workspace: string, instance: string): number | null | undefined;
 export declare function createDomainResourceStorage(table: VersionedTable<ResourceDocument>): ResourceStorage;
 export interface ResourceDependencies {
     readonly storage: ResourceStorage;
@@ -167,4 +169,5 @@ export interface ResourceDependencies {
 export declare function createResourceModule(deps: ResourceDependencies): {
     readonly resources: ResourceOperations;
     readonly program: ResourceProgram;
+    readonly listForConsumption: ResourceOperations['list'];
 };

@@ -83,14 +83,14 @@ export interface NativeTurnEndFact {
     /** Published `LlmFailure` code/message verbatim (joined for display); null when none was published. */
     readonly diagnostic: string | null;
 }
-/** A child's own log tail: its last `turn/end`, when one exists, plus the last observed turn/seq. */
+/** A child's own log tail: the latest turn's matching end, plus the observed turn/seq. */
 export interface NativeTurnObservation {
     readonly end: NativeTurnEndFact | null;
     readonly lastTurn: number | null;
     readonly lastSeq: number | null;
 }
 /** Reads ONLY one child's own log. A rejected read is unobservable, never a guessed outcome. */
-export type NativeTurnReader = (sessionId: string, signal?: AbortSignal, currentSource?: () => boolean) => Promise<NativeTurnObservation>;
+export type NativeTurnReader = (sessionId: string, signal?: AbortSignal, currentSource?: () => boolean, fromSeq?: number) => Promise<NativeTurnObservation>;
 /** One open terminal-outcome item the main agent is expected to handle. */
 export interface NativeSubagentStop {
     /** Durable dedup key: child session id + turn, plus the host runId when the host supplied one. */
@@ -127,7 +127,7 @@ interface NativeStopAdmission {
  * a reason kind this build does not recognize stays `unknown`, an aborted cause is the published
  * `TurnCancelCause` kind, and a failure diagnostic is the published `LlmFailure` code/message.
  */
-export declare function observeNativeTurn(events: readonly SessionEvent[]): NativeTurnObservation;
+export declare function observeNativeTurn(events: readonly SessionEvent[], fromSeq?: number): NativeTurnObservation;
 export interface ContinuableChildRequest {
     readonly provider: 'spawn' | 'fork';
     readonly label: string;
@@ -227,7 +227,10 @@ export interface RuntimeFacade {
     snapshotAdmissible?(agent: Agent, stepKey: string, message: UserMessage): boolean;
     postExecute?(caller: HostCaller, exec: ToolExecution, result: Readonly<ToolExecutionResult>, stepKey?: string): Promise<void>;
     assign?(caller: HostCaller, request: HostJson, signal: AbortSignal): Promise<unknown>;
-    serializePolicyPermission?<T>(effect: () => Promise<T>): Promise<T>;
+    /** Explicit-write callers validate and reread inside the FIFO before issuing a real write. */
+    serializePolicyPermission?<T>(effect: (issueWrite?: <R>(write: () => Promise<R>) => Promise<R>) => Promise<T>, options?: {
+        readonly explicitWrite: true;
+    }): Promise<T>;
     notificationCommitted?(ownerSessionId: string, notificationId: string, messageId: string): Promise<void>;
     context?(caller: HostCaller): string;
     dispose(): Promise<void>;
@@ -249,6 +252,17 @@ export type CaptureSource<T> = {
 } | {
     readonly opening: Promise<T>;
 };
+export type ConsumptionStorage = 'records' | 'windows' | 'resources';
+export interface NativeSubagentCountState {
+    readonly revision: number;
+    readonly known: boolean;
+    readonly reason: string | null;
+    readonly available: boolean;
+    readonly memberSessionIds?: readonly string[];
+    readonly liveMembershipToken?: string;
+    /** Separate exact native root, not an authorization or creator-ancestry grant. */
+    readonly foreignSessionIds?: ReadonlySet<string>;
+}
 export interface HostPorts {
     readonly controlsStorage: ControlsStorage;
     readonly instrumentStorage: InstrumentStorage;
@@ -258,8 +272,10 @@ export interface HostPorts {
     captureWindowStorage?(): CaptureSource<WindowStorage>;
     /** @internal History catch-up only. A pending/failed open is not a pure read. */
     captureResourceStorage?(): CaptureSource<ResourceStorage>;
+    /** @internal Open a needed automatic source before sampling its proof. No-op for an opened handle. */
+    prepareConsumptionStorage?(source: ConsumptionStorage): Promise<unknown> | undefined;
     /** @internal Previously opened, synchronous source-health and row-identity proof. */
-    consumptionStorageProof?(instanceId: string, coordinator: boolean): readonly (number | null | undefined)[];
+    consumptionStorageProof?(instanceId: string, coordinator: boolean, workspaceId: string): readonly (number | null | undefined)[];
     readonly authority: ControlsAuthority;
     /** Resolve the trusted root policy without opening or creating an instrument instance. */
     readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>;
@@ -304,14 +320,7 @@ export interface HostPorts {
     /** Monotone native-count state revision; part of snapshot freshness, never a count. */
     nativeSubagentCountRevision(ownerSessionId: string): number;
     /** Optional synchronous freshness proof. Missing membership coverage conservatively disables projection reuse. */
-    nativeSubagentCountState?(ownerSessionId: string): {
-        readonly revision: number;
-        readonly known: boolean;
-        readonly reason: string | null;
-        readonly available: boolean;
-        readonly memberSessionIds?: readonly string[];
-        readonly liveMembershipToken?: string;
-    };
+    nativeSubagentCountState?(ownerSessionId: string, live?: ReadonlyMap<string, Agent>): NativeSubagentCountState;
     openRuntimeStorage<T extends {
         readonly revision: number;
     }>(parse: (value: unknown) => T): Promise<VersionedStorage<T>>;
@@ -319,7 +328,7 @@ export interface HostPorts {
         readonly revision: number;
     }>(suffix: string, parse: (value: unknown) => T): Promise<VersionedStorage<T>>;
     readPolicyGrants(): Promise<PolicyGrants>;
-    sessionFacts(sessionId: string, signal?: AbortSignal): Promise<SessionFacts>;
+    sessionFacts(sessionId: string, signal?: AbortSignal, liveOnly?: Agent): Promise<SessionFacts>;
     /** Native acceptance/live facts are not durability; false never certifies persistence. */
     flushSession?(sessionId: string, signal: AbortSignal): Promise<boolean>;
     /** Authority checks are repeated at effect boundaries; never wire-supplied principals. */

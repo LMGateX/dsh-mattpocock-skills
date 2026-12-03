@@ -33,7 +33,7 @@ export declare class OwnerDecisionPolicyStore implements DecisionPolicyReader {
     private readonly options;
     constructor(options: OwnerDecisionPolicyStoreOptions);
     private load;
-    read(input: InstrumentInstance): Promise<OwnerDecisionPolicyState>;
+    read(input: InstrumentInstance, signal?: AbortSignal): Promise<OwnerDecisionPolicyState>;
     save(input: InstrumentInstance, request: OwnerDecisionPolicySaveRequest, inputAuthor: OperatorAuthor): Promise<OwnerDecisionPolicyStoreResult>;
 }
 export {};

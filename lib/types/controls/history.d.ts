@@ -1,6 +1,6 @@
 import type { InstrumentInstance } from './state.js';
 import { MemoryVersionedStorage } from './versioned-storage.js';
-import type { VersionedStorage, VersionedTable } from './versioned-storage.js';
+import type { CleanupWriteProgress, VersionedStorage, VersionedTable } from './versioned-storage.js';
 export type HistoryJSON = null | boolean | number | string | readonly HistoryJSON[] | {
     readonly [key: string]: HistoryJSON;
 };
@@ -76,6 +76,7 @@ export interface HistoryActionRecord {
     readonly action: HistoryAction;
     readonly source: HistorySource;
     readonly capturedAt: number;
+    readonly cleanupBatchId?: string;
 }
 export interface HistoryApplyResult {
     readonly revision: number;
@@ -122,7 +123,13 @@ export interface HistoryDetail {
     readonly missingHistoryIds: readonly string[];
     readonly coverage: HistoryCoverage;
     readonly notRecorded: boolean;
+    readonly referenceCoverage: readonly {
+        readonly historyId: string;
+        readonly status: HistoryReferenceCoverage;
+    }[];
 }
+export type HistoryReferenceCoverage = 'captured' | 'not-captured' | 'purged';
+export declare function historyReferenceCoverage(row: HistoryRow): HistoryReferenceCoverage | undefined;
 export declare function initialHistoryDocument(instance: InstrumentInstance): HistoryDocument;
 export declare const parseHistoryDocument: (value: unknown) => HistoryDocument;
 export declare class MemoryHistoryStorage extends MemoryVersionedStorage<HistoryDocument> {
@@ -145,6 +152,9 @@ export declare class SessionHistory {
     }>;
     activeContext(): Promise<readonly HistorySummary[]>;
     apply(input: HistoryAction, trustedSource: HistorySource, signal?: AbortSignal): Promise<HistoryApplyResult>;
+    /** Scoped cleanup only: retain exactly which rows this plan newly suppressed, in the same CAS. */
+    suppressCleanupBatch(batchId: string, historyIds: readonly string[], trustedSource: HistorySource, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<number>;
+    private applyAction;
     /** Aggregate documents already are lossless materializations, not destructive event replay. */
     compact(): Promise<{
         readonly revision: number;

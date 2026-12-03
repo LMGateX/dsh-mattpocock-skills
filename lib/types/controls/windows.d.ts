@@ -1,7 +1,7 @@
 import type { WorkspaceControls } from './index.js';
 import type { InstrumentAuthority, InstrumentScope } from './instruments.js';
 import type { InstrumentInstance } from './state.js';
-import type { VersionedTable } from './versioned-storage.js';
+import type { CleanupWriteProgress, VersionedTable } from './versioned-storage.js';
 /** Actual host execution observation coverage; never an advisory reservation gate. */
 export type WindowCapability = 'unsupported' | 'cooperative';
 export type ExecutionState = 'reserved' | 'accepted' | 'scheduled' | 'running' | 'stopping' | 'unknown' | 'released';
@@ -246,8 +246,8 @@ export interface WindowProgramPort {
     reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>;
     receipt(receipt: ExecutionReceipt): Promise<ReceiptResult>;
     reconcileKnowledge(principal: string, sessionId: string, observation: RuntimeObservation): Promise<ReceiptResult>;
-    compactHistory(principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal): Promise<WindowHistoryResult>;
-    purgeHistory(principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal): Promise<WindowHistoryResult>;
+    compactHistory(principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WindowHistoryResult>;
+    purgeHistory(principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WindowHistoryResult>;
 }
 export interface WindowOptions {
     /** Shared by coordinators in one host lifetime; MUST change on host restart. */

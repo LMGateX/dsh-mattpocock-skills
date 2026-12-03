@@ -2,6 +2,7 @@ import type { DecisionPolicyReader, RecommendationOutcome } from './recommendati
 import type { WorkspaceControls } from './index.js';
 import type { InstrumentInstance } from './state.js';
 import type { InstrumentStorage } from './instrument-storage.js';
+import type { CleanupWriteProgress } from './versioned-storage.js';
 import type { InstrumentAuthor, InstrumentCommand, InstrumentEvent, WorkflowRecord, TicketRecord, TaskReferenceRecord, DecisionRecord, DecisionViewValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, Change } from './instrument-state.js';
 export type InstrumentScope = {
     readonly kind: 'coordinator';
@@ -149,9 +150,9 @@ export declare class SessionInstruments {
     /** @internal Projection of one freshly authorized read cut. The Runtime owns both
      * authorization barriers; this source method has no Remote or model tool entry point. */
     readSummaryAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal?: AbortSignal): Promise<InstrumentSummary>;
-    apply(principal: string, sessionId: string, input: InstrumentCommand): Promise<InstrumentApplyResult>;
-    compact(principal: string, sessionId: string, input: InstrumentCompactInput, signal?: AbortSignal): Promise<InstrumentCleanupResult>;
-    purgeHistory(principal: string, sessionId: string, input: InstrumentPurgeHistoryInput, signal?: AbortSignal): Promise<InstrumentCleanupResult>;
+    apply(principal: string, sessionId: string, input: InstrumentCommand, signal?: AbortSignal, commit?: (write: () => Promise<boolean>) => Promise<boolean>): Promise<InstrumentApplyResult>;
+    compact(principal: string, sessionId: string, input: InstrumentCompactInput, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<InstrumentCleanupResult>;
+    purgeHistory(principal: string, sessionId: string, input: InstrumentPurgeHistoryInput, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<InstrumentCleanupResult>;
     private cleanupAccess;
     private cleanupResult;
     private context;

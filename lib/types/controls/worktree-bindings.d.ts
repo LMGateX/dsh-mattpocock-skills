@@ -1,6 +1,6 @@
 import type { InstrumentInstance } from './state.js';
 import type { InstrumentAuthor } from './instrument-state.js';
-import type { VersionedStorage } from './versioned-storage.js';
+import type { CleanupWriteProgress, VersionedStorage } from './versioned-storage.js';
 export interface WorktreeBindingIntent {
     readonly operationId: string;
     readonly parentSessionId: string;
@@ -162,8 +162,8 @@ export interface WorktreeBindingOutcome {
     readonly diagnostic?: string;
 }
 export interface WorktreeBindings {
-    compact(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsCompact, signal?: AbortSignal): Promise<WorktreeBindingsCleanupResult>;
-    purgeHistory(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsPurgeHistory, signal?: AbortSignal): Promise<WorktreeBindingsCleanupResult>;
+    compact(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsCompact, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WorktreeBindingsCleanupResult>;
+    purgeHistory(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsPurgeHistory, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WorktreeBindingsCleanupResult>;
     recordOutcome(owner: InstrumentInstance, operationId: string, outcome: WorktreeBindingOutcome, actualAuthor: InstrumentAuthor): Promise<WorktreeBindingRow>;
     reconcile(owner: InstrumentInstance, operationId: string, actualHeader: WorktreeBindingHeader | null, actualAuthor: InstrumentAuthor): Promise<WorktreeBindingRow>;
     updateBusiness(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingBusinessUpdate): Promise<WorktreeBindingRow>;
