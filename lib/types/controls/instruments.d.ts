@@ -99,7 +99,7 @@ export type InstrumentCurrentDecision = Omit<DecisionRecord, 'history' | 'creato
     readonly provenance: InstrumentCurrentProvenance;
     readonly view: DecisionViewValue;
 };
-/** Authorized current bodies for model projection/detail; never contains histories or changes.
+/** Authorized current bodies and full summary; never contains histories or changes.
  * Bodies are intentionally complete here: the model adapter owns its byte budget and locators.
  */
 export interface InstrumentCurrentSnapshot extends Omit<InstrumentSnapshot, 'workflows' | 'tickets' | 'taskReferences' | 'decisions' | 'changes' | 'historyCoverage'> {
@@ -108,6 +108,29 @@ export interface InstrumentCurrentSnapshot extends Omit<InstrumentSnapshot, 'wor
     readonly taskReferences: readonly InstrumentCurrentTaskReference[];
     readonly decisions: readonly InstrumentCurrentDecision[];
 }
+type InstrumentCurrentCut = Pick<InstrumentCurrentSnapshot, 'instance' | 'scope' | 'revision' | 'businessRevision' | 'viewerRevision'>;
+/** @internal One authorized model collection or its current source dependencies.
+ * Unselected fields are absent, not empty or calculated from an incomplete view.
+ */
+export type InstrumentModelCurrent = InstrumentCurrentCut & ({
+    readonly selection: 'workflow';
+    readonly workflows: InstrumentCurrentSnapshot['workflows'];
+} | {
+    readonly selection: 'ticket';
+    readonly tickets: InstrumentCurrentSnapshot['tickets'];
+} | {
+    readonly selection: 'task-reference';
+    readonly taskReferences: InstrumentCurrentSnapshot['taskReferences'];
+} | {
+    readonly selection: 'decision';
+    readonly decisions: InstrumentCurrentSnapshot['decisions'];
+} | {
+    readonly selection: 'status-count';
+    readonly statusCounts: InstrumentCurrentSnapshot['summary']['statusCounts'];
+} | ({
+    readonly selection: 'pending-release';
+} & Pick<InstrumentCurrentSnapshot, 'workflows' | 'tickets'>));
+export type InstrumentModelCurrentSelection = InstrumentModelCurrent['selection'];
 /** Current authorized badge facts; no retained versions, changes or decision bodies. */
 export interface InstrumentSummary {
     readonly instance: InstrumentInstance;
@@ -141,10 +164,14 @@ export declare class SessionInstruments {
     private readonly decisionPolicy?;
     constructor(controls: WorkspaceControls, storage: InstrumentStorage, authority: InstrumentAuthority, now?: () => number, decisionPolicy?: DecisionPolicyReader | undefined);
     private policyState;
+    private supportDecisions;
     private supportSnapshot;
     private refreshWriteContext;
     private applyResult;
     read(principal: string, sessionId: string, filter?: InstrumentFilter, signal?: AbortSignal): Promise<InstrumentSnapshot>;
+    private currentCut;
+    /** @internal Same authenticated, current source cut as readCurrent; projects only the selected collection. */
+    readModelCurrent(principal: string, sessionId: string, selection: InstrumentModelCurrentSelection, signal?: AbortSignal): Promise<InstrumentModelCurrent>;
     readCurrent(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentCurrentSnapshot>;
     readSummary(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentSummary>;
     /** @internal Projection of one freshly authorized read cut. The Runtime owns both

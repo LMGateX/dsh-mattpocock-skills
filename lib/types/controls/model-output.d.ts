@@ -88,6 +88,7 @@ export declare function createModelOutput(options?: {
     representationVersion?: number;
 }): {
     pageCursor(binding: ModelBinding, query: unknown, sourceVersion: unknown, lastKey: string): string;
+    preparePageCursor: (binding: ModelBinding, query: unknown, cursor: string) => (freshBinding: ModelBinding, sourceVersion: unknown) => string;
     readPageCursor(binding: ModelBinding, query: unknown, sourceVersion: unknown, cursor: string): string;
     locator(binding: ModelBinding, source: ModelSource): string;
     /** Size the exact wire token with no body access. Every digest is 64 ASCII bytes,

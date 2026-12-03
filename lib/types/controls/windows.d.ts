@@ -221,6 +221,18 @@ export interface WindowSnapshot {
         readonly depth: NativeRunningDepth | null;
     };
 }
+export interface WindowModelRowSelection {
+    readonly tickets?: boolean;
+    readonly executions?: boolean;
+}
+/** Authorized durable ledger cut. Unselected rows and live window summaries are absent. */
+export interface WindowModelRows {
+    readonly instance: InstrumentInstance;
+    readonly revision: number;
+    readonly scope: InstrumentScope;
+    readonly tickets?: readonly TicketLease[];
+    readonly executions?: readonly ExecutionWindowView[];
+}
 export interface TicketWindowResult {
     readonly appliedRevision: number;
     readonly replayed: boolean;
@@ -243,6 +255,7 @@ export interface ReceiptResult {
 }
 /** Object capability captured only by trusted construction; never serialize as a tool. */
 export interface WindowProgramPort {
+    readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows>;
     reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>;
     receipt(receipt: ExecutionReceipt): Promise<ReceiptResult>;
     reconcileKnowledge(principal: string, sessionId: string, observation: RuntimeObservation): Promise<ReceiptResult>;
@@ -271,7 +284,7 @@ export declare class MemoryWindowStorage implements WindowStorage {
 }
 /** Dedicated SINGLE-TABLE domain/handle. No cross-process or sibling-table CAS. */
 export declare function createDomainWindowStorage(table: VersionedTable<WindowDocument>): WindowStorage;
-/** Two-operation BUSINESS interface. All S mutations live in private closures. */
+/** Two-operation BUSINESS interface. Program operations live in private closures. */
 export declare class SessionWindows {
     #private;
     constructor(controls: WorkspaceControls, storage: WindowStorage, authority: InstrumentAuthority, options: WindowOptions);

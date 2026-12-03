@@ -194,7 +194,7 @@ export interface RuntimeFacade {
     } | null;
     /** Required production model-only reads. Missing capability is an explicit error, never full-read fallback. */
     readModelIdentity?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<import('./model-tools.js').ModelIdentity>;
-    readModelCurrent?(caller: HostCaller, sessionId: string, signal: AbortSignal, kind?: import('./model-tool-contract.js').RecordQueryKind): Promise<import('./model-tools.js').ModelCurrent>;
+    readModelCurrent?(caller: HostCaller, sessionId: string, signal: AbortSignal, kind?: import('./model-tool-contract.js').RecordQueryKind | 'worktree-overview'): Promise<import('./model-tools.js').ModelCurrent>;
     readModelSource?(caller: HostCaller, sessionId: string, selector: {
         readonly domain: string;
         readonly key: string;
