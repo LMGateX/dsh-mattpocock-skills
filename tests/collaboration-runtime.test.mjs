@@ -148,6 +148,54 @@ test('an uncertain assignment keeps the confirmed binding and child identity and
  assert.equal(assignCalls,1,'replay never re-attempts assignment')
 })
 
+test('delegate preserves an accepted child and distinguishes lost acknowledgements from known non-commit',async t=>{
+ for(const effect of ['binding','assignment'])for(const ack of ['lost','false','not-committed'])await t.test(`${effect}: ${ack}`,async t=>{
+  const f=await fixture(t,{initialPolicy:policy()}),calls=installCreation(f),native=f.ports.createContinuable
+  await f.apply('put-workflow',{value:workflow})
+  await f.apply('put-ticket',{localTicketId:'A',value:ticket()})
+  const units=f.ports.openUnitStorage.bind(f.ports)
+  let row=effect==='assignment'?await f.units.get('runtime_bindings').read():undefined
+  let submitted=0,armed=true
+  const isEffect=next=>effect==='binding'?next.rows.some(row=>row.value.outcome==='confirmed'):next.assignments.length>0
+  function open(parse){
+   const persist=next=>{
+    if(armed&&ack==='not-committed'&&isEffect(next)){submitted+=1;throw Object.assign(new Error('write not committed'),{committed:false})}
+    row=structuredClone(next)
+    if(armed&&ack==='lost'&&isEffect(next)){submitted+=1;throw new Error('acknowledgement unavailable')}
+   }
+   const storage=core.createDomainVersionedStorage({
+    get(){return row},async put(_,next){persist(next)},async update(_,mutate){const next=mutate(row);persist(next);return next},
+   },'data',parse)
+   return {read:storage.read.bind(storage),async compareAndSwap(rev,next){
+    if(armed&&ack==='false'&&isEffect(next)){submitted+=1;return false}
+    return storage.compareAndSwap(rev,next)
+   }}
+  }
+  let current
+  if(effect==='binding')f.ports.openUnitStorage=(name,parse)=>name.startsWith('worktrees_')?Promise.resolve(current??=open(parse)):units(name,parse)
+  else f.ports.openRuntimeStorage=parse=>Promise.resolve(current??=open(parse))
+  await f.reopen()
+  f.ports.createContinuable=async(exec,request)=>{const receipt=await native(exec,request);await f.created(f.agents.get(receipt.childId));return receipt}
+  const request={description:'Build A',prompt:'Implement A',worktree:'/trees/A',operationId:`${effect}-${ack}`,workflowId:'flow',ticketIds:['A']}
+  const result=await f.runtime.delegate(caller('root'),request,f.exec())
+  assert.equal(result.creation,'accepted')
+  assert.equal(result.childId,calls[0].childId)
+  assert.equal(submitted,ack==='false'?32:1)
+  assert.equal(isEffect(row),ack==='lost','only the lost acknowledgement persisted the effect')
+  assert.equal(result.binding,effect==='binding'?(ack==='lost'?'unknown':'unconfirmed'):'confirmed')
+  assert.equal(result.assignment,effect==='assignment'?(ack==='lost'?'unknown':'failed'):'not-attempted')
+  if(ack!=='false')await assert.rejects(current.read(),{code:'storage-uncertain'})
+  // Reopen a fresh handle: current evidence may now be available, but not change the old receipt.
+  current=undefined;armed=false;await f.reopen()
+  const replay=await f.runtime.delegate(caller('root'),request,f.exec())
+  assert.deepEqual([replay.childId,replay.binding,replay.assignment,replay.replayed],[result.childId,result.binding,result.assignment,true])
+  assert.equal(replay.recovery.binding,effect==='binding'&&ack!=='lost'?'unknown':'confirmed')
+  assert.equal(replay.recovery.assignment,effect==='assignment'&&ack==='lost'?'granted':'unknown')
+  assert.equal(calls.length,1)
+  if(effect==='binding')assert.deepEqual((await f.read(result.childId)).records.scope,{kind:'assigned',workflowId:null,ticketIds:[]})
+ })
+})
+
 test('replaying a legacy failed result reports conservative effects and never dispatches or grants',async t=>{
  const f=await fixture(t,{initialPolicy:policy()}),calls=installCreation(f)
  await f.apply('put-workflow',{value:workflow})

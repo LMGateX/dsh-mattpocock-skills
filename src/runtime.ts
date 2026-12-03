@@ -51,9 +51,19 @@ function parseDelegationJournal(input:unknown):DelegationJournal {
 type DelegationBinding = 'confirmed' | 'unconfirmed' | 'unknown'
 type DelegationAssignment = 'granted' | 'not-attempted' | 'failed' | 'unknown'
 interface DelegationRecovery { readonly binding: DelegationBinding; readonly assignment: DelegationAssignment }
-/** A rejected write may have committed; only this code means the effect is unknown rather than failed. */
+/** A rejected write may have committed; an explicit non-commit is stronger evidence. */
 function storageUncertain(error: unknown): boolean {
-  return error !== null && typeof error === 'object' && (error as { readonly code?: unknown }).code === 'storage-uncertain'
+  return error !== null && typeof error === 'object' && (error as { readonly code?: unknown }).code === 'storage-uncertain' && !storageNotCommitted(error)
+}
+function storageNotCommitted(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && (error as { readonly committed?: unknown }).committed === false
+}
+/** Normalize only a rejection from the submitted CAS. A false result is not uncertainty. */
+async function delegationCAS(write:()=>Promise<boolean>):Promise<boolean> {
+  try{return await write()}catch(error){
+    if(storageNotCommitted(error)||storageUncertain(error))throw error
+    throw new ControlsError('storage-uncertain','delegation write acknowledgement unavailable: '+String(error))
+  }
 }
 /** Current verifiable binding. Only an accepted creation with a confirmed actual header is
  * confirmed; an explicit rejection is unconfirmed; pending/accepted-unknown rows stay unknown. */
@@ -326,6 +336,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   },ports.authority)
   const storage=await ports.openRuntimeStorage(parseRuntimeDocument)
   const nativeDispatch=new AsyncLocalStorage<Dispatch>()
+  const delegateAssignmentWrite=new AsyncLocalStorage<true>()
   const cachedSessions=new Map<string,SessionControlsView>(), nativeWindows=new Map<string,boolean>()
   const observationFailures=new Map<string,string>(), unattributedObservationFailures=new Map<string,string>()
   // Replay log reads may recover independently, unlike an unconfirmed observation write.
@@ -345,7 +356,12 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     managedExecutions.set(agent.id,execution)
   }
   const worktreeStores=new Map<string,VersionedStorage<WorktreeBindingsDocument>>()
-  const worktrees=createWorktreeBindings(owner=>{const store=worktreeStores.get(owner);if(!store)throw new ControlsError('invalid-state','worktree storage unopened');return store})
+  const worktreeStorageFor=(owner:string)=>{const store=worktreeStores.get(owner);if(!store)throw new ControlsError('invalid-state','worktree storage unopened');return store}
+  const worktrees=createWorktreeBindings(worktreeStorageFor)
+  const delegationConfirmation=createWorktreeBindings(owner=>{
+    const store=worktreeStorageFor(owner)
+    return {read:()=>store.read(),compareAndSwap:(revision,next)=>delegationCAS(()=>store.compareAndSwap(revision,next))}
+  })
   const openWorktrees=async(view:SessionControlsView)=>{const owner=view.instance.ownerSessionId;if(!worktreeStores.has(owner))worktreeStores.set(owner,await ports.openUnitStorage('worktrees_'+createHash('sha256').update(view.instance.instrumentInstanceId).digest('hex').slice(0,48),parseWorktreeBindingsDocument));return worktrees}
   const observationStores=new Map<string,VersionedStorage<WorktreeObservationsDocument>>()
   const observations=createWorktreeObservations(owner=>{const store=observationStores.get(owner);if(!store)throw new ControlsError('invalid-state','worktree observation storage unopened');return store})
@@ -592,7 +608,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if(candidate.assignments!==old.assignments){
           const beforeAssignments=new Set(old.assignments),afterAssignments=new Set(candidate.assignments)
           const affected=new Set([...beforeAssignments,...afterAssignments].filter(row=>!beforeAssignments.has(row)||!afterAssignments.has(row)).map(row=>row.instrumentInstanceId))
-          swapped=await writeSnapshotAuthority(affected,()=>storage.compareAndSwap(old.revision,next))
+          const write=()=>storage.compareAndSwap(old.revision,next)
+          swapped=await writeSnapshotAuthority(affected,()=>delegateAssignmentWrite.getStore()===true?delegationCAS(write):write())
         }else swapped=await storage.compareAndSwap(old.revision,next)
       }finally{for(const finish of settle)finish()}
       if(swapped){
@@ -2664,13 +2681,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if(facts.header.origin!=='subagent'||facts.header.parentSession!==caller.sessionId){binding='unconfirmed';throw new ControlsError('association-conflict','native parent differs from actual caller')}
         if(registry&&typeof facts.header.cwd!=='string'){binding='unconfirmed';throw new ControlsError('association-conflict','native child cwd is unavailable')}
         if(registry){
-          try{await queue.run(async()=>{await requireDelegationPolicy();return registry.confirm(view.instance,operationId,{sessionId:facts.header.id,parentSessionId:facts.header.parentSession!,cwd:facts.header.cwd!},caller)})}
+          try{await queue.run(async()=>{await requireDelegationPolicy();return delegationConfirmation.confirm(view.instance,operationId,{sessionId:facts.header.id,parentSessionId:facts.header.parentSession!,cwd:facts.header.cwd!},caller)})}
           catch(error){binding=storageUncertain(error)?'unknown':'unconfirmed';throw error}
         }
         binding='confirmed'
         // Assignment is a separate effect after a confirmed binding: a submission failure neither
         // rolls the binding back nor changes the accepted child identity.
-        try{await facade.assign!(caller,{sessionId:receipt.childId,workflowId,ticketIds},exec.signal)}
+        try{await delegateAssignmentWrite.run(true,()=>facade.assign!(caller,{sessionId:receipt.childId,workflowId,ticketIds},exec.signal))}
         catch(error){assignment=storageUncertain(error)?'unknown':'failed';throw error}
         assignment='granted'
       }catch(error){
