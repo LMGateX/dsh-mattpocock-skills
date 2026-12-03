@@ -131,6 +131,7 @@ for (const change of ['principal', 'instance', 'workspace']) nativeTest('native 
   next.policy.configurationRevision++
   next.records.summary.pendingUserDecisionCount = 9
   f.initial.view = next
+  f.initial.mode = 'pending'
   await React.act(async () => {
     f.props()[3].summary.refresh()
     await settle()
@@ -138,11 +139,16 @@ for (const change of ['principal', 'instance', 'workspace']) nativeTest('native 
     previous.click()
     assert.equal(f.initial.openedTabs.length, 1, 'even the old render cannot use the newly verified summary to open')
   })
-  assert.equal(f.initial.fullCalls.length, 1, 'the previous complete reading is held while the smaller result changes')
+  assert.equal(f.initial.pending.length, 1, 'new lightweight permission starts exactly one replacement full read')
+  assert.equal(f.initial.fullCalls.length, 2, 'mounted input and header share that read')
   assert.equal(f.container.querySelector(headerSelector), null, 'withdraw the previous identity and count before a new complete read')
   assert.equal(f.container.querySelector(entrySelector), null, 'the input does not reuse the previous reading either')
+  const neutral = f.container.querySelector(sectionSelector)
+  assert.match(neutral?.textContent ?? '', /正在加载/, 'current permission can display a neutral shell while the new reader waits')
+  assert.equal(neutral.querySelector('button,a'), null)
 
-  await f.refresh()
+  await React.act(async () => { f.initial.pending[0].resolve(ok(next)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), neutral, 'the verified shell becomes current in place')
   const current = f.container.querySelector(headerSelector)
   assert.ok(current); assert.match(current.getAttribute('aria-label'), /待用户裁决 9/)
   const hidden = structuredClone(next)
@@ -151,7 +157,161 @@ for (const change of ['principal', 'instance', 'workspace']) nativeTest('native 
   assert.equal(f.container.querySelector(headerSelector)?.tagName, 'SPAN', 'a currently closed panel is represented as noninteractive')
   assert.equal(f.initial.fullCalls.length, 2, 'a smaller policy result suffices to remove the action')
 })
-nativeTest('a genuinely different native registry with the same Session fences old reading and performs a fresh read', async t => {
+function nativeReader(name) {
+  const view = snapshot()
+  view.caller.principalId = name
+  view.policy.configurationRevision++
+  view.records.decisions[0].value.question = 'Question for ' + name
+  view.records.decisions[0].value.options = [{ key: 'continue', label: 'Continue' }]
+  return view
+}
+
+nativeTest('native full handoff coalesces two inputs and fences parked A and B when C is verified', async t => {
+  let captures = 0
+  const f = await mount(t, { components: [0, 3, 0], view: nativeReader('reader A'), inputActions: {
+    captureInsertion() { captures++; return { start: 0, end: 0, draftRev: 1 } }, insertText() { assert.fail('old draft action') },
+  } })
+  await open(f)
+  const sectionNodes = [...f.container.querySelectorAll(sectionSelector)]
+  assert.equal(sectionNodes.length, 2)
+  const composer = f.container.querySelector('textarea')
+  const staleInsert = f.container.querySelector('[aria-label="插入选项：Continue"]')
+  assert.ok(staleInsert && !staleInsert.disabled)
+  composer.value = 'unsent native draft'; composer.focus()
+  f.initial.mode = 'pending'
+  await React.act(async () => { void f.props()[3].observe().refresh(); await settle() })
+  const [old] = f.initial.pending
+  assert.equal(old.signal.aborted, false)
+  f.initial.view = nativeReader('reader B')
+  await React.act(async () => {
+    f.props()[3].summary.refresh(); await settle()
+    staleInsert.click()
+    assert.equal(captures, 0, 'old draft callback is fenced even before committing B')
+  })
+  assert.equal(old.signal.aborted, true, 'a known A attempt must not delay the replacement until its deadline')
+  const [, pendingB] = f.initial.pending
+  assert.ok(pendingB && !pendingB.signal.aborted)
+  assert.equal(f.initial.fullCalls.length, 3, 'initial, parked A, and one shared B')
+  const assertNeutral = () => {
+    const now = f.container.querySelectorAll(sectionSelector)
+    assert.equal(now.length, sectionNodes.length)
+    sectionNodes.forEach((section, i) => {
+      assert.strictEqual(now[i], section, 'the native section survives a pending handoff')
+      assert.match(section.textContent, /正在加载/)
+      assert.equal(section.querySelector('button,a'), null)
+      assert.doesNotMatch(section.textContent, /待你裁决 1|Question for /)
+    })
+    assert.equal(f.container.querySelector(regionSelector), null)
+    assert.strictEqual(f.container.querySelector('textarea'), composer)
+    assert.equal(composer.value, 'unsent native draft'); assert.strictEqual(window.document.activeElement, composer)
+  }
+  assertNeutral()
+  await f.render(); assertNeutral()
+  assert.equal(f.initial.fullCalls.length, 3, 'same-registry handles must not repeat a B flight')
+  const readerC = nativeReader('reader C'); readerC.policy.configurationRevision++
+  f.initial.view = readerC; await f.refreshSummary()
+  assert.equal(pendingB.signal.aborted, true)
+  assert.equal(f.initial.fullCalls.length, 3, 'two parked physical calls still fill the local budget')
+  assertNeutral()
+  await React.act(async () => { old.reject(new Error('old A transport failed')); await settle() })
+  const pendingC = f.initial.pending[2]
+  assert.ok(pendingC && !pendingC.signal.aborted, 'one C starts right when the parked A slot settles')
+  assertNeutral()
+  await React.act(async () => { pendingC.resolve(ok(readerC)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), sectionNodes[0], 'C content arrives in the original section')
+  assert.equal(f.container.querySelector(regionSelector), null, 'selection cannot cross an identity boundary')
+  await React.act(async () => { pendingB.resolve(ok(nativeReader('reader B'))); await settle() })
+  assert.equal(f.initial.fullCalls.length, 4)
+  assert.strictEqual(window.document.activeElement, composer)
+  await open(f)
+  assert.match(f.container.querySelector(regionSelector).textContent, /Question for reader C/)
+  assert.doesNotMatch(f.container.textContent, /Question for reader [AB]/)
+})
+
+nativeTest('native full-first identity and same-reader revisions do not request a replacement', async t => {
+  const f = await mount(t, { components: [0, 3] })
+  await open(f)
+  const next = nativeReader('reader B'); f.initial.view = next
+  await f.refresh()
+  assert.equal(f.props()[1].observer.getSnapshot().value.caller.principalId, 'reader B')
+  assert.equal(f.container.querySelector(sectionSelector), null, 'B full cannot borrow the previous small A display proof')
+  await f.refreshSummary()
+  assert.equal(f.initial.fullCalls.length, 2, 'an already available B needs no supplementary full read')
+  const { region } = await open(f), section = f.container.querySelector(sectionSelector)
+  const revision = structuredClone(next); revision.records.businessRevision++; revision.records.summary.pendingUserDecisionCount++
+  revision.policy.configurationRevision++; f.initial.view = revision
+  await f.refreshSummary(); await f.render()
+  assert.equal(f.initial.fullCalls.length, 2, 'same-reader business and policy revisions/reinjection are not identity changes')
+  assert.strictEqual(f.container.querySelector(sectionSelector), section)
+  assert.strictEqual(f.container.querySelector(regionSelector), region)
+})
+
+nativeTest('native verified B coalesces with an already started matching full read', async t => {
+  const f = await mount(t, { components: [3] })
+  const { summary, observe } = f.props()[3]
+  const next = nativeReader('reader B')
+  let started = false
+  t.after(summary.subscribe(() => {
+    if (!started && summary.getSnapshot().value?.caller.principalId === next.caller.principalId) { started = true; void observe().refresh() }
+  }))
+  await f.render(f.initial, next.sessionId, [0, 3])
+  f.initial.mode = 'pending'; f.initial.view = next; await f.refreshSummary()
+  assert.equal(started, true, 'another seat already dispatched a full request under the B light proof')
+  assert.equal(f.initial.fullCalls.length, 2)
+  assert.equal(f.initial.pending[0].signal.aborted, false, 'join, do not supersede a matching B flight')
+  const neutral = f.container.querySelector(sectionSelector)
+  assert.match(neutral?.textContent ?? '', /正在加载/)
+  await React.act(async () => { f.initial.pending[0].resolve(ok(next)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), neutral)
+  assert.ok(neutral.querySelector(entrySelector))
+})
+
+for (const lost of ['light input OFF', 'full input OFF']) nativeTest('native input-only denial does not withhold B from a still permitted header: ' + lost, async t => {
+  const f = await mount(t, { components: [0, 3] })
+  const next = nativeReader('reader B')
+  f.initial.view = next; f.initial.mode = 'pending'; await f.refreshSummary()
+  const pending = f.initial.pending[0]
+  assert.ok(pending && !pending.signal.aborted)
+  assert.match(f.container.querySelector(sectionSelector)?.textContent ?? '', /正在加载/)
+  const off = structuredClone(next); off.policy.display.inputSummary = false; off.policy.configurationRevision++
+  if (lost === 'light input OFF') {
+    f.initial.view = off; await f.refreshSummary()
+    assert.equal(f.container.querySelector(sectionSelector), null, 'lightweight OFF clears even the loading section')
+    assert.equal(pending.signal.aborted, false, 'the still authorized header shares the matching B transport')
+  }
+  await React.act(async () => { pending.resolve(ok(off)); await settle() })
+  assert.equal(f.container.querySelector(sectionSelector), null, 'full OFF cannot show input content or restore a shell')
+  assert.equal(f.props()[3].observe().getSnapshot().value.caller.principalId, 'reader B')
+  assert.ok(f.container.querySelector(headerSelector), 'an independently enabled native header can show authorized B')
+  assert.equal(f.initial.fullCalls.length, 2)
+})
+
+for (const lost of ['unavailable', 'stopped', 'scope mismatch', 'full error']) nativeTest('native targeted B cannot restore content after ' + lost, async t => {
+  const f = await mount(t, { components: [0, 3] })
+  const next = nativeReader('reader B')
+  f.initial.view = next; f.initial.mode = 'pending'; await f.refreshSummary()
+  const pending = f.initial.pending[0]
+  assert.ok(pending && !pending.signal.aborted)
+  assert.match(f.container.querySelector(sectionSelector)?.textContent ?? '', /正在加载/)
+  if (lost === 'unavailable') { f.initial.summaryFailure = true; await f.refreshSummary() }
+  else if (lost === 'stopped') await f.unmount()
+  const superseded = ['unavailable', 'stopped'].includes(lost)
+  if (superseded) {
+    assert.equal(pending.signal.aborted, true)
+    assert.equal(f.container.querySelector(sectionSelector), null, 'a lost gate never leaves a loading shell')
+  }
+  const response = structuredClone(next)
+  if (lost === 'scope mismatch') response.records.summary.countingScope = 'assignment'
+  await React.act(async () => {
+    if (lost === 'full error') pending.reject(new Error('new B full error')); else pending.resolve(ok(response))
+    await settle()
+  })
+  assert.equal(f.container.querySelector(sectionSelector), null, 'a failed first read for B cannot inherit A permission or body')
+  assert.equal(f.container.querySelector(headerSelector), null, 'no late/unmatched B is published to co-holders')
+  assert.equal(f.initial.fullCalls.length, 2, 'failure or permit loss does not loop in the immediate recovery path')
+})
+
+ nativeTest('a genuinely different native registry with the same Session fences old reading and performs a fresh read', async t => {
   const f = await mount(t); const { region } = await open(f)
   const next = snapshot(); next.records.decisions[0].value.question = 'New registry decision'
   const registry = await f.switchRegistry(next)

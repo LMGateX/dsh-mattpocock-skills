@@ -69,7 +69,7 @@ export async function activation(initial = snapshot()) {
     readPolicy: async () => ok({ revision: 1, extensionEnabled: false, defaults: {}, workspaceOverrides: {} }),
     readSession: (id, signal) => {
       fullCalls.push({ id, signal })
-      if (mode === 'pending') return new Promise(resolve => pending.push({ id, signal, resolve }))
+      if (mode === 'pending') return new Promise((resolve, reject) => pending.push({ id, signal, resolve, reject }))
       if (mode === 'error') return Promise.reject(new Error('controlled native full failure'))
       return Promise.resolve(ok(structuredClone(view)))
     },
@@ -106,7 +106,13 @@ export async function mount(t, options = {}) {
   async function render(next = active, id = sessionId, selected = options.components ?? [0, 1, 2, 3]) {
     active = next; sessionId = id
     latestProps = active.seats.map(entry => ({ sessionId, ...entry.inject(sessionId), inputActions: options.inputActions }))
-    await React.act(async () => { root.render(React.createElement(React.Fragment, null, ...selected.map(index => React.createElement(active.seats[index].component, { ...latestProps[index], key: index })), React.createElement('textarea', { key: 'composer', 'aria-label': 'composer fixture' }))); await settle() })
+    const occurrences = new Map()
+    const faces = selected.map(index => {
+      const occurrence = occurrences.get(index) ?? 0; occurrences.set(index, occurrence + 1)
+      const props = occurrence === 0 ? latestProps[index] : { sessionId, ...active.seats[index].inject(sessionId), inputActions: options.inputActions }
+      return React.createElement(active.seats[index].component, { ...props, key: index + ':' + occurrence })
+    })
+    await React.act(async () => { root.render(React.createElement(React.Fragment, null, ...faces, React.createElement('textarea', { key: 'composer', 'aria-label': 'composer fixture' }))); await settle() })
     await React.act(settle) // Effects commit at the end of the first act; flush the real batch timer too.
   }
   t.after(async () => { if (mounted) await React.act(async () => root.unmount()); for (const item of activationList) await item.dispose(); container.remove(); if (!options.allowNavigation) assert.deepEqual(activationList.flatMap(item => item.openedTabs), []) })

@@ -93,6 +93,17 @@ const FULL_READ_DEADLINE_MS = 10_000
 const FULL_READ_TIMEOUT: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read timed out' })
 const FULL_READ_PENDING: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read transport is still pending' })
 const MAX_FULL_FLIGHTS = 64
+interface InputReadIdentity { readonly identity: string; readonly scope: 'instance' | 'assignment' | null }
+interface InputReadTarget extends InputReadIdentity { readonly summary: SummaryObserver }
+function sameInputTarget(a: InputReadIdentity | undefined, b: InputReadIdentity | undefined): boolean {
+  return a?.identity === b?.identity && (a?.scope == null || b?.scope == null || a.scope === b.scope)
+}
+function fullInputTarget(view: ClientSessionSnapshot): InputReadIdentity {
+  return { identity: summaryReadingIdentity(view), scope: inputRecords(view)?.summary.countingScope ?? null }
+}
+function matchesInputRead(view: ClientSessionSnapshot, target: InputReadTarget): boolean {
+  return sameInputTarget(fullInputTarget(view), target) && view.policy.collaborationEnabled === true && view.policy.display.inputSummary
+}
 /** Per-Session, mounted-only observation. It never creates an instance or wakes a model. */
 export class SessionObserver {
   private state: Observation<ClientSessionSnapshot> = { status: 'unknown', value: null, error: null }
@@ -106,6 +117,13 @@ export class SessionObserver {
   private deadline: number | undefined
   private inFlight = 0
   private cancelSlotRetry: (() => void) | undefined
+  private retryOnSettlement = false
+  private hiddenPollDue: number | undefined
+  private readonly inputWitnesses = new Map<() => InputReadTarget | undefined, () => void>()
+  private inputProof: InputReadTarget | undefined
+  private inputGoal: InputReadTarget | undefined
+  private requestTarget: InputReadTarget | undefined
+  private hasRead = false
   get pending(): number { return this.inFlight }
   getDisplay = (): EffectivePolicy['display'] | undefined => this.lastPolicy?.display
   constructor(readonly sessionId: string, private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
@@ -116,31 +134,83 @@ export class SessionObserver {
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   retain = (): (() => void) => {
     if (this.closed) throw new Error('Session observer has been disposed')
-    if (this.holds++ === 0) { this.publish({ status: 'unknown', value: null, error: null }); void this.refresh() }
+    if (this.holds++ === 0) { this.inputGoal = this.currentInputTarget(); this.publish(SESSION_UNKNOWN); void this.refresh() }
     let released = false
-    return () => { if (released || this.closed) return; released = true; if (--this.holds === 0) { this.generation++; this.controller?.abort(); this.deadline = undefined; this.clearTimer(); this.clearSlotRetry(); this.state = SESSION_UNKNOWN } }
+    return () => {
+      if (released || this.closed) return
+      released = true
+      if (--this.holds !== 0) return
+      this.cancelRead(); this.clearTimer(); this.inputGoal = this.requestTarget = undefined; this.hasRead = false; this.state = SESSION_UNKNOWN
+    }
+  }
+  /** Joined by authorized input seats; all lazy handles for this Session share the target. */
+  watchInput(summary: SummaryObserver): () => void {
+    const witness = () => verifiedInputTarget(summary, this.sessionId)
+    const update = () => this.reconcileInput()
+    const unsubscribe = summary.subscribe(update)
+    this.inputWitnesses.set(witness, unsubscribe)
+    update()
+    return () => { if (this.inputWitnesses.delete(witness)) { unsubscribe(); update() } }
+  }
+  private currentInputTarget(): InputReadTarget | undefined {
+    for (const witness of this.inputWitnesses.keys()) { const target = witness(); if (target !== undefined) return target }
+    return undefined
+  }
+  private reconcileInput(): void {
+    const target = this.currentInputTarget(), previous = this.inputProof
+    this.inputProof = target
+    if (this.closed || this.holds === 0 || sameInputTarget(previous, target) && !(previous?.scope == null && target?.scope != null)) return
+    if (target === undefined) {
+      // Losing only input display does not revoke an otherwise authorized
+      // reading already shared by independently gated seats such as Header.
+      if (this.inputGoal !== undefined && !this.currentGoal(this.inputGoal)) {
+        this.inputGoal = undefined; this.cancelRead(); this.publish(FULL_INPUT_UNVERIFIED); this.arm()
+      }
+      return
+    }
+    const state = this.getSnapshot()
+    if (state.status === 'ready' && matchesInputRead(state.value, target)) return
+    // A normal read observes whichever identity the Host authenticates. Coalesce
+    // only when it started with this witness (or genuinely has no prior reader).
+    if (this.controller !== undefined && !this.controller.signal.aborted && Date.now() < (this.deadline ?? 0)
+      && (sameInputTarget(this.requestTarget, target) || this.requestTarget === undefined && !this.hasRead)) {
+      this.inputGoal = target; this.requestTarget = target; this.publish(SESSION_UNKNOWN)
+      return
+    }
+    if (this.inputGoal !== undefined && sameInputTarget(this.inputGoal, target)) return
+    this.inputGoal = target
+    void this.refresh(true)
+  }
+  private currentGoal(goal: InputReadTarget): boolean {
+    return sameInputTarget(goal, verifiedInputTarget(goal.summary, this.sessionId, false))
+  }
+  catchUpVisible = (): void => {
+    if (this.holds > 0 && this.hiddenPollDue !== undefined && Date.now() >= this.hiddenPollDue
+      && this.controller === undefined && this.cancelSlotRetry === undefined && !this.retryOnSettlement) void this.refresh()
   }
   refresh = async (invalidate = false): Promise<void> => {
     if (this.closed || this.holds === 0) return
     if (invalidate) this.publish(SESSION_UNKNOWN)
     else if (this.deadline !== undefined && Date.now() >= this.deadline) this.publish(FULL_READ_TIMEOUT)
-    this.clearTimer(); this.clearSlotRetry()
-    const generation = ++this.generation
-    this.controller?.abort()
-    this.deadline = undefined
+    this.clearTimer(); this.cancelRead()
+    const generation = this.generation
+    const target = this.currentInputTarget()
+    if (this.inputGoal !== undefined && !this.currentGoal(this.inputGoal)) this.inputGoal = undefined
     // A superseding read can recover from one parked call, but abort/deadline is not
     // physical settlement. Retain that slot until the underlying transport finishes.
     const localSlot = this.inFlight < 2
     const releaseSlot = localSlot ? this.takeReadSlot() : undefined
     if (releaseSlot === undefined) {
       if (localSlot) this.cancelSlotRetry = this.waitForReadSlot?.(() => { void this.refresh() })
-      this.publish(FULL_READ_PENDING)
-      if (this.cancelSlotRetry === undefined) this.arm()
+      this.retryOnSettlement = !localSlot && this.inputGoal !== undefined
+      this.publish(this.inputGoal === undefined ? FULL_READ_PENDING : SESSION_UNKNOWN)
+      if (this.cancelSlotRetry === undefined && !this.retryOnSettlement) this.arm()
       return
     }
     this.inFlight++
-    const complete = () => { this.inFlight--; releaseSlot() }
+    const complete = () => { this.inFlight--; releaseSlot(); if (this.retryOnSettlement) void this.refresh() }
     const request = new AbortController(); this.controller = request
+    this.requestTarget = target
     const deadline = Date.now() + FULL_READ_DEADLINE_MS, timeout = new Error('Session read timed out')
     this.deadline = deadline
     const timer = setTimeout(() => request.abort(timeout), FULL_READ_DEADLINE_MS)
@@ -155,34 +225,50 @@ export class SessionObserver {
       const value = decodeSession(remoteValue(result), this.sessionId)
       if (Date.now() >= deadline) throw timeout
       this.deadline = undefined
+      if (this.inputGoal !== undefined && (!this.currentGoal(this.inputGoal) || !sameInputTarget(fullInputTarget(value), this.inputGoal))) {
+        this.publish(FULL_INPUT_UNVERIFIED)
+        return
+      }
+      this.hasRead = true
       this.lastPolicy = value.policy
       this.publish({ status: 'ready', value, error: null })
     } catch (error) {
       if (!current()) return
       this.deadline = undefined
-      this.publish(error === timeout || Date.now() >= deadline ? FULL_READ_TIMEOUT : { status: 'unknown', value: null, error: errorText(error) })
+      this.publish(this.inputGoal !== undefined && !this.currentGoal(this.inputGoal) ? FULL_INPUT_UNVERIFIED
+        : error === timeout || Date.now() >= deadline ? FULL_READ_TIMEOUT : { status: 'unknown', value: null, error: errorText(error) })
     } finally {
       clearTimeout(timer)
-      if (current()) { this.controller = undefined; this.arm() }
+      if (current()) { this.inputGoal = this.requestTarget = undefined; this.controller = undefined; this.arm() }
     }
   }
-  dispose(): void { this.closed = true; this.generation++; this.controller?.abort(); this.deadline = undefined; this.holds = 0; this.clearTimer(); this.clearSlotRetry(); this.state = { status: 'unknown', value: null, error: 'Observer disposed' }; this.listeners.clear() }
-  private clearSlotRetry(): void { this.cancelSlotRetry?.(); this.cancelSlotRetry = undefined }
+  dispose(): void {
+    this.closed = true; this.cancelRead(); this.holds = 0; this.clearTimer()
+    for (const unsubscribe of this.inputWitnesses.values()) unsubscribe()
+    this.inputWitnesses.clear(); this.state = { status: 'unknown', value: null, error: 'Observer disposed' }; this.listeners.clear()
+  }
+  private cancelRead(): void {
+    this.generation++; this.controller?.abort(); this.controller = undefined; this.deadline = undefined
+    this.cancelSlotRetry?.(); this.cancelSlotRetry = undefined; this.retryOnSettlement = false
+  }
   private arm(): void {
     if (this.closed || this.holds === 0 || this.intervalMs <= 0) return
     // Tab visibility is a polling hint, never a claim about viewport visibility.
     const delay = documentHidden() ? Math.max(this.intervalMs * 4, 30_000) : this.intervalMs
+    this.hiddenPollDue = delay > this.intervalMs ? Date.now() + this.intervalMs : undefined
     this.timer = setTimeout(() => { void this.refresh() }, delay)
   }
-  private clearTimer(): void { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined }
+  private clearTimer(): void { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined; this.hiddenPollDue = undefined }
   private publish(state: Observation<ClientSessionSnapshot>): void { this.state = state; for (const listener of this.listeners) listener() }
 }
 
 export type SessionObservation = Pick<SessionObserver, 'sessionId' | 'getSnapshot' | 'getDisplay' | 'subscribe' | 'retain' | 'refresh'>
 const SESSION_UNKNOWN: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: null })
+const FULL_INPUT_UNVERIFIED: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Input reading proof no longer matches' })
 // Only registry-created lazy handles may share a lifetime. Weak keys neither retain
 // Sessions nor add a second handle cache; each handle still reacquires the live entry.
 const observationDomains = new WeakMap<object, object>()
+const inputObservationPorts = new WeakMap<SessionObservation, (summary: SummaryObserver) => (() => void)>()
 interface FullCacheEntry { readonly observer: SessionObserver; active: number; idleSince: number }
 /** Faces carry lazy handles, never bare evictable observers. A render-to-effect gap and
  * even a previously evicted native face can reacquire the single current Session entry.
@@ -193,6 +279,10 @@ export class SessionObserverCache {
   private closed = false
   private pending = 0
   private readonly waiting = new Set<() => void>()
+  private readonly visibilityDocument = typeof document === 'undefined' ? undefined : document
+  private readonly onVisibility = (): void => {
+    if (!documentHidden()) for (const entry of this.entries.values()) entry.observer.catchUpVisible()
+  }
   private takeReadSlot = (): (() => void) | undefined => {
     if (this.pending >= MAX_FULL_FLIGHTS) return undefined
     this.pending++
@@ -207,7 +297,7 @@ export class SessionObserverCache {
     return () => { this.waiting.delete(retry) }
   }
   constructor(private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
-    private readonly idleTtlMs = 60_000, private readonly maxIdle = 64) {}
+    private readonly idleTtlMs = 60_000, private readonly maxIdle = 64) { this.visibilityDocument?.addEventListener('visibilitychange', this.onVisibility) }
   get size(): number { return this.entries.size }
   observe(sessionId: string): SessionObservation {
     nonempty(sessionId)
@@ -228,10 +318,16 @@ export class SessionObserverCache {
       refresh: async () => { await this.entries.get(sessionId)?.observer.refresh() },
     }
     observationDomains.set(handle, this)
+    inputObservationPorts.set(handle, summary => acquire(observer => observer.watchInput(summary)))
     return handle
   }
   refreshAll(invalidate = false): void { for (const entry of this.entries.values()) if (entry.active > 0) void entry.observer.refresh(invalidate) }
-  dispose(): void { this.closed = true; this.waiting.clear(); for (const entry of this.entries.values()) entry.observer.dispose(); this.entries.clear() }
+  dispose(): void {
+    if (this.closed) return
+    this.closed = true; this.visibilityDocument?.removeEventListener('visibilitychange', this.onVisibility); this.waiting.clear()
+    for (const entry of this.entries.values()) entry.observer.dispose()
+    this.entries.clear()
+  }
   private prune(): void {
     // A noncooperative transport keeps the entry pinned within the mount-wide budget.
     const idle = [...this.entries].filter(([, entry]) => entry.active === 0 && entry.observer.pending === 0).sort((a, b) => a[1].idleSince - b[1].idleSince)
@@ -619,6 +715,11 @@ function permitsSummaryDisplay(observation: Observation<SessionSummary>, session
   return observation.status === 'ready' && permitsCollaboration(observation, sessionId) && observation.value.policy.display[display]
     && (identity === undefined || summaryReadingIdentity(observation.value) === identity)
 }
+function verifiedInputTarget(summary: SummaryObserver, sessionId: string, requireInputDisplay = true): InputReadTarget | undefined {
+  const proof = summary.getSnapshot()
+  if (summary.sessionId !== sessionId || !permitsCollaboration(proof, sessionId) || requireInputDisplay && !proof.value.policy.display.inputSummary) return undefined
+  return { identity: summaryReadingIdentity(proof.value), scope: proof.value.records?.summary.countingScope ?? null, summary }
+}
 function countText(value: unknown): string { return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : '未知' }
 function capacityText(value: unknown): string { return value === null ? '未配置' : typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : '未知' }
 /** T is explicit bookkeeping; S tracking is not proof that all runtime work is known. */
@@ -806,6 +907,7 @@ export function InputSummary(props: PropsRuntime<'conversation.input.dock'> & Su
 }
 function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly summaryAvailable: boolean; readonly summaryIdentity: string }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observe())
+  useLayoutEffect(() => observer.sessionId === props.sessionId ? inputObservationPorts.get(observer)?.(props.summary) : undefined, [observer, props.summary, props.sessionId])
   return h(ObservedInputSummary, { ...props, observer, key })
 }
 type InputDisclosure = 'T' | 'S' | 'pending' | 'awaiting'
@@ -1029,7 +1131,9 @@ function DecisionQueues(props: { readonly view: ClientSessionSnapshot; readonly 
     h('details', { 'aria-label': '其他裁决记录' }, h('summary', { style: { fontSize: '13px', color: decisionSecondary, cursor: 'pointer' } }, '其他裁决记录（不是待你裁决） · ' + all.filter(matches.other).length + ' 条'), items('other')))
 }
 function decisionReadingIdentity(view: ClientSessionSnapshot): string {
-  return JSON.stringify([summaryReadingIdentity(view), view.policyGrants.revision, view.records?.scope, inputRecords(view) !== null])
+  const scope = view.records?.scope
+  const scopeIdentity = scope?.kind === 'assigned' ? [scope.kind, scope.workflowId, Array.isArray(scope.ticketIds) ? [...scope.ticketIds].sort() : null] : scope?.kind ?? null
+  return JSON.stringify([summaryReadingIdentity(view), view.policyGrants.revision, scopeIdentity, inputRecords(view) !== null])
 }
 function recordCheckFacts(records: InstrumentSnapshot): ReactElement {
   const rows = Array.isArray(records.decisions) ? uniqueDecisionRecords(records.decisions) : null
@@ -1145,25 +1249,55 @@ function inputRunningDetails(view: ClientSessionSnapshot, props: PropsRuntime<'c
 export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observer)
   const observation = useObservation(observer)
+  const { summary, sessionId } = props
+  const target = summary === undefined ? undefined : verifiedInputTarget(summary, sessionId)
   const view = observation.status === 'ready' && props.sessionId === observer.sessionId && observation.value.sessionId === props.sessionId
-    && (props.summaryIdentity === undefined || summaryReadingIdentity(observation.value) === props.summaryIdentity) ? observation.value : null
+    && (props.summaryIdentity === undefined || summaryReadingIdentity(observation.value) === props.summaryIdentity)
+    && (summary === undefined || target !== undefined && sameInputTarget(fullInputTarget(observation.value), target)) ? observation.value : null
   const currentSummaryPermits = (display: 'inputSummary' | 'rightPanel', identity = props.summaryIdentity): boolean => props.summary?.sessionId === props.sessionId
     && permitsSummaryDisplay(props.summary.getSnapshot(), props.sessionId, display, identity)
   const shown = view?.policy.collaborationEnabled === true && view.policy.display.inputSummary && observer.getDisplay()?.inputSummary !== false
     && (props.summary === undefined || currentSummaryPermits('inputSummary', summaryReadingIdentity(view)))
-  const [permit, setPermit] = useState<{ readonly observer: SessionObservation; readonly sessionId: string; readonly allowed: boolean }>(() => ({ observer, sessionId: props.sessionId, allowed: false }))
-  const same = permit.observer === observer && permit.sessionId === props.sessionId
-  const allowed = view !== null ? shown : same && permit.allowed && currentSummaryPermits('inputSummary')
-  if (!same || view !== null && permit.allowed !== shown) setPermit({ observer, sessionId: props.sessionId, allowed: shown })
-  // The outer lightweight read can already prove display eligibility before the
-  // full reader is ready. Only a pending read can use this loading shell; it is
-  // not an authorization fallback on either reader’s failure or identity change.
+  const permitKey = target === undefined ? null : JSON.stringify([target.identity, target.scope])
+  const [permit, setPermit] = useState(() => ({ observer, sessionId, key: permitKey, allowed: false }))
+  const same = permit.observer === observer && permit.sessionId === sessionId && permit.key === permitKey
+  const allowed = view !== null ? shown : observation.status === 'unknown' && same && permit.allowed && currentSummaryPermits('inputSummary')
+  if (!same || view !== null && permit.allowed !== shown) setPermit({ observer, sessionId, key: permitKey, allowed: shown })
+  // The verified current lightweight result can show a noninteractive loading
+  // shell without a previous holder's display vote, but only while actually pending.
   const loading = observation.status === 'unknown' && observation.error === null && props.summaryAvailable === true
     && observer.sessionId === props.sessionId && currentSummaryPermits('inputSummary')
+  const currentInput = useCallback((expected: ClientSessionSnapshot): boolean => {
+    if (summary === undefined) return true
+    const proof = verifiedInputTarget(summary, sessionId), latest = observer.getSnapshot()
+    return proof !== undefined && latest.status === 'ready' && matchesInputRead(latest.value, proof)
+      && decisionReadingIdentity(latest.value) === decisionReadingIdentity(expected)
+  }, [summary, sessionId, observer])
+  const policyObserver = useMemo<SessionObservation>(() => summary === undefined ? observer : { ...observer, getSnapshot: () => {
+    const state = observer.getSnapshot()
+    if (state.status !== 'ready') return state
+    const proof = verifiedInputTarget(summary, sessionId)
+    return proof !== undefined && matchesInputRead(state.value, proof) ? state : SESSION_UNKNOWN
+  } }, [observer, summary, sessionId])
+  const navigation = useMemo<SubagentNavigationSource | undefined>(() => {
+    const source = props.subagentNavigation
+    if (source === undefined || summary === undefined) return source
+    const wrapped = new WeakMap<SubagentNavigationPort, SubagentNavigationPort>()
+    return { subscribe: source.subscribe, getSnapshot: () => {
+      const port = source.getSnapshot()
+      if (port === null) return null
+      let guarded = wrapped.get(port)
+      if (guarded === undefined) {
+        guarded = { available: (id, parent) => port.available(id, parent), open: (id, parent, expected) => currentInput(expected) && port.open(id, parent, expected) }
+        wrapped.set(port, guarded)
+      }
+      return guarded
+    } }
+  }, [props.subagentNavigation, summary, currentInput])
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
-  const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : summaryReadingIdentity(view), view?.policyGrants.revision, view?.records?.scope, view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
-    view !== null && inputRecords(view) !== null, view !== null && inputWindows(view) !== null, view === null ? null : inputReadFailure(view, 'native-executions')])
+  const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : decisionReadingIdentity(view), view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
+    view !== null && inputWindows(view) !== null, view === null ? null : inputReadFailure(view, 'native-executions')])
   const [selection, setSelection] = useState<{ readonly identity: string; readonly category: InputDisclosure | null; readonly decisionKeys: readonly string[] }>(() => ({ identity, category: null, decisionKeys: [] }))
   const [regionPrefix] = useState(() => 'mattpocock-input-details-' + ++nextInputDisclosureId)
   const records = view === null ? null : inputRecords(view)
@@ -1192,6 +1326,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     if (target !== null) root.current?.querySelector<HTMLElement>(target)?.focus({ preventScroll: true })
   })
   const close = (): void => {
+    if (view !== null && !currentInput(view)) return
     const region = root.current?.querySelector('[role="region"]')
     if (selected !== null && region?.contains(root.current?.ownerDocument.activeElement ?? null)) closeFocus.current = { identity, category: selected }
     setSelection({ identity, category: null, decisionKeys: [] })
@@ -1207,11 +1342,13 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const hidden = rightPanel ? workflows.slice(INPUT_SUMMARY_WORKFLOW_LIMIT) : []
   const openDetails = (): void => {
     const latest = observer.getSnapshot()
-    if (latest.status === 'ready' && summaryReadingIdentity(latest.value) === identityOfView && latest.value.policy.collaborationEnabled === true
+    if (currentInput(view) && latest.status === 'ready' && summaryReadingIdentity(latest.value) === identityOfView && latest.value.policy.collaborationEnabled === true
       && latest.value.policy.display.inputSummary && latest.value.policy.display.rightPanel
       && (props.summary === undefined || currentSummaryPermits('inputSummary', identityOfView) && currentSummaryPermits('rightPanel', identityOfView))) props.openDetails()
   }
-  const select = (category: InputDisclosure): void => setSelection({ identity, category, decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
+  const select = (category: InputDisclosure): void => {
+    if (currentInput(view)) setSelection({ identity, category, decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
+  }
   const entrance = (category: InputDisclosure, text: string, direct = false): ReactElement => h('button', {
     key: category, type: 'button', ref: category === 'pending' ? pendingRef : undefined, 'data-input-entrance': category, 'aria-label': direct ? '直接查看记录核对' : INPUT_DISCLOSURES[category].entrance, 'aria-expanded': selected === category,
     'aria-controls': regionPrefix, style: { ...inputTextButtonStyle, color: INPUT_DISCLOSURES[category].color },
@@ -1260,8 +1397,9 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         (selected === 'pending' || selected === 'awaiting') && needsRecordCheck(records) ? entrance('awaiting', '记录核对') : null,
         h('span', { style: { flex: 1 } }),
         h(Button, { variant: 'ghost', 'aria-label': '关闭详情', onClick: close }, '关闭详情')),
-      selected === 'T' ? inputTicketDetails(view) : selected === 'S' ? inputRunningDetails(view, { ...props, observer }) : h('div', null, h(OwnerDecisionPolicyPanel, { view, observer, source: props.recommendationPolicy, display: 'inputSummary' }), inputDecisionDetails(view, selected, selection.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () =>
-        props.summary === undefined || currentSummaryPermits('inputSummary', identityOfView)))))))
+      selected === 'T' ? inputTicketDetails(view) : selected === 'S' ? inputRunningDetails(view, { ...props, observer, ...(navigation === undefined ? {} : { subagentNavigation: navigation }) })
+        : h('div', null, h(OwnerDecisionPolicyPanel, { view, observer: policyObserver, source: props.recommendationPolicy, display: 'inputSummary' }),
+          inputDecisionDetails(view, selected, selection.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () => currentInput(view)))))))
 }
 
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
