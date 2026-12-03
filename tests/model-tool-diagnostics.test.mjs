@@ -46,6 +46,11 @@ test('admitted record action and query shapes are discoverable through the publi
     assert.match(declaration, /kind:\s*"workflow".*"window-ticket".*"window-execution"/u)
     assert.match(declaration, /locator:\s*string/u)
     assert.match(declaration, /action:\s*"put-decision"/u)
+    const { stripSilentPtcSdk } = await import('../src/silent-ptc-sdk.ts')
+    const native = { name: 'native_fixture', description: 'Non-plugin tool', parameters: { type: 'object' }, output: { type: 'string' } }
+    const switchedOff = stripSilentPtcSdk(renderToolsSdk([schema, native]))
+    assert.deepEqual(switchedOff, { status: 'stripped', text: renderToolsSdk([native]) },
+      'withdrawal removes the entire structured declaration without altering the unrelated binding')
   })
 })
 
