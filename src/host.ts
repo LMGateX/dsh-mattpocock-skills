@@ -2132,9 +2132,19 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const captureLineageSource = (rawId: string): (() => boolean) => {
       const sessionId = SessionId(rawId)
       const live = ctx.agents.get(sessionId), session = live?.session, registered = ctx.get('sessions')?.get(sessionId)
+      const direct = (service: object | undefined): object | undefined => service === undefined ? undefined : Reflect.get(service, symbols.original) ?? service
+      const coldProviders = (): readonly unknown[] => {
+        const persistence = direct(ctx.get('sessionPersistence')), query = direct(ctx.get('sessionQuery'))
+        return [persistence, persistence && Reflect.get(persistence, 'identity'), persistence && Reflect.get(persistence, 'stat'),
+          query, query && Reflect.get(query, 'observeSession')]
+      }
+      // Cold ancestry was proved asynchronously by stat/observation. At native
+      // handoff, reject a detectable provider change without cold IO or replay.
+      const cold = session === undefined && registered === undefined ? coldProviders() : undefined
       return () => {
         const latest = ctx.agents.get(sessionId)
-        return latest === live && latest?.session === session && ctx.get('sessions')?.get(sessionId) === registered
+        if (latest !== live || latest?.session !== session || ctx.get('sessions')?.get(sessionId) !== registered) return false
+        return cold === undefined || coldProviders().every((source, index) => source === cold[index])
       }
     }
     const readSessionPolicyCut = async (sessionId: string, signal?: AbortSignal, proveHandoff = false):

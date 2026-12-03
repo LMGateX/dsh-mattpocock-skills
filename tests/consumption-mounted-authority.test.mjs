@@ -8,7 +8,7 @@ const { WorkspaceRegistry } = await loadSDK('@deepseek-ai/dsh-workspace')
 
 // Real Cordis waterfall, installed native Session and mounted Host + Runtime; only the
 // workspace/storage timing and peer message are controlled, never the authorization outcome.
-async function ready(t, { nativeRegistration = false, scopedWorkspaceService = false } = {}) {
+async function ready(t, { nativeRegistration = false, scopedWorkspaceService = false, coldParent = false } = {}) {
   let checkWorkspace = async () => 'ok'
   let runtimePorts
   const fixture = await mountedFixture(t, {
@@ -17,6 +17,8 @@ async function ready(t, { nativeRegistration = false, scopedWorkspaceService = f
     configureBeforeMount({ ctx, root }) {
       root.session = nativeRegistration ? new SessionStore(ctx).create(root.id, { meta: { cwd: '/fixture' } })
         : Session.create(root.id, [], root.session.header)
+      if (coldParent) ctx.provide('sessionPersistence', { identity: Symbol('fixture-current'),
+        async stat(id) { return id === root.id ? { header: root.session.header, revision: 'fixture-parent-revision' } : undefined } })
       const row = ctx.workspaceRegistry.get('W')
       row.status = () => checkWorkspace()
       if (scopedWorkspaceService) {
@@ -178,9 +180,10 @@ for (const lost of ['the native registration', 'the exact registered Session', '
   })
 }
 
-for (const lost of ['owner workspace', 'registered parent Session']) {
+for (const lost of ['owner workspace', 'registered parent Session', 'cold parent persistence provider']) {
   test(`an already-copied assigned child proposal cannot survive withdrawal of its ${lost}`, async t => {
-    const f = await ready(t, { nativeRegistration: true })
+    const coldParent = lost === 'cold parent persistence provider'
+    const f = await ready(t, { nativeRegistration: !coldParent, coldParent })
     const { runtime, child } = f
     const descriptor = child.session.ownEvents()[0]
     child.session = Session.create(child.id, [], child.session.header)
@@ -194,10 +197,12 @@ for (const lost of ['owner workspace', 'registered parent Session']) {
     await apply({ action: 'put-workflow', value: workflow })
     await apply({ action: 'put-ticket', localTicketId: 'A', value: ticket('partial', 'fixture-assigned-detail') })
     await runtime.assign(caller('root'), { sessionId: child.id, workflowId: 'flow', ticketIds: ['A'] }, signal())
+    if (coldParent) f.agents.delete(f.root.id)
     t.after(f.ctx.on('agent/pre-step', async (_payload, next) => {
       const decision = await next(), before = decision.messages
       assert.match(before[1]?.content[0].text, /fixture-assigned-detail/)
       if (lost === 'owner workspace') f.ctx.workspaceRegistry.get = () => undefined
+      else if (coldParent) f.ctx.sessionPersistence = { identity: Symbol('fixture-replacement'), async stat() { return undefined } }
       else {
         const replacement = Session.create(f.root.id, [], f.root.session.header)
         const get = f.ctx.sessions.get.bind(f.ctx.sessions)
