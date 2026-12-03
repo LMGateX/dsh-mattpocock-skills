@@ -424,7 +424,7 @@ export class SessionInstruments {
         pendingUserDecisionCount: decisions.filter(row => row.value.pending && row.value.addressee?.kind === 'user').length,
         pendingForPrincipalCount: decisions.filter(row => row.value.pending && row.value.addressee?.principalId === access.author.principalId).length,
         awaitingImplementationCount: decisions.filter(row => row.value.awaitingImplementation).length } })
-    return this.supportSnapshot(snapshot,controls,await this.policyState(cut.instance))
+    return this.supportSnapshot(snapshot,controls,await this.policyState(cut.instance,signal))
   }
 
   async readSummary(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentSummary> {

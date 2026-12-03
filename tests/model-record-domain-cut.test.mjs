@@ -94,7 +94,7 @@ test('selected decisions keep separate viewer and registration evidence and a pe
   assert.equal(reads, 2, 'the full snapshot still reads owner policy')
 })
 
-test('a cancelled model decision read does not return a late policy result', async () => {
+for (const selection of ['decision', 'overview']) test(`a cancelled model ${selection} read does not return a late policy result`, async () => {
   const f = await instrumentFixture()
   await f.apply('put-workflow', { value: definition })
   await f.apply('put-decision', { decisionId: 'D', value: { question: 'Choose delivery', status: 'open' } })
@@ -108,7 +108,8 @@ test('a cancelled model decision read does not return a late policy result', asy
   })
   const abort = new AbortController()
   const reason = new Error('cancelled by caller')
-  const pending = instruments.readModelCurrent('A', 'A', 'decision', abort.signal)
+  const pending = selection === 'overview' ? instruments.readCurrent('A', 'A', abort.signal)
+    : instruments.readModelCurrent('A', 'A', selection, abort.signal)
   const signal = await Promise.race([entered.promise, pending])
   abort.abort(reason)
   release.resolve()
