@@ -12,6 +12,12 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 输入框上方摘要：热态续期与阅读身份换代（2026-12-03，alpha.10）
+
+[摘要读取契约](<SUMMARY_READS.md#input-summary-warm-recovery>)记录 alpha.9 已显示的摘要消失、输入框仍在的两条隔离复现路径，以及与 alpha.8 的续期对照。优化原则是只补缺失的读取：旧确认到期而 `unchanged` 无法重建轻量摘要时补一次无版本轻量读；同一 Session 已核验新读者但完整结果仍属旧读者时补一次匹配的完整读。优先安排当前输入席位，不放宽到期、撤权、物理并发或 Host 授权顺序，不回放旧正文和动作。
+
+所有者已授权在隔离工树由子代理完成本批已发现的恢复与调度缺陷、测试和独立复审，执行[验收与发版门禁](<IMPLEMENTATION_PLAN.md#input-summary-warm-recovery-gates>)；非强制推送 `main`、发布 `v0.24.0-alpha.10` GitHub 预发布并下载回验后将同一归档安装到现有本机 Web Profile。稳定 latest 不变。不修改 DSH SDK、业务数据、持久格式、Remote wire、模型投递、vendor、channel 或 provider；不重启、不 npm publish、不上线采集，不以安装回执替代登录态页面验收。
+
 <a id="model-delivery-reliability-alpha9"></a>
 
 ## 模型按行动投递与跨模块可靠性（alpha.9，2026-12-03）

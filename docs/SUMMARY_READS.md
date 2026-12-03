@@ -39,6 +39,37 @@ Badge and SourceCard annotation use the small read model. Header/input use it as
 
 The isolated repair does not change the [workspace silence and authority rules](<WORKSPACE_SILENT_MODE.md>), scheduler cadence, Remote wire shape, model consumption, artifacts already installed in the live Profile, or the running Web service. First-paint improvement is not proof of a specific cold-source or network latency in the live Session.
 
+<a id="input-summary-warm-recovery"></a>
+
+### 输入框上方「协作进度摘要」：热态续期与阅读身份换代（2026-12-03）
+
+**诊断基线。** 现场报告是「输入框还在，已显示的摘要频繁消失，几秒后恢复」，不是首次打开慢。以下为插件 `v0.24.0-alpha.9`、DSH `0.2.3-alpha.3` 的隔离对照；没有登录态页面的插槽、RPC 与呈现时间线，不能据此认定现场原因、频率或耗时。浏览器摘要读取也不是模型的 `consumption-timeout`。本批实施状态及制品证据以[验收记录](<VERIFICATION.md>)为准。
+
+**先分清消失的是哪一层。** 原生输入框和 `conversation.input.dock` 是并列位置。即使宿主没有卸载插槽，插件也能单独撤下摘要：`readSummaries` 验证当前 Session 的协作及输入区显示许可；缺少这份证明时，外层连加载壳都不画。`readSession` 才提供 T/S、票和裁决等完整内容。若轻量许可仍有效、同一阅读身份此前已正常显示，仅完整读取失败则留下无正文、计数和操作的恢复壳；首次完整读取等待时可显示加载壳，首次已失败则不能靠这次失败取得显示许可。隔离注册项中连续三次轻量读取失败再恢复，每次均观察到摘要消失再出现，夹具输入节点、草稿和焦点未变。[两层读取的对照](<../tests/client-ui-refresh.test.mjs>)；[既有首屏与身份测试](<../tests/client-recovery-native.test.mjs>)。
+
+**路径一：成功的 `unchanged` 也可能让摘要多空一轮。** 前台健康状态下，旧摘要的确认期限从上次确认起算（5 秒刷新间隔 + 10 秒）；新请求的 10 秒期限从真正发出起算。`current` 带可独立验证的轻量摘要，`unchanged` 只有版本，不能代替已失效的正文。[alpha.9 调度与回包接纳](https://github.com/LMGateX/dsh-mattpocock-skills/blob/0c6ea3d58c6de9a922a7680d023cf1142537159b/src/client.ts#L397-L459)。
+
+| 相对时间（虚拟时钟） | alpha.9 的隔离结果 |
+|---|---|
+| 0 → 5 → 8 秒 | 身份、权限和数据不变。0 秒确认；5 秒应刷新；8 秒才发出带原版本的请求。 |
+| 15 秒 | 旧确认到期，撤下摘要并清除版本。即使新请求还在途，也不能继续显示旧数据。 |
+| 15.2 秒 | 请求只用了 7.2 秒，合法返回 `unchanged`；本地已无有效基线，alpha.9 按读取失败退避。 |
+| 20.2 秒 | 下一次不带版本的轻量请求取得 `current`，摘要恢复。应消除的是额外 5 秒，不是第 15 秒的安全失效。 |
+
+对照：同一时序下 alpha.8 未撤下旧确认，不作为回滚目标。alpha.9 在 14.9 秒收到匹配的 `unchanged` 没有空窗；在 15.2 秒收到 `current` 则当场恢复。65 个已热会话、两批各占一槽时，排在后面的会话也能走出上述时序，全程无需制造传输失败。Host 逐项核权、整批返回；[完整读取阻塞轻量读取的 FIFO 对照](<../tests/summary-performance.test.mjs>)证明排队可以发生，不证明现场有 65 行或某个慢源。
+
+**路径二：同一 Session 的两路读取可能暂时属于不同读者。** 轻量摘要先核验了新身份 B，另一个持有者却让完整结果仍为 `ready(A)`。A 不可展示，也不是“正在为 B 加载”，所以整区可以为空，直至下一次匹配的完整读取。隔离对照中，普通业务修订保持显示；只换实际读者则撤下摘要，重新读取匹配结果后恢复。读者比较的是 Session、仪器实例／owner、工作区和实际 caller；普通计数、对象字段顺序或新的注入回调都不是换人。反过来完整结果先换身份也不能越过旧轻量许可。切回前台会刷新轻量摘要，但不保证完整读取的定时器同步触发。[身份比较](https://github.com/LMGateX/dsh-mattpocock-skills/blob/0c6ea3d58c6de9a922a7680d023cf1142537159b/src/client.ts#L1023-L1028)；[完整读取与加载壳判定](https://github.com/LMGateX/dsh-mattpocock-skills/blob/0c6ea3d58c6de9a922a7680d023cf1142537159b/src/client.ts#L1111-L1129)。
+
+**优化方向（不改变 Remote 协议）：缺哪种结果，只补哪一次读。**
+
+1. **缺有效轻量基线，补轻量 `current`。** 当前输入席位延迟出队、旧确认不足以覆盖本次请求预算时，直接省略版本提示。若已发出条件请求，只有同一持有期、同一代次、未过本次请求截止且版本确实匹配，只因本地确认到期而无法采用 `unchanged` 时，才合并安排一次无版本轻量重读；不等普通失败退避，不由多席位重复发起。不复活旧数据，也不把错版本、真超时、传输错误、不可用、撤权或取消当作这类补读。补读仍失败则回到正常错误处理，不循环。
+2. **当前输入席位优先，但不增加物理请求上限。** 在客户端组批前给已挂载的输入席位单会话或小批的机会，不让正在使用的会话必须等同批列表慢成员。保持同会话共享、列表公平、每批最多 32 个会话、最多两个未结算批次和一个轻量调度计时器。取消不等于物理槽已释放；不因提高优先级而抢占已发请求，不越过 Host 的策略／授权写入 FIFO。
+3. **缺新读者的完整结果，补一次 `readSession`。** 新轻量许可已确认但完整结果仍属 A 时，立即撤下 A 的正文、计数、选中详情及旧动作；各席位复用或合并一次对当前 Session 的完整读取，按当前域、代次、读者 B、有效范围与显示许可接纳结果。B 已有匹配读取在途不再发；不是每次票数、业务修订、重绘或前台事件都刷新完整结果。
+4. **显示许可和内容可用性分别判断。** 当前轻量许可仍有效且为匹配读者实际等待读取时，可显示无内容、无按钮的中性壳。首次无许可、明确关闭、撤权或许可本身未知时不画占位；最后释放、域或会话改变、迟到回包均不得恢复旧内容。不能靠延长 TTL、保留旧计数或 CSS 延迟隐藏来换取“不闪”。
+5. **补上两个已知的恢复等待。** 旧持有期的轻量在途请求在真正最后释放后不再占用该 Session 的新逻辑读取，但仍占物理槽到结算；新持有期不继承旧错误。完整读取在浏览器回前台时，只针对仍持有、已逾正常刷新点且没有当前读取在途的隐藏定时器合并追赶一次；不把前台恢复当成所有完整结果失效。
+
+如需区分现场路径，应对齐插槽挂载／卸载、前后台、轻量请求出队与回包类别、确认是否过期、两路读者是否匹配及「无区域／加载／恢复／正文」的转换。只需相对时间、原因类别和代次关系，不记会话标识、凭据、草稿或业务正文，不注入模型；本记录不启用生产采集。
+
 ## Verification seams and matrix
 
 Tests cross SessionInstruments.readSummary, RuntimeFacade.readSummaries, actual mounted Remote codecs/transport, and the actual closed Client bundle/React mount. Storage/RPC/clock gates synchronize fault and ordering cases; private implementation calls are not replacement test surfaces.

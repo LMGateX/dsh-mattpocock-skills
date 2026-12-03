@@ -4,6 +4,19 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="input-summary-warm-recovery-gates"></a>
+
+## 输入区摘要热态恢复：隔离验收与发版门禁（alpha.10）
+
+以[已复现时序和优化契约](<SUMMARY_READS.md#input-summary-warm-recovery>)为基线。复用[原生输入席位](<../tests/client-recovery-native.test.mjs>)和[调度器公开观察接口](<../tests/client-summary-scheduler.test.mjs>)；以下须逐项通过隔离回归，不是 alpha.9 已通过的新回归。
+
+- **两只时钟。** 重放 0／5／8／15／15.2 秒时序：15 秒按时撤旧，不采用无有效基线的 `unchanged`；若出队时已省略版本，收到合法 `current` 即恢复；另测在途才失去基线，多个席位共用一次无版本补读，在物理槽可用时不再额外等 5 秒。对照 14.9 秒的匹配 `unchanged`（同一 DOM、零额外 RPC），以及本次请求已过 10 秒、错版本、真实错误／撤权（不走快速补读，迟到不能复活）。
+- **前台与列表竞争。** 对照 1、64、65 个已热持有者，含同批慢成员、两个物理槽均被占、取消但传输未结算及前后台切换。核对单个已到期待发的输入请求能优先取得下一可用槽、列表不饥饿、多个相同 Session 席位不重复读取、没有多余计时器；已先进入 Host 授权队列的策略写入仍先于后续核验生效。
+- **同 Session 换读者。** 轻量先变 B、其他席位仍持有完整 A 时，不手动刷新也应只安排一次匹配完整读；测 B 已在读、两路反序、又换到 C、OFF／撤权、卸载或旧结果迟返。旧正文、展开和点击均不得穿越身份；仅改业务计数或重建同域注入回调不得触发这次补读。
+- **验收用户看到的结果。** 分别断言整区缺席、中性壳和可操作正文；热完整读失败与轻量许可失效须呈现不同结果。逐次检查输入节点、未发送草稿与焦点，禁止自动导航或模型消息。记录使用的是隔离时钟、原生注册项和夹具输入框；若没有登录态页面的对应时间线，不宣称解决现场频率或时延。
+- **恢复寿命。** 同 Session 真正最后释放后重挂，新持有期不受旧未结算请求占用同一行的逻辑围栏；另一物理槽空闲时可发起新读，两槽均满则等待实际结算。旧结果及其超时、清理、失败退避不污染新持有期。回到前台时，已逾正常刷新点却仍等隐藏定时器的持有中完整观察可合并追赶一次；已在途、尚未到期、不再持有的读取不重复发。保留明确设置写入导致的及时失效、跨客户端策略探测及清理契约。
+- **交付。** 隔离 RED/GREEN、独立 Standards／Spec、精确 DSH `0.2.3-alpha.3` 全量源码和严格 Host／Client、生成物与锁定 vendor、唯一精确归档测试及 stable/beta 隔离原生 Headless。全绿后非强制原子推送主线和新 annotated tag；发布不替换 stable latest 的预发布，逐项下载回验，再用官方管理器安装已验证的同一归档并核实应用回执与原 Web 进程。
+
 <a id="model-delivery-reliability-gates"></a>
 
 ## 模型自动投递与跨模块可靠性（alpha.9 已批准）
