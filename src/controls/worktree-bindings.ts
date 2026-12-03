@@ -3,7 +3,7 @@ import { isAbsolute, normalize } from 'node:path'
 import type { InstrumentInstance } from './state.js'
 import { parseAuthor } from './instrument-state.js'
 import type { InstrumentAuthor } from './instrument-state.js'
-import type { VersionedStorage } from './versioned-storage.js'
+import type { CleanupWriteProgress, VersionedStorage } from './versioned-storage.js'
 import { array, boolean, ControlsError, freeze, id, increment, invalid, memoized, record, revision } from './validation.js'
 
 export interface WorktreeBindingIntent {
@@ -144,8 +144,8 @@ export interface WorktreeBindingOutcome {
   readonly diagnostic?: string
 }
 export interface WorktreeBindings {
-  compact(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsCompact, signal?: AbortSignal): Promise<WorktreeBindingsCleanupResult>
-  purgeHistory(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsPurgeHistory, signal?: AbortSignal): Promise<WorktreeBindingsCleanupResult>
+  compact(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsCompact, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WorktreeBindingsCleanupResult>
+  purgeHistory(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingsPurgeHistory, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WorktreeBindingsCleanupResult>
   recordOutcome(owner: InstrumentInstance, operationId: string, outcome: WorktreeBindingOutcome, actualAuthor: InstrumentAuthor): Promise<WorktreeBindingRow>
   reconcile(owner: InstrumentInstance, operationId: string, actualHeader: WorktreeBindingHeader | null, actualAuthor: InstrumentAuthor): Promise<WorktreeBindingRow>
   updateBusiness(owner: InstrumentInstance, actualAuthor: InstrumentAuthor, command: WorktreeBindingBusinessUpdate): Promise<WorktreeBindingRow>
@@ -424,7 +424,7 @@ export function createWorktreeBindings(storageForOwner: WorktreeBindingsStorage,
     }
     throw new ControlsError('concurrent-update', 'binding registry changed repeatedly; reload before retrying')
   }
-  async function cleanup(ownerInput: InstrumentInstance, authorInput: InstrumentAuthor, commandInput: WorktreeBindingsCompact | WorktreeBindingsPurgeHistory, kind: 'compact' | 'purge-history', signal?: AbortSignal): Promise<WorktreeBindingsCleanupResult> {
+  async function cleanup(ownerInput: InstrumentInstance, authorInput: InstrumentAuthor, commandInput: WorktreeBindingsCompact | WorktreeBindingsPurgeHistory, kind: 'compact' | 'purge-history', signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WorktreeBindingsCleanupResult> {
     signal?.throwIfAborted()
     const owner = parseOwner(ownerInput), author = parseAuthor(authorInput)
     if (author.kind === 'agent' && author.sessionId !== owner.ownerSessionId) throw new ControlsError('access-denied', 'source cleanup requires actual owner root agent or direct user')
@@ -442,6 +442,7 @@ export function createWorktreeBindings(storageForOwner: WorktreeBindingsStorage,
         if (prior.kind !== kind || prior.digest !== digest(command) || !equal(prior.author, author) || !prior.result) throw new ControlsError('operation-conflict', 'cleanup operation belongs to another author or payload')
         return freeze({ ...prior.result, replayed: true })
       }
+      progress?.(false)
       if (document.revision !== command.expectedRevision) throw new ControlsError('revision-conflict', 'source registry revision changed before cleanup')
       const nextRevision = increment(document.revision)
       if (bindingIds.some(bindingId => !document.rows.some(row => row.bindingId === bindingId))) throw new ControlsError('association-conflict', 'source selector references a binding outside this owner')
@@ -456,15 +457,17 @@ export function createWorktreeBindings(storageForOwner: WorktreeBindingsStorage,
       const next = parseWorktreeBindingsDocument({ ...materialized, operations: [...document.operations, operation] })
       const storage = storageForOwner(owner.ownerSessionId)
       signal?.throwIfAborted() // Final checkpoint before starting the actual source write.
+      progress?.(true)
       const committed = await storage.compareAndSwap(document.revision, next)
       if (committed) return freeze({ ...result, replayed: false })
+      progress?.(false)
       signal?.throwIfAborted() // Refused writes must not be retried after cancellation.
     }
     throw new ControlsError('concurrent-update', 'binding registry repeatedly changed before source cleanup')
   }
   const bindings: WorktreeBindings = {
-    async compact(owner, author, command, signal) { return cleanup(owner, author, command, 'compact', signal) },
-    async purgeHistory(owner, author, command, signal) { return cleanup(owner, author, command, 'purge-history', signal) },
+    async compact(owner, author, command, signal, progress) { return cleanup(owner, author, command, 'compact', signal, progress) },
+    async purgeHistory(owner, author, command, signal, progress) { return cleanup(owner, author, command, 'purge-history', signal, progress) },
     async recordOutcome(ownerInput, operationInput, outcomeInput, authorInput) {
       const owner = parseOwner(ownerInput), operationId = id(operationInput, 'operationId'), author = parseAuthor(authorInput)
       const raw = record(outcomeInput, 'native outcome', ['acceptance', 'outcome', 'diagnostic'])

@@ -2,7 +2,7 @@ import { waitForAbort } from './read-wait.js'
 import type { InstrumentInstance } from './state.js'
 import { array, ControlsError, freeze, id, increment, invalid, record, revision , memoized } from './validation.js'
 import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage } from './versioned-storage.js'
-import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
+import type { CleanupWriteProgress, VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 export type HistoryJSON = null | boolean | number | string | readonly HistoryJSON[] | { readonly [key: string]: HistoryJSON }
 export interface HistorySource {
@@ -355,11 +355,11 @@ export class SessionHistory {
     return this.applyAction(input,trustedSource,signal)
   }
   /** Scoped cleanup only: retain exactly which rows this plan newly suppressed, in the same CAS. */
-  async suppressCleanupBatch(batchId:string, historyIds:readonly string[], trustedSource:HistorySource, signal?:AbortSignal):Promise<number> {
-    const {operation}=await this.applyAction({action:'purge',historyIds,archivedOnly:false},trustedSource,signal,id(batchId,'cleanup batch ID'))
+  async suppressCleanupBatch(batchId:string, historyIds:readonly string[], trustedSource:HistorySource, signal?:AbortSignal, progress?:CleanupWriteProgress):Promise<number> {
+    const {operation}=await this.applyAction({action:'purge',historyIds,archivedOnly:false},trustedSource,signal,id(batchId,'cleanup batch ID'),progress)
     return operation?.action.action==='purge'?operation.action.historyIds!.length:0
   }
-  private async applyAction(input:HistoryAction,trustedSource:HistorySource,signal?:AbortSignal,cleanupBatchId?:string):Promise<HistoryApplyResult> {
+  private async applyAction(input:HistoryAction,trustedSource:HistorySource,signal?:AbortSignal,cleanupBatchId?:string,progress?:CleanupWriteProgress):Promise<HistoryApplyResult> {
     const action=parseAction(input), source=parseSource(trustedSource), capturedAt=revision(this.now(),'action capturedAt')
     if(source.kind==='snapshot' || source.author===null) invalid('history actions require a trusted actual author source')
     for(let attempt=0;attempt<32;attempt++) {
@@ -372,6 +372,7 @@ export class SessionHistory {
           if(prior.action.action!=='purge'||action.action!=='purge'||!prior.action.historyIds!.every(id=>action.historyIds!.includes(id))||!sameJson(prior.source.author,source.author)) throw new ControlsError('operation-conflict','cleanup batch identity differs from the recorded operation')
           return freeze({revision:d.revision,operation:prior})
         }
+        progress?.(false)
       }
       let contexts=d.contexts, rows=d.rows, suppression=d.suppression
       let recordedAction=action
@@ -396,7 +397,9 @@ export class SessionHistory {
       const operation={revision:increment(d.revision),action:recordedAction,source,capturedAt,...(cleanupBatchId===undefined?{}:{cleanupBatchId})}
       const next=parseHistoryDocument({...d,revision:operation.revision,contexts,rows,suppression,actions:[...d.actions,operation]})
       signal?.throwIfAborted()
+      progress?.(true)
       if(await this.storage.compareAndSwap(d.revision,next)) return freeze({revision:next.revision,operation})
+      progress?.(false)
       signal?.throwIfAborted()
     }
     throw new ControlsError('concurrent-update','history changed repeatedly')

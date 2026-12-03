@@ -44,6 +44,12 @@ test('lost derived CAS acknowledgement is unknown until the same plan reads its 
  const partial=await invoke()
  assert.equal(partial.phase,'partial');assert.equal(partial.derivedPurgedRows,null);assert.equal(partial.derivedHistoryDeleted,null)
  assert.equal(partial.acknowledgedSuppressionRows,0);assert.equal(partial.sourceRemovedVersions,0)
+ const read=store.read.bind(store)
+ store.read=async()=>{throw new Error('synthetic receipt lookup unavailable')}
+ const unresolved=await invoke()
+ assert.equal(unresolved.derivedPurgedRows,null,'resume without replay proof must not clear earlier uncertainty')
+ assert.equal(unresolved.derivedHistoryDeleted,null);assert.equal(unresolved.sourceRemovedVersions,0)
+ store.read=read
  store.compareAndSwap=swap;await f.reopen()
  const completed=await invoke()
  assert.equal(completed.derivedPurgedRows,1);assert.equal(completed.sourceRemovedVersions,1);assert.equal(issued,1)
@@ -94,6 +100,7 @@ test('cancellation during derived suppression load prevents its not-yet-started 
  const result=await outcome
  assert.equal(deletionCAS,0,'cancelled derived deletion must never enter CAS')
  assert.equal(result.value.phase,'partial');assert.equal(result.value.acknowledgedSuppressionRows,0)
+ assert.equal(result.value.derivedPurgedRows,0);assert.equal(result.value.derivedHistoryDeleted,false);assert.equal(result.value.derivedOutcome,'not-started')
  assert.equal(result.value.sourceOutcome,'not-started');assert.equal(result.value.sourceRecordsDeleted,false)
  assert(JSON.stringify(await read()).includes('unique-source-private-marker'))
  assert.equal((await f.instrumentStorage.read(before.instance.instrumentInstanceId)).revision,before.records.revision)

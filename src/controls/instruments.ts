@@ -4,6 +4,7 @@ import { evaluateOwnerDecisionPolicy, evaluateRecommendationSupport, parseOwnerD
 import type { WorkspaceControls, SessionControlsView } from './index.js'
 import type { InstrumentInstance } from './state.js'
 import type { InstrumentStorage } from './instrument-storage.js'
+import type { CleanupWriteProgress } from './versioned-storage.js'
 import { initialInstrumentDocument, parseAuthor, parseInstrumentCommand, parseInstrumentDocument, projectInstrumentDocument, upgradeInstrumentDocument, parseInstrumentHistoryTarget, instrumentCommandMetadata } from './instrument-state.js'
 import type { InstrumentAuthor, InstrumentCommand, InstrumentDocument, InstrumentEvent, InstrumentState, WorkflowRecord, TicketRecord, TicketValue, TaskReferenceRecord, DecisionRecord, DecisionViewValue, DecisionValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, InstrumentDocumentV2, InstrumentDocumentV3, InstrumentDocumentV4, InstrumentDocumentV5, InstrumentDedup, InstrumentHistoryTarget, Change } from './instrument-state.js'
 import { array, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
@@ -478,7 +479,7 @@ export class SessionInstruments {
     throw new ControlsError('concurrent-update', 'instrument changed repeatedly; retry against the saved revision')
   }
 
-  async compact(principal:string,sessionId:string,input:InstrumentCompactInput,signal?:AbortSignal):Promise<InstrumentCleanupResult> {
+  async compact(principal:string,sessionId:string,input:InstrumentCompactInput,signal?:AbortSignal,progress?:CleanupWriteProgress):Promise<InstrumentCleanupResult> {
     signal?.throwIfAborted()
     const command=compactInput(input), recordedAt=revision(this.now(),'cleanup recordedAt')
     for(let attempt=0;attempt<32;attempt++) {
@@ -494,6 +495,7 @@ export class SessionInstruments {
         if(prior.kind!=='compact' || prior.digest!==hash) throw new ControlsError('operation-conflict','cleanup operation belongs to another author or payload')
         return this.cleanupResult(current,context.access,prior.appliedRevision,true,0)
       }
+      progress?.(false)
       if(current.events.some(e=>e.command.operationId===command.operationId)) throw new ControlsError('operation-conflict','cleanup operation belongs to a business command')
       if(command.expectedRevision!==current.revision) throw new ControlsError('revision-conflict','source document changed; reload before cleanup')
       const state=projectInstrumentDocument(current), appliedRevision=increment(current.revision)
@@ -504,13 +506,15 @@ export class SessionInstruments {
       const next=parseInstrumentDocument({...current,revision:appliedRevision,checkpoint:{throughRevision:appliedRevision,state:checkpointPayload(current,checkpointState)},events:[],dedup,coverage:[...current.coverage,coverage]}) as InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5
       signal?.throwIfAborted()
       // CAS has begun: cancellation cannot turn a durable acknowledgement into rollback.
+      progress?.(true)
       const committed=await this.storage.compareAndSwap(current.instrumentInstanceId,current.revision,next)
       if(committed) return this.cleanupResult(next,context.access,appliedRevision,false,0)
+      progress?.(false)
       signal?.throwIfAborted()
     }
     throw new ControlsError('concurrent-update','source changed repeatedly during compact')
   }
-  async purgeHistory(principal:string,sessionId:string,input:InstrumentPurgeHistoryInput,signal?:AbortSignal):Promise<InstrumentCleanupResult> {
+  async purgeHistory(principal:string,sessionId:string,input:InstrumentPurgeHistoryInput,signal?:AbortSignal,progress?:CleanupWriteProgress):Promise<InstrumentCleanupResult> {
     signal?.throwIfAborted()
     const command=purgeInput(input),recordedAt=revision(this.now(),'cleanup recordedAt')
     for(let attempt=0;attempt<32;attempt++) {
@@ -527,6 +531,7 @@ export class SessionInstruments {
         const result=current.coverage.find(c=>c.operationId===command.operationId)!
         return this.cleanupResult(current,context.access,prior.appliedRevision,true,result.removedVersions)
       }
+      progress?.(false)
       if(current.events.some(e=>e.command.operationId===command.operationId)) throw new ControlsError('operation-conflict','cleanup operation belongs to a business command')
       if(command.expectedRevision!==current.revision) throw new ControlsError('revision-conflict','source document changed; reload before cleanup')
       if(command.throughRevision>current.revision) invalid('source purge throughRevision exceeds saved source revision')
@@ -549,8 +554,10 @@ export class SessionInstruments {
       const next=parseInstrumentDocument({...current,revision:appliedRevision,checkpoint:{throughRevision:appliedRevision,state:checkpointPayload(current,checkpointState)},events:[],dedup,coverage:[...current.coverage,coverage]}) as InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5
       signal?.throwIfAborted()
       // CAS has begun: cancellation cannot turn a durable acknowledgement into rollback.
+      progress?.(true)
       const committed=await this.storage.compareAndSwap(current.instrumentInstanceId,current.revision,next)
       if(committed) return this.cleanupResult(next,context.access,appliedRevision,false,removedVersions)
+      progress?.(false)
       signal?.throwIfAborted()
     }
     throw new ControlsError('concurrent-update','source changed repeatedly during history purge')

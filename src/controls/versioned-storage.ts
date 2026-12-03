@@ -29,6 +29,11 @@ export interface VersionedStorage<T extends VersionedDocument> {
   compareAndSwap(expectedRevision: number, next: T): Promise<boolean>
 }
 
+/** Trusted cleanup coordination only. Report absence after a scoped replay lookup,
+ * uncertainty at CAS submission, and no commit after an explicit CAS refusal.
+ * A rejected CAS does not clear the issued state. Never transported as request data. */
+export type CleanupWriteProgress = (issued: boolean) => void
+
 /** Structural slice of DSH KvTable. The host owns schema/open/close. Every key
  * used by these adapters must be exclusively owned: no external put/delete.
  * One actual table handle in a dedicated SINGLE-TABLE unit/domain in one host.

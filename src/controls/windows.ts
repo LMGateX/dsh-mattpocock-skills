@@ -5,7 +5,7 @@ import { parseAuthor } from './instrument-state.js'
 import type { InstrumentInstance } from './state.js'
 import { array, boolean, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
 import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage, registerVersionedTable } from './versioned-storage.js'
-import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
+import type { CleanupWriteProgress, VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 /** Actual host execution observation coverage; never an advisory reservation gate. */
 export type WindowCapability = 'unsupported' | 'cooperative'
@@ -231,8 +231,8 @@ export interface WindowProgramPort {
   reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>
   receipt(receipt: ExecutionReceipt): Promise<ReceiptResult>
   reconcileKnowledge(principal: string, sessionId: string, observation: RuntimeObservation): Promise<ReceiptResult>
-  compactHistory(principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal): Promise<WindowHistoryResult>
-  purgeHistory(principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal): Promise<WindowHistoryResult>
+  compactHistory(principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WindowHistoryResult>
+  purgeHistory(principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WindowHistoryResult>
 }
 export interface WindowOptions {
   /** Shared by coordinators in one host lifetime; MUST change on host restart. */
@@ -792,8 +792,8 @@ export class SessionWindows {
     options.bindProgram(Object.freeze({ reserveExecution: (principal: string, sessionId: string, request: ExecutionRequest) => this.#reserve(principal, sessionId, request),
       receipt: (receipt: ExecutionReceipt) => this.#receipt(receipt),
       reconcileKnowledge: (principal: string, sessionId: string, observation: RuntimeObservation) => this.#knowledge(principal, sessionId, observation),
-      compactHistory: (principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal) => this.#compact(principal, sessionId, request, signal),
-      purgeHistory: (principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal) => this.#purge(principal, sessionId, request, signal) }))
+      compactHistory: (principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#compact(principal, sessionId, request, signal, progress),
+      purgeHistory: (principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#purge(principal, sessionId, request, signal, progress) }))
   }
   async read(principal: string, sessionId: string, signal?: AbortSignal): Promise<WindowSnapshot> {
     const context = await this.#context(principal, sessionId, 'read', signal)
@@ -905,7 +905,7 @@ export class SessionWindows {
     }
     return this.#contention()
   }
-  async #compact(principal: string, sessionId: string, input: WindowCompactRequest, signal?: AbortSignal): Promise<WindowHistoryResult> {
+  async #compact(principal: string, sessionId: string, input: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WindowHistoryResult> {
     signal?.throwIfAborted()
     const request = parseCompactRequest(input)
     for (let attempt = 0; attempt < 32; attempt += 1) {
@@ -915,6 +915,7 @@ export class SessionWindows {
       signal?.throwIfAborted()
       const prior = this.#historyPrior(current, 'compact', context.caller, request)
       if (prior) return this.#historyResult(prior, true)
+      progress?.(false)
       if (request.expectedRevision !== current.revision) throw new ControlsError('revision-conflict', 'window source changed before compaction')
       const action: WindowHistoryAction = { operationId: request.operationId, kind: 'compact', caller: context.caller, runtimeId: this.#runtimeId,
         digest: operationDigest('compact', context.caller, request), revision: increment(current.revision), compactedThroughRevision: current.revision, purgedOperationIds: [] }
@@ -923,13 +924,15 @@ export class SessionWindows {
         retainedOperations: [...(current.schemaVersion === 2 ? current.retainedOperations : []), ...current.operations],
         historyActions: [...(current.schemaVersion === 2 ? current.historyActions : []), action] })
       signal?.throwIfAborted()
+      progress?.(true)
       const committed = await this.#storage.compareAndSwap(current.instrumentInstanceId, current.revision, next)
       if (committed) return this.#historyResult(action, false)
+      progress?.(false)
       signal?.throwIfAborted() // A refused CAS may not be retried after cancellation.
     }
     return this.#contention()
   }
-  async #purge(principal: string, sessionId: string, input: WindowPurgeRequest, signal?: AbortSignal): Promise<WindowHistoryResult> {
+  async #purge(principal: string, sessionId: string, input: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<WindowHistoryResult> {
     signal?.throwIfAborted()
     const request = parsePurgeRequest(input)
     for (let attempt = 0; attempt < 32; attempt += 1) {
@@ -939,6 +942,7 @@ export class SessionWindows {
       signal?.throwIfAborted()
       const prior = this.#historyPrior(current, 'purge', context.caller, request)
       if (prior) return this.#historyResult(prior, true)
+      progress?.(false)
       if (request.expectedRevision !== current.revision) throw new ControlsError('revision-conflict', 'window source changed before purge')
       if (current.schemaVersion !== 2 || request.throughRevision > current.checkpoint.throughRevision) invalid('compact source through the requested purge revision first')
       // The current checkpoint base and newest tail body are necessary state,
@@ -951,8 +955,10 @@ export class SessionWindows {
       const next = parseWindowDocument({ ...current, revision: action.revision,
         retainedOperations: current.retainedOperations.filter(op => !purgedOperationIds.includes(op.operationId)), historyActions: [...current.historyActions, action] })
       signal?.throwIfAborted()
+      progress?.(true)
       const committed = await this.#storage.compareAndSwap(current.instrumentInstanceId, current.revision, next)
       if (committed) return this.#historyResult(action, false)
+      progress?.(false)
       signal?.throwIfAborted() // A refused CAS may not be retried after cancellation.
     }
     return this.#contention()

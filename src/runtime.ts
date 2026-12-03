@@ -2392,6 +2392,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const journal=await ports.openUnitStorage('cleanup_'+createHash('sha256').update(view.instance.instrumentInstanceId).digest('hex').slice(0,48),parseSourceCleanupJournal)
           const initialRaw=await journal.read(),initial=initialRaw===undefined?{revision:0,rows:[]}:parseSourceCleanupJournal(initialRaw)
           let planned=initial.rows.find(row=>row.operationId===operationId)
+          const resumed=planned!==undefined
           if(planned&&planned.fingerprint!==fingerprint)throw new ControlsError('operation-conflict','cleanup identity belongs to another request or caller')
           if(planned?.result!==null&&planned?.result!==undefined){
             const prior=record(planned.result,'cleanup result')
@@ -2440,34 +2441,65 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           }
           const save=async(change:{derivedDone?:true;derivedCount?:number;result?:HostJson})=>{const old=parseSourceCleanupJournal(await journal.read());signal.throwIfAborted();if(!await journal.compareAndSwap(old.revision,{revision:increment(old.revision),rows:old.rows.map(row=>row.operationId===operationId?{...row,...change}:row)}))throw new ControlsError('concurrent-update','cleanup acknowledgement changed')}
           let derivedComplete=planned.derivedDone,batchUncertain=false,acknowledgedSuppressionRows=planned.derivedCount??0
+          // A resumed plan may have issued writes before a lost acknowledgment. Do not
+          // clear that uncertainty before inspecting each scoped durable replay identity.
+          let uncheckedBatches=resumed&&!planned.derivedDone?Math.ceil(planned.historyIds.length/100):0
           const derivedEvidence=()=>{
-            const derivedPurgedRows=batchUncertain||(!planned.tracksDerived&&planned.historyIds.length>0)?null:acknowledgedSuppressionRows
+            const uncertain=batchUncertain||uncheckedBatches>0||(!planned.tracksDerived&&planned.historyIds.length>0)
+            const derivedPurgedRows=uncertain?null:acknowledgedSuppressionRows
             return {derivedPurgedRows,acknowledgedSuppressionRows,derivedHistoryDeleted:deletionEvidence(derivedPurgedRows,acknowledgedSuppressionRows),
-              derivedOutcome:derivedComplete?'completed':(batchUncertain||acknowledgedSuppressionRows>0)?'partially-applied-or-uncertain':'not-started'}
+              derivedOutcome:derivedComplete?'completed':(uncertain||acknowledgedSuppressionRows>0)?'partially-applied-or-uncertain':'not-started'}
+          }
+          let sourceUncertain=resumed&&planned.derivedDone,checkpointUncertain=sourceUncertain&&r.domain==='windows'&&r.action==='purge-source'
+          let checkpointAppliedRevision:number|null=null
+          const sourceProgress=(issued:boolean)=>{sourceUncertain=issued}
+          const checkpointProgress=(issued:boolean)=>{
+            checkpointUncertain=issued
+            if(!issued)sourceUncertain=false // No prior checkpoint means no prior purge on this plan.
+          }
+          const partial=(error:unknown)=>{
+            const sourceRemovedVersions=r.action==='purge-source'&&sourceUncertain?null:0
+            const sourceOutcome=checkpointUncertain||sourceUncertain?'failed-or-uncertain':checkpointAppliedRevision!==null?'checkpoint-committed-purge-not-started':'not-started'
+            return {operationId,phase:'partial',domain:r.domain,...derivedEvidence(),sourceRecordsDeleted:deletionEvidence(sourceRemovedVersions),sourceRemovedVersions,sourceOutcome,
+              ...(checkpointAppliedRevision===null?{}:{checkpointAppliedRevision}),nativeConversationDeleted:false,error:String(error)}
           }
           try{
             if(!planned.derivedDone){
               for(let offset=0;offset<planned.historyIds.length;offset+=100){
-                signal.throwIfAborted();batchUncertain=true
+                signal.throwIfAborted()
+                let unchecked=uncheckedBatches>0
+                const batchProgress=(issued:boolean)=>{
+                  if(unchecked){unchecked=false;uncheckedBatches--}
+                  batchUncertain=issued
+                }
                 acknowledgedSuppressionRows+=await history.suppressCleanupBatch(fingerprint+':'+offset,planned.historyIds.slice(offset,offset+100),
-                  {kind:'authored',domain:'source-cleanup',author:parseHostJson(caller),recordedAt:null,coverage:'recorded-history'},signal)
-                batchUncertain=false
+                  {kind:'authored',domain:'source-cleanup',author:parseHostJson(caller),recordedAt:null,coverage:'recorded-history'},signal,batchProgress)
+                batchProgress(false)
               }
               derivedComplete=true
               signal.throwIfAborted()
               await save({derivedDone:true,derivedCount:acknowledgedSuppressionRows})
             }
             signal.throwIfAborted()
-          }catch(error){return {operationId,phase:'partial',domain:r.domain,...derivedEvidence(),sourceRecordsDeleted:false,sourceRemovedVersions:0,sourceOutcome:'not-started',nativeConversationDeleted:false,error:String(error)}}
-          let result:unknown,sourceStarted=false,sourceDeletionStarted=false,checkpointAppliedRevision:number|null=null
+          }catch(error){return partial(error)}
+          let result:unknown
           try{
             signal.throwIfAborted()
-            if(r.domain==='records'){sourceStarted=true;sourceDeletionStarted=r.action==='purge-source';result=r.action==='compact-source'?await instruments.compact(caller.principalId,sessionId,sourceInput as InstrumentCompactInput,signal):await instruments.purgeHistory(caller.principalId,sessionId,sourceInput as InstrumentPurgeHistoryInput,signal)}
-            else if(r.domain==='worktrees'){const registry=await openWorktrees(view);signal.throwIfAborted();sourceStarted=true;sourceDeletionStarted=r.action==='purge-source';result=r.action==='compact-source'?await registry.compact(view.instance,caller,sourceInput as WorktreeBindingsCompact,signal):await registry.purgeHistory(view.instance,caller,sourceInput as WorktreeBindingsPurgeHistory,signal)}
-            else if(r.action==='compact-source'){sourceStarted=true;result=await windowsProgram.compactHistory(caller.principalId,sessionId,sourceInput as WindowCompactRequest,signal)}
-            else{sourceStarted=true;const checkpoint=await windowsProgram.compactHistory(caller.principalId,sessionId,{operationId:'source-checkpoint:'+operationId,expectedRevision},signal);checkpointAppliedRevision=checkpoint.appliedRevision;signal.throwIfAborted();sourceDeletionStarted=true;result=await windowsProgram.purgeHistory(caller.principalId,sessionId,{...sourceInput,expectedRevision:checkpoint.appliedRevision} as WindowPurgeRequest,signal)}
+            if(r.domain==='records'){
+              result=r.action==='compact-source'?await instruments.compact(caller.principalId,sessionId,sourceInput as InstrumentCompactInput,signal,sourceProgress):await instruments.purgeHistory(caller.principalId,sessionId,sourceInput as InstrumentPurgeHistoryInput,signal,sourceProgress)
+            }else if(r.domain==='worktrees'){
+              const registry=await openWorktrees(view);signal.throwIfAborted()
+              result=r.action==='compact-source'?await registry.compact(view.instance,caller,sourceInput as WorktreeBindingsCompact,signal,sourceProgress):await registry.purgeHistory(view.instance,caller,sourceInput as WorktreeBindingsPurgeHistory,signal,sourceProgress)
+            }else if(r.action==='compact-source'){
+              result=await windowsProgram.compactHistory(caller.principalId,sessionId,sourceInput as WindowCompactRequest,signal,sourceProgress)
+            }else{
+              const checkpoint=await windowsProgram.compactHistory(caller.principalId,sessionId,{operationId:'source-checkpoint:'+operationId,expectedRevision},signal,checkpointProgress)
+              checkpointUncertain=false;checkpointAppliedRevision=checkpoint.appliedRevision
+              signal.throwIfAborted()
+              result=await windowsProgram.purgeHistory(caller.principalId,sessionId,{...sourceInput,expectedRevision:checkpoint.appliedRevision} as WindowPurgeRequest,signal,sourceProgress)
+            }
           }
-          catch(error){return {operationId,phase:'partial',domain:r.domain,...derivedEvidence(),sourceRecordsDeleted:sourceDeletionStarted?null:false,sourceRemovedVersions:sourceDeletionStarted?null:0,sourceOutcome:checkpointAppliedRevision!==null&&!sourceDeletionStarted?'checkpoint-committed-purge-not-started':sourceStarted?'failed-or-uncertain':'not-started',...(checkpointAppliedRevision===null?{}:{checkpointAppliedRevision}),nativeConversationDeleted:false,error:String(error)}}
+          catch(error){return partial(error)}
           const {snapshot:_snapshot,...acknowledgement}=record(result,'source result')
           const sourceRemovedVersions=sourceCleanupCount(r.action,r.domain,acknowledgement)
           const receipt=parseHostJson({...acknowledgement,operationId,domain:r.domain,scope:'selected-source-history-only',...derivedEvidence(),

@@ -124,10 +124,9 @@ test('abort during source core load still fences the not-yet-started source CAS 
   assert.equal(result.error, undefined)
   assert.equal(result.value.phase, 'partial')
   assert.equal(result.value.derivedHistoryDeleted, true)
-  // Runtime has no no-write acknowledgment after source invocation started;
-  // the transport probe can separately prove the core's cancellation fence.
-  assert.equal(result.value.sourceRecordsDeleted, null)
-  assert.equal(result.value.sourceOutcome, 'failed-or-uncertain')
+  assert.equal(result.value.sourceRecordsDeleted, false)
+  assert.equal(result.value.sourceRemovedVersions, 0)
+  assert.equal(result.value.sourceOutcome, 'not-started')
   assert.equal(sourceCAS, 0, 'the trusted cancellation signal must reach the core pre-CAS boundary')
   assert.deepEqual(await read(before.instance.instrumentInstanceId), sourceBefore)
   const suppressed = await history.read()
@@ -169,4 +168,55 @@ test('window checkpoint acknowledgment survives cancellation without starting th
   const finished = await f.runtime.historyAction(caller('root'), 'root', request, signal())
   assert.equal(finished.sourceRecordsDeleted, true); assert.equal(purges, 1)
   assert(!JSON.stringify(await f.windowStorage.read(before.instance.instrumentInstanceId)).includes('synthetic-window-old-marker'))
+})
+
+test('a window purge read failure after a confirmed checkpoint is not an unknown deletion', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  f.ports.nativeActivity = async () => ({ known: false, reason: 'fixture window old', liveAgents: [...f.agents.values()] })
+  await f.reopen(); await f.read()
+  f.ports.nativeActivity = async () => ({ known: false, reason: 'fixture window current', liveAgents: [...f.agents.values()] })
+  await f.reopen(); const before = await f.read()
+  const request = { action: 'purge-source', domain: 'windows', request: { operationId: 'window-purge-load-failure', expectedRevision: before.windows.revision, throughRevision: before.windows.revision, targets: [{ kind: 'knowledge' }] } }
+  const read = f.windowStorage.read.bind(f.windowStorage), swap = f.windowStorage.compareAndSwap.bind(f.windowStorage)
+  let checkpoint = false, purges = 0
+  f.windowStorage.read = async (...args) => { if (checkpoint) throw new Error('fixture purge load failed'); return read(...args) }
+  f.windowStorage.compareAndSwap = async (...args) => {
+    const kind = args[2].historyActions?.at(-1)?.kind
+    if (kind === 'purge') purges++
+    const committed = await swap(...args)
+    if (committed && kind === 'compact') checkpoint = true
+    return committed
+  }
+  const partial = await f.runtime.historyAction(caller('root'), 'root', request, signal())
+  assert.equal(partial.phase, 'partial'); assert.equal(partial.sourceOutcome, 'checkpoint-committed-purge-not-started')
+  assert.equal(partial.sourceRecordsDeleted, false); assert.equal(partial.sourceRemovedVersions, 0)
+  assert.equal(partial.checkpointAppliedRevision, before.windows.revision + 1); assert.equal(purges, 0)
+  f.windowStorage.read = read
+  const finished = await f.runtime.historyAction(caller('root'), 'root', request, signal())
+  assert.equal(finished.sourceRecordsDeleted, true); assert.equal(purges, 1)
+})
+
+test('a refused source CAS is not uncertain and is not retried after cancellation', async t => {
+  const { f, before, request } = await ready(t)
+  const old = await f.instrumentStorage.read(before.instance.instrumentInstanceId)
+  const control = new AbortController()
+  let attempts = 0
+  f.instrumentStorage.compareAndSwap = async () => { attempts++; control.abort(new Error('cancel after a refused source CAS')); return false }
+  const partial = await f.runtime.historyAction(caller('root'), 'root', request, control.signal)
+  assert.equal(partial.phase, 'partial'); assert.equal(partial.sourceOutcome, 'not-started')
+  assert.equal(partial.sourceRemovedVersions, 0); assert.equal(partial.sourceRecordsDeleted, false)
+  assert.equal(attempts, 1); assert.deepEqual(await f.instrumentStorage.read(before.instance.instrumentInstanceId), old)
+})
+
+test('source validation conflict reports no source CAS and preserves prior derived changes', async t => {
+  const { f, before, request } = await ready(t)
+  const old = await f.instrumentStorage.read(before.instance.instrumentInstanceId)
+  const operationId = old.events.at(-1).command.operationId
+  let attempts = 0
+  f.instrumentStorage.compareAndSwap = async () => { attempts++; return false }
+  const partial = await f.runtime.historyAction(caller('root'), 'root', { ...request, request: { ...request.request, operationId } }, signal())
+  assert.equal(partial.phase, 'partial'); assert.match(partial.error, /business command/)
+  assert.equal(partial.derivedPurgedRows, 1); assert.equal(partial.sourceOutcome, 'not-started')
+  assert.equal(partial.sourceRemovedVersions, 0); assert.equal(partial.sourceRecordsDeleted, false)
+  assert.equal(attempts, 0); assert.deepEqual(await f.instrumentStorage.read(before.instance.instrumentInstanceId), old)
 })
