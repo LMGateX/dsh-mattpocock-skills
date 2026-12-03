@@ -362,6 +362,101 @@ test('only a committed recovery can supersede the latest effective warning', asy
   assert.notEqual(newWarning.id, warning.id, 'a real new failure must supersede the committed recovery')
 })
 
+async function timeoutFixture(t) {
+  let online = true, reads = 0
+  const f = await ready(t, undefined, (_runtime, ports) => {
+    const read = ports.readPolicyGrants.bind(ports)
+    ports.readPolicyGrants = () => { reads++; return online ? read() : new Promise(() => {}) }
+  })
+  const session = f.root.session
+  const peer = createUserMessage({ content: [{ type: 'text', text: 'Keep this native business input.' }], source: { kind: 'user' } })
+  const source = async available => { online = available; await f.runtime.serializePolicyPermission(async () => {}) }
+  const step = async (n, control = signal()) => {
+    const decision = await propose(f, control, [peer], n)
+    assert.equal(decision.messages[0], peer)
+    return snapshots(decision)
+  }
+  const append = message => session.append('user/message', message, { surfaceOp: 'append' })
+  return { f, session, step, source, append, readCount: () => reads }
+}
+
+test('visible timeout survives isolated same-body reads until a second independent read succeeds', async t => {
+  const { f, session, step, source, append, readCount } = await timeoutFixture(t)
+  let discarded
+  const cancelled = new AbortController(), reason = new Error('exact outer cancellation of confirmed recovery')
+  outerPreStep(t, f, async ({ step: n, signal: control }, next) => {
+    const decision = await next()
+    if (n !== 6) return decision
+    discarded = snapshots(decision)[0]
+    cancelled.abort(reason)
+    control.throwIfAborted()
+  })
+  const [initial] = await step(1)
+  assert.match(body(initial), /Current runtime facts/)
+  append(initial)
+  await source(false)
+  const [warning] = await step(2)
+  assert.match(body(warning), /^Instrument state stale: consumption-timeout[.]/)
+  assert.doesNotMatch(body(warning), /Current runtime facts/)
+  append(warning)
+  await source(true)
+  assert.deepEqual(await step(3), [], 'one same-body read must not supersede a visible timeout')
+  const observed = readCount()
+  assert.deepEqual(await step(3), [], 'the same admitted step cannot confirm its own recovery')
+  assert.equal(readCount(), observed, 'same-step reassembly leaves the bounded cache in place')
+  await source(false)
+  assert.deepEqual(await step(4), [], 'the next timeout must not reissue the still-visible warning')
+  await source(true)
+  assert.deepEqual(await step(5), [], 'the timeout reset unconfirmed recovery')
+  const beforeConfirmation = readCount()
+  await assert.rejects(step(6, cancelled.signal), error => error === reason)
+  assert.ok(readCount() > beforeConfirmation, 'neither cache can certify timeout recovery')
+  assert.equal(body(discarded), body(initial))
+  assert.equal(session.deriveMessages().at(-1).id, warning.id, 'a discarded confirmation did not replace the warning')
+  await source(false)
+  assert.deepEqual(await step(7), [], 'the next timeout still sees the original warning')
+  await source(true)
+  assert.deepEqual(await step(8), [])
+  const [restored] = await step(9)
+  assert.equal(body(restored), body(initial))
+  append(restored)
+  await source(false)
+  const [newWarning] = await step(10)
+  assert.equal(body(newWarning), body(warning))
+  assert.notEqual(newWarning.id, warning.id)
+  assert.deepEqual(session.deriveMessages().map(message => message.id), [initial.id, warning.id, restored.id],
+    'recovery leaves every previously accepted message in the native surface')
+})
+
+test('loss of timeout visibility and a new obligation each restore a successful read without confirmation', async t => {
+  const { f, session, step, source, append } = await timeoutFixture(t)
+  const [initial] = await step(1)
+  append(initial)
+  await source(false)
+  const [warning] = await step(2)
+  const warningEvent = append(warning)
+  await source(true)
+  assert.deepEqual(await step(3), [])
+  const summary = createUserMessage({ content: [{ type: 'text', text: 'A compacted unrelated summary.' }], source: { kind: 'user' } })
+  session.append('user/message', summary, { surfaceOp: { op: 'replace', startSeq: warningEvent.seq, endSeq: warningEvent.seq }, sourceEventSeqs: [warningEvent.seq] })
+  assert.ok(session.ownEvents().some(event => event.type === 'user/message' && event.data.id === warning.id))
+  assert.ok(!session.deriveMessages().some(message => message.id === warning.id))
+  const [restored] = await step(4)
+  assert.equal(body(restored), body(initial), 'raw historical timeout is not a reason to delay the current input')
+  append(restored)
+  await source(false)
+  const [newWarning] = await step(5)
+  append(newWarning)
+  const root = caller('root')
+  await f.runtime.applyInstrument(root, 'root', { action: 'put-workflow', expectedRevision: 0, operationId: 'timeout-flow', workflowId: 'flow', value: workflow }, signal())
+  await f.runtime.applyInstrument(root, 'root', { action: 'put-decision', expectedRevision: 1, operationId: 'timeout-obligation', workflowId: 'flow', decisionId: 'D',
+    value: { question: 'NEW-OBLIGATION-AFTER-TIMEOUT', status: 'undecided', pending: true } }, signal())
+  await source(true)
+  const [changed] = await step(6)
+  assert.match(body(changed), /NEW-OBLIGATION-AFTER-TIMEOUT/, 'the first successful changed body is delivered immediately')
+  assert.doesNotMatch(body(changed), /consumption-timeout/)
+})
+
 test('a rejected recovery in another presentation scope retains the admitted fact-free owner warning', async t => {
   const f = await fixture(t, { initialPolicy: policy(), known: true })
   const root = caller('root'), agent = f.agents.get('root')

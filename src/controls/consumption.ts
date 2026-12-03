@@ -67,7 +67,7 @@ export type ConsumptionTiming =
       readonly projectionMs: number | null; readonly readMs: number | null; readonly verifyMs: number | null; readonly renderMs: number | null;
       readonly overBudgetMs: number; readonly budgetTimerLatenessMs: number | null }
 export interface ConsumptionOptions {
-  readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal, timing: ConsumptionReadTiming) => Promise<ConsumptionSnapshot>
+  readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal, timing: ConsumptionReadTiming, forceProjection: boolean) => Promise<ConsumptionSnapshot>
   readonly onTiming?: (sample: ConsumptionTiming) => void
   readonly timeoutMs?: number
   readonly maxPendingCommits?: number
@@ -81,7 +81,7 @@ export interface ConsumptionResult {
   readonly reason?: string
 }
 interface Commit { done: Promise<void>; failed: boolean }
-interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean }
+interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean; reason?: string }
 class ConsumptionFailure extends Error {
   constructor(readonly reason: string) { super(reason) }
 }
@@ -593,9 +593,9 @@ export class InstrumentConsumption {
   }
   /** Last prepared projection for this identity, including degraded text whose retry is still
    * pending. Fresh is true only for a verified snapshot; degraded text never replays as current. */
-  prepared(identity: ConsumptionIdentity): { readonly text: string; readonly fresh: boolean; readonly failed: boolean } | null {
+  prepared(identity: ConsumptionIdentity): { readonly text: string; readonly fresh: boolean; readonly failed: boolean; readonly reason?: string } | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
-    return cached === undefined ? null : { text: cached.text, fresh: cached.valid, failed: cached.failed }
+    return cached === undefined ? null : { text: cached.text, fresh: cached.valid, failed: cached.failed, ...(cached.reason === undefined ? {} : { reason: cached.reason }) }
   }
   /** A stale notice for this exact identity, or null when no snapshot was captured. */
   degraded(identity: ConsumptionIdentity, reason: string): string | null {
@@ -606,7 +606,7 @@ export class InstrumentConsumption {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
     return cached?.valid ? cached.text : null
   }
-  async readForConsumption(input: ConsumptionIdentity, signal?: AbortSignal): Promise<ConsumptionResult> {
+  async readForConsumption(input: ConsumptionIdentity, signal?: AbortSignal, forceProjection = false): Promise<ConsumptionResult> {
     signal?.throwIfAborted()
     const identity = checkedIdentity(input)
     const key = cacheKey(identity)
@@ -653,7 +653,7 @@ export class InstrumentConsumption {
       stage = 'queue'
       // The runtime builds a deeply frozen snapshot and no consumer mutates it, so the read is
       // detached by construction: cloning 100+ KB of rows on every assembly pass bought nothing.
-      const snapshot = await this.#options.readSnapshot(identity, controller.signal, timing)
+      const snapshot = await this.#options.readSnapshot(identity, controller.signal, timing, forceProjection)
       controller.signal.throwIfAborted()
       readEnd = performance.now(); stage = 'verify'
       verify(snapshot, identity)
@@ -692,7 +692,7 @@ export class InstrumentConsumption {
       // A short diagnostic replaces the prior body. Never duplicate old facts, and invalidate
       // the entry so a successful retry can re-establish the current baseline.
       const text = diagnostic(reason, captured)
-      this.#store(key, { text, captured, valid: false, failed: true })
+      this.#store(key, { text, captured, valid: false, failed: true, reason })
       if (reason === 'durability-commit-failed') {
         const commits = this.#commits.get(identity.instrumentInstanceId)
         for (const commit of frontier) if (commit.failed) commits?.delete(commit)

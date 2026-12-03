@@ -1017,8 +1017,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     sourceVersion([view.instance,view.policy,permission,ownerPolicy])
   const yieldToQueuedWrite=Symbol('automatic projection must release its FIFO permit')
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly?:false):Promise<RuntimeSnapshot>
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true,timing?:ConsumptionReadTiming):Promise<CurrentRuntimeSnapshot>
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false,timing?:ConsumptionReadTiming):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true,timing?:ConsumptionReadTiming,forceProjection?:boolean):Promise<CurrentRuntimeSnapshot>
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false,timing?:ConsumptionReadTiming,forceProjection=false):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
     timing?.enterQueue()
     // Native count establishment/background reconciliation may change its generation mid-read.
     // Rebuild once under this same FIFO permit; never stamp B onto the discarded A body.
@@ -1038,7 +1038,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const projection=projectionCache.get(projectionBase)
     const prior=projection?.current
     const currentProofMatches=prior!==undefined&&epoch===prior.epoch&&!stateWriting(view.instance.instrumentInstanceId)&&!sources.includes(null)&&sameSources(sources,prior.sources)
-    if(projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)
+    if(!forceProjection&&projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)
       &&(currentOnly?currentProofMatches&&(prior.eventDriven||performance.now()-prior.observedAt<reconciliationMs):!project.shouldRefresh(projectionBase,view.instance.instrumentInstanceId))){
       await validateProjection(caller,projection.value,permission,signal,currentOnly)
       if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
@@ -1193,8 +1193,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     throw new ControlsError('revision-conflict','live projection sources did not stabilize')
   }).catch(error=>{signal.throwIfAborted();throw error})}
-  const activeSnapshot=async(caller:HostCaller,signal:AbortSignal,timing:ConsumptionReadTiming):Promise<ConsumptionSnapshot>=>{
-    const read=()=>snapshot(caller,caller.sessionId!,signal,true,timing)
+  const activeSnapshot=async(caller:HostCaller,signal:AbortSignal,timing:ConsumptionReadTiming,forceProjection:boolean):Promise<ConsumptionSnapshot>=>{
+    const read=()=>snapshot(caller,caller.sessionId!,signal,true,timing,forceProjection)
     const raw=await read().catch(error=>{
       if(error!==yieldToQueuedWrite)throw error
       signal.throwIfAborted();timing.requeue()
@@ -1232,8 +1232,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const consumption=new InstrumentConsumption({...(options.consumptionTimeoutMs===undefined?{}:{timeoutMs:options.consumptionTimeoutMs}),
     onTiming:sample=>ports.reportConsumptionTiming?.(sample),
-    bindProgram:port=>{consumptionProgram=port},readSnapshot:async(caller,signal,timing)=>{
-      const actual=callerFor(caller.principalId,caller.sessionId,ports.operatorPrincipal),value=await activeSnapshot(actual,signal,timing)
+    bindProgram:port=>{consumptionProgram=port},readSnapshot:async(caller,signal,timing,forceProjection)=>{
+      const actual=callerFor(caller.principalId,caller.sessionId,ports.operatorPrincipal),value=await activeSnapshot(actual,signal,timing,forceProjection)
       const current=(await modelIdentity(actual,caller.sessionId,signal)).identity
       if(current.instance.instrumentInstanceId!==caller.instrumentInstanceId||current.instance.ownerSessionId!==caller.ownerSessionId||canonical(current.instance)!==canonical(value.instance)||caller.scopeFingerprint!==sourceVersion(current.scope))throw new ControlsError('revision-conflict','consumption authorization binding changed')
       if(caller.sourceToken!==sourceVersion(value.ownerDecisionPolicy))throw new ControlsError('revision-conflict','owner policy source changed before consumption')
@@ -1640,15 +1640,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     await update(old=>old.notifications.some(n=>n.notificationId===notificationId)?old:{...old,notifications:[...old.notifications,{notificationId,instrumentInstanceId:view.instance.instrumentInstanceId,ownerSessionId:view.instance.ownerSessionId,businessRevision:view.documentRevision,authorPrincipalId:'program:native-outcome',state:'pending',messageId:null}]},eligible)
     if(observationStillAdmitted())scheduleNotification(event.ownerSessionId)
   })
-  interface SnapshotCandidate { readonly scopeKey:string; readonly message:UserMessage; readonly text:string }
+  type SnapshotKind='healthy'|'timeout'|'other'
+  interface SnapshotCandidate { readonly scopeKey:string; readonly message:UserMessage; readonly text:string; readonly kind:SnapshotKind }
   // Keep one proved baseline and at most one pending candidate per exact identity/scope.
+  // An effective timeout may also refer to the preceding proved healthy body for comparison only.
   // Outer admission can reject, cancel or rewrite the candidate after prepare returns.
-  interface SnapshotPresentation { readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate }
+  interface SnapshotPresentation { readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate;
+    beforeTimeout?:SnapshotCandidate; recoveryProbe?:{readonly step:SnapshotStep; readonly signal:AbortSignal} }
   const baselines=new Map<string,SnapshotPresentation>()
   // A publication slot belongs to an exact Agent/Session and a monotonically admitted position.
   let stepSerial=0
   interface CandidateProof { readonly cut:CurrentProof; readonly instance:InstrumentInstance; readonly permission:InstrumentScope; readonly ownerPolicy:OwnerDecisionPolicyPublic }
-  interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number; readonly freshness?:CandidateProof } }
+  interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean;
+    confirmed?:{readonly warning:SnapshotCandidate; readonly signal:AbortSignal}; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number; readonly freshness?:CandidateProof } }
   const snapshotSteps=new WeakMap<Agent,SnapshotStep>()
   const sameSnapshot=(a:UserMessage,b:UserMessage):boolean=>a===b||a.id===b.id&&canonical({source:a.source,content:a.content})===canonical({source:b.source,content:b.content})
   const discardSessionPresentation=(sessionId:string):void=>{
@@ -1686,19 +1690,44 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         ||!isCollaborating(cut.policy)||!isCollaborating(view.policy))return null
       rememberView(sessionId,view);return view
     }
-    const install=(text:string,baselineKey:string,instanceId?:string,freshness?:CandidateProof):readonly UserMessage[]=>{
+    const onSurface=(candidate:SnapshotCandidate):boolean=>{
+      try{return ports.snapshotVisible?.(caller,agent,candidate.message)===true}catch{return false}
+    }
+    const sameSessionPresentation=(prior:SnapshotPresentation|undefined)=>prior?.agent===agent&&prior.session===session?prior:undefined
+    const visibleTimeout=(presentation:SnapshotPresentation,scopeKey:string)=>{
+      const warning=presentation.visible, before=presentation.beforeTimeout
+      return warning?.kind==='timeout'&&warning.scopeKey===scopeKey&&before?.scopeKey===scopeKey&&onSurface(warning)&&onSurface(before)?{warning,before}:undefined
+    }
+    const install=(text:string,baselineKey:string,instanceId?:string,kind:SnapshotKind='other',actualRead=false,freshness?:CandidateProof):readonly UserMessage[]=>{
       signal.throwIfAborted()
       if(!stillCurrent())return []
       const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId),...(freshness===undefined?{}:{freshness})};step.published=true}
       const prior=baselines.get(identityKey)
-      const presentation:SnapshotPresentation=prior?.agent===agent&&prior.session===session?prior:{agent,session}
+      const presentation:SnapshotPresentation=sameSessionPresentation(prior)??{agent,session}
       if(prior!==undefined&&prior!==presentation)baselines.delete(identityKey)
-      const onSurface=(candidate:SnapshotCandidate):boolean=>{
-        try{return ports.snapshotVisible?.(caller,agent,candidate.message)===true}catch{return false}
-      }
       const pending=presentation.pending
       const promoted=pending!==undefined&&onSurface(pending)
-      if(promoted){presentation.visible=pending;delete presentation.pending}
+      if(promoted){
+        const previous=presentation.visible
+        if(pending.kind==='timeout'&&previous?.kind==='healthy'&&previous.scopeKey===pending.scopeKey)presentation.beforeTimeout=previous
+        else if(pending.kind!=='timeout'||previous?.scopeKey!==pending.scopeKey)delete presentation.beforeTimeout
+        delete presentation.recoveryProbe
+        presentation.visible=pending;delete presentation.pending
+      }
+      const timeout=kind==='healthy'?visibleTimeout(presentation,baselineKey):undefined
+      if(timeout?.before.text===text){
+        const probe=presentation.recoveryProbe
+        // A retained proposal in this assembly can reuse its confirmation, but neither an
+        // unchanged cache hit nor another read of the same admitted step is a second sample.
+        if(step.confirmed?.warning!==timeout.warning||step.confirmed.signal.aborted){
+          if(!actualRead)return []
+          if(probe===undefined||probe.signal.aborted||probe.step===step){
+            presentation.recoveryProbe={step,signal}
+            return []
+          }
+          step.confirmed={warning:timeout.warning,signal}
+        }
+      }else{delete presentation.recoveryProbe;delete step.confirmed}
       // An exact candidate already in this assembly may be retained, but it is not
       // yet proof of delivery. Never resurrect an earlier visible body after a different
       // accepted current body has superseded it.
@@ -1709,7 +1738,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(matches(visible)&&(promoted||onSurface(visible)))return []
       if(step.published)return []
       const message=ports.makeSnapshotMessage(text)
-      presentation.pending={scopeKey:baselineKey,message,text}
+      presentation.pending={scopeKey:baselineKey,message,text,kind}
       baselines.set(identityKey,presentation)
       approve(message)
       try{ports.reportConsumptionActivity?.('candidates')}catch{/* A prepared message is not proof of append. */}
@@ -1750,23 +1779,31 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const key=consumptionIdentity(caller,view,permission,ownerDecisionPolicy)
     const instanceId=view.instance.instrumentInstanceId
+    const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,key.scopeFingerprint])
+    const presentation=sameSessionPresentation(baselines.get(identityKey))
+    // A second recovery sample uses the original read budget and bypasses both caches.
+    const confirmingTimeout=presentation?.recoveryProbe!==undefined&&presentation.recoveryProbe.step!==step
+      &&(presentation.pending===undefined||!onSurface(presentation.pending))
+      &&visibleTimeout(presentation,baselineKey)!==undefined&&step.confirmed===undefined
     const projectionKey=currentProjectionKey(view,permission,ownerDecisionPolicy)
     const prepareEpoch=modelEpoch.epoch(instanceId)
     const initialLive=captureLiveCut(view.instance.ownerSessionId)
     const priorCut=preparedCuts.get(identityKey)
     const initialSources=sourceProof(view.instance,permission),initialHistory=historyProof(instanceId)
-    const held=priorCut!==undefined&&priorCut.key===projectionKey&&priorCut.epoch===prepareEpoch&&!stateWriting(instanceId)&&!historyFailures.has(instanceId)
+    const held=!confirmingTimeout&&priorCut!==undefined&&priorCut.key===projectionKey&&priorCut.epoch===prepareEpoch&&!stateWriting(instanceId)&&!historyFailures.has(instanceId)
       &&(priorCut.failure===true||!initialSources.includes(null)&&initialHistory!==null)
       &&sameSources(priorCut.sources,initialSources)&&initialHistory===priorCut.history
       &&priorCut.liveToken===initialLive.token(priorCut.dependencies)
       &&(priorCut.eventDriven||performance.now()-priorCut.observedAt<reconciliationMs)?consumption.prepared(key):null
     if(held===null)preparedCuts.delete(identityKey)
     if(held!==null){try{ports.reportConsumptionTiming?.({mode:'prepared-cache',outcome:held.fresh?'current':'degraded'})}catch{/* Reporting cannot fence publication. */}}
-    const result=held===null?await consumption.readForConsumption(key,signal):null
+    const result=held===null?await consumption.readForConsumption(key,signal,confirmingTimeout):null
     if(result?.reason==='superseded-read'||!stillCurrent())return []
     const failed=result===null?held!.failed:result.snapshot===undefined
     const cut=failed?undefined:held!==null?priorCut:result?.snapshot===undefined?undefined:verifiedCurrentCuts.get(result.snapshot)
     const text=result===null?held!.text:result.text??consumption.cachedText(key)
+    const kind:SnapshotKind=(result===null?held!.reason:result.reason)==='consumption-timeout'?'timeout'
+      :(result===null?held!.fresh:result.freshness==='current')?'healthy':'other'
     const publish=async():Promise<readonly UserMessage[]>=>{
       if(!stillCurrent()||authorityWriting(instanceId))return []
       const epoch=snapshotAuthority.epoch(instanceId)
@@ -1800,8 +1837,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         while(preparedCuts.size>64)preparedCuts.delete(preparedCuts.keys().next().value as string)
       }
       if(text===null)return []
-      const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,key.scopeFingerprint])
-      try{return install(text,baselineKey,instanceId,cut===undefined?undefined:{cut,instance:view.instance,permission,ownerPolicy:ownerDecisionPolicy})}catch(error){signal.throwIfAborted()
+      try{return install(text,baselineKey,instanceId,kind,result!==null,cut===undefined?undefined:{cut,instance:view.instance,permission,ownerPolicy:ownerDecisionPolicy})}catch(error){signal.throwIfAborted()
         return install('Instrument snapshot exceeds its representation boundary. Current detail is unknown here, not zero or release proof. Accepted business input is retained; use instrument tools for detail.',baselineKey,instanceId)
       }
     }

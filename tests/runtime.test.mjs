@@ -985,7 +985,7 @@ test('a failing refresh installs the stale notice once while it stays visible', 
   const repeated = await f.runtime.preStep(caller('root'), signal())
   assert.equal(repeated.length, 0, 'an identical stale notice already in context is not repeated')
 })
-test('a timeout emits only one short warning, then reinstalls current state when reading recovers', async t => {
+test('a visible timeout emits one short warning, then reinstalls unchanged state on confirmed recovery', async t => {
   const f = await ready(t, { known: true, consumptionTimeoutMs: 150 })
   const root = caller('root'), visible = new Set()
   const read = f.ports.readPolicyGrants.bind(f.ports)
@@ -1004,10 +1004,11 @@ test('a timeout emits only one short warning, then reinstalls current state when
   assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:3'), [])
   f.ports.readPolicyGrants = read
   await f.runtime.serializePolicyPermission(async () => {})
-  const [recovered] = await f.runtime.preStep(root, signal(), [], '10:4')
-  assert.equal(recovered.content[0].text, first.content[0].text, 'recovery reinstalls identical current facts once')
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:4'), [], 'one successful read does not supersede the warning')
+  const [recovered] = await f.runtime.preStep(root, signal(), [], '10:5')
+  assert.equal(recovered.content[0].text, first.content[0].text, 'confirmed recovery reinstalls identical current facts once')
   visible.add(recovered.id)
-  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:5'), [])
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:6'), [])
 })
 test('cache hits do not perpetually extend a failed refresh', async t => {
   let now = 0
