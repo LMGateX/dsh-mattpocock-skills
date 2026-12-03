@@ -12,6 +12,10 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 模型工具诊断与窄读（2026-12-03，alpha.11）
+
+[工具契约和门禁](<MODEL_TOOL_DIAGNOSTICS.md>)固定插件负责的修复：可执行注入、可操作且不泄露的输入诊断，以及在现行授权顺序内验证后按来源选择读取。保持模型工具、输出界限、源事实、关闭状态与授权/持久语义；不修补 DSH 或以宿主错误计数代替插件错误。所有者授权隔离实施、推送、发版及同一归档本机安装，不包含自动重启、生产迁移或 npm 发布。
+
 ## 输入框上方摘要：热态续期与阅读身份换代（2026-12-03，alpha.10）
 
 [摘要读取契约](<SUMMARY_READS.md#input-summary-warm-recovery>)记录 alpha.9 已显示的摘要消失、输入框仍在的两条隔离复现路径，以及与 alpha.8 的续期对照。优化原则是只补缺失的读取：旧确认到期而 `unchanged` 无法重建轻量摘要时补一次无版本轻量读；同一 Session 已核验新读者但完整结果仍属旧读者时补一次匹配的完整读。优先安排当前输入席位，不放宽到期、撤权、物理并发或 Host 授权顺序，不回放旧正文和动作。

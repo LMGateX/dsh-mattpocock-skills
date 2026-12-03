@@ -4,6 +4,10 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+## alpha.11 模型工具诊断与窄读
+
+按[固定契约](<MODEL_TOOL_DIAGNOSTICS.md>)分三条独立源码验收：模型可见引导、挂载工具诊断与宿主 schema、受权选择读取与性能。各以已有公开 seam 做 RED→GREEN；应用后合并验证有效输入/续读、授权与取消、模型 SDK、全量测试和严格输出。精确归档和离线/无凭据 Host 门禁通过后，先 push/tag 与 GitHub 预发布，下载同一归档回验，最后本机安装核实，不中断现有服务。
+
 <a id="input-summary-warm-recovery-gates"></a>
 
 ## 输入区摘要热态恢复：隔离验收与发版门禁（alpha.10）
