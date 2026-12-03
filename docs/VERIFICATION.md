@@ -2,6 +2,14 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.10：输入区协作摘要热态恢复（2026-12-03，UTC+08:00）
+
+- [恢复契约](<SUMMARY_READS.md#input-summary-warm-recovery>)和[隔离门禁](<IMPLEMENTATION_PLAN.md#input-summary-warm-recovery-gates>)逐项通过隔离子代理的 RED/GREEN 与 Standards／Spec 独立复审。前台晚派、合法条件回包失基线、真末席释放重新挂载、连续换席公平、当前身份的完整读补齐、已获核验新身份后的旧回包隔离、仅输入权限改变时独立 Header／右栏与未提交答复保留、隐藏的到期完整读补齐均有回归。真实 SDK Remote 对照证实无版本补读仍不能先于已排队的 OFF 策略提交；输入节点、草稿和焦点不被这些恢复路径改动。
+- 冻结源码 `83d7c15aaeae369789e63144714c6a8dc6f7a23a`；精确 DSH `0.2.3-alpha.3`、Node `24.22.3`、pnpm `11.8.0`。全量源码 **1696/1696**；冻结归档 **969/969**；已装字节 **218/218**，均无失败、跳过或取消。严格 Host／Client 类型、生成字节、锁定上游／vendor、纯净归档校验通过。
+- 虚拟时钟下，8 秒才发的条件读在第 15 秒仍按原期限撤旧；15.2 秒的有效 `unchanged` 缺基线时，不再额外退避 5 秒。64 个热会话的夹具中，5 秒准点与晚 1 ms 情形均 **3** 次 RPC、普通列表响应均 **7484 B**；仅一条前台输入改收完整轻量 `current`，总响应 **7632 → 8226 B**。不推断登录态浏览器现场的耗时、闪烁率或流量。
+- `main` 与新 annotated tag 非强制原子推送；[GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.10)不替换稳定 latest `v0.23.0`。唯一归档 **654241 B**、**183** 个常规文件、SHA-256 `9e5be6c671451c4f71157e60a3f5fd451d7363af7f4c7adb25435d0fca00c738`。归档与四个边车均从 GitHub 下载并逐字节、大小及发布端 SHA-256 回验，重跑严格归档和 stable/beta 隔离 Headless。每渠道 27 个技能，checkout／tarball registry 按渠道逐字节一致。
+- 用下载回验的同一包原位安装现有 Web Profile：`application: applied`、目标 Host 行 `active` 且启用，安装的 183 个文件逐字节一致。原 Web 进程未重启；未迁移业务数据、改写历史、运行真实模型请求或测试登录态浏览器。此记录发布后追加，不移动标签、不替换归档。
+
 ## 0.24.0-alpha.9：按行动投递与跨模块可靠性（2026-12-03，UTC+08:00）
 
 - [模型投递审计 D1–D4／E1–E4／P1–P2](MODEL_DELIVERY_AUDIT.md)和[相邻可靠性审计 R1–R5／L1–L5／U1–U4](PLUGIN_RELIABILITY_AUDIT.md)经隔离子代理实施、独立复审、修复反例再集成。真实 SDK Session 合成回归中，20 次实际超时读取追加 **0** 条仪器消息；同一行动事实恢复、同作者同值报告、无关写许可与普通运输 ACK 不补发；已核验的新义务和变化仍追加。实际追加与有效表面、授权、健康及持久写顺序分别验证。
