@@ -1421,7 +1421,8 @@ export interface RuntimeFacade {
   snapshotAdmissible?(agent: Agent, stepKey: string, message: UserMessage): boolean
   postExecute?(caller: HostCaller, exec: ToolExecution, result: Readonly<ToolExecutionResult>, stepKey?: string): Promise<void>
   assign?(caller: HostCaller, request: HostJson, signal: AbortSignal): Promise<unknown>
-  serializePolicyPermission?<T>(effect: () => Promise<T>): Promise<T>
+  /** Explicit-write callers validate and reread inside the FIFO before issuing a real write. */
+  serializePolicyPermission?<T>(effect: (issueWrite?: <R>(write: () => Promise<R>) => Promise<R>) => Promise<T>, options?: { readonly explicitWrite: true }): Promise<T>
   notificationCommitted?(ownerSessionId: string, notificationId: string, messageId: string): Promise<void>
   context?(caller: HostCaller): string
   dispose(): Promise<void>
@@ -1854,16 +1855,17 @@ export class MattPocockControlsService extends TypertRemoteService {
   grantPolicy(sessionId: unknown, enabled: unknown, expectedRevision: unknown): Promise<PolicyGrants> { return this.run(async (caller, signal) => {
     const sid = id(sessionId, 'sessionId'), value = boolean(enabled, 'enabled'), expected = revision(expectedRevision, 'expectedRevision')
     if (!this.runtime.serializePolicyPermission) throw new ControlsError('feature-disabled', 'policy grants require the runtime shared permission serializer')
-    return this.runtime.serializePolicyPermission(async () => {
-    await this.ports.authorizeCaller(caller, sid); signal.throwIfAborted()
-    const prior = await this.grants.read(), current = prior === undefined ? parsePolicyGrants({ schemaVersion: 1, revision: 0, grants: [] }) : parsePolicyGrants(prior)
-    if (current.revision !== expected) throw new ControlsError('revision-conflict', 'policy delegations changed')
-    if (current.grants.some(row => row.sessionId === sid && row.enabled === value) || !value && !current.grants.some(row => row.sessionId === sid)) return current
-    const next = parsePolicyGrants({ schemaVersion: 1, revision: increment(current.revision), grants: [...current.grants.filter(row => row.sessionId !== sid), { sessionId: sid, enabled: value }] })
-    signal.throwIfAborted()
-    if (!await this.grants.compareAndSwap(expected, next)) throw new ControlsError('revision-conflict', 'policy delegations changed')
-    return next
-    })
+    return this.runtime.serializePolicyPermission(async issueWrite => {
+      await this.ports.authorizeCaller(caller, sid); signal.throwIfAborted()
+      const prior = await this.grants.read(), current = prior === undefined ? parsePolicyGrants({ schemaVersion: 1, revision: 0, grants: [] }) : parsePolicyGrants(prior)
+      signal.throwIfAborted()
+      if (current.revision !== expected) throw new ControlsError('revision-conflict', 'policy delegations changed')
+      if (current.grants.some(row => row.sessionId === sid && row.enabled === value) || !value && !current.grants.some(row => row.sessionId === sid)) return current
+      const next = parsePolicyGrants({ schemaVersion: 1, revision: increment(current.revision), grants: [...current.grants.filter(row => row.sessionId !== sid), { sessionId: sid, enabled: value }] })
+      const cas = () => { signal.throwIfAborted(); return this.grants.compareAndSwap(expected, next) }
+      if (!await (typeof issueWrite === 'function' ? issueWrite(cas) : cas())) throw new ControlsError('revision-conflict', 'policy delegations changed')
+      return next
+    }, { explicitWrite: true })
   }) }
 }
 
@@ -2066,11 +2068,25 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // The multi-row instruments/windows domains validate every stored record on open. They are
     // not needed to mount: the first session read opens them, so startup pays only the
     // documents every mount actually needs (controls and supervision configuration).
+    const retryableDomain = <T, S>(name: string, parse: (value: unknown) => T, bind: (table: Awaited<ReturnType<typeof open<T>>>) => S) => {
+      let pendingOpen: Promise<S> | undefined
+      return (): Promise<S> => {
+        if (closing) return Promise.reject(new ControlsError('access-denied', 'host is disposing'))
+        if (pendingOpen !== undefined) return pendingOpen
+        const generation = track(() => Promise.resolve().then(async () => {
+          const table = await open(name, parse, () => {
+            if (pendingOpen === generation) pendingOpen = undefined
+          })
+          if (closing) throw new ControlsError('access-denied', 'host is disposing')
+          return bind(table)
+        }))
+        return pendingOpen = generation
+      }
+    }
     let proveInstruments: ((key: string) => number | null | undefined) | undefined
     let proveWindows: typeof proveInstruments
     let proveResources: (() => number | null | undefined) | undefined
-    let instrumentOpening: Promise<InstrumentStorage> | undefined
-    const openInstruments = () => instrumentOpening ??= open('instruments', parseInstrumentDocument).then(table => {
+    const openInstruments = retryableDomain('instruments', parseInstrumentDocument, table => {
       proveInstruments = key => versionedTableProof(table, key)
       return createDomainInstrumentStorage(table)
     })
@@ -2079,9 +2095,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       read: async id => (await openInstruments()).read(id),
       compareAndSwap: async (id, expectedRevision, next) => (await openInstruments()).compareAndSwap(id, expectedRevision, next),
     }
-    let windowOpening: Promise<WindowStorage> | undefined
     let windowOpened: WindowStorage | undefined
-    const openWindows = () => windowOpening ??= open('windows', parseWindowDocument).then(table => {
+    const openWindows = retryableDomain('windows', parseWindowDocument, table => {
       proveWindows = key => versionedTableProof(table, key)
       return windowOpened = createDomainWindowStorage(table)
     })
@@ -2089,9 +2104,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       read: async id => (await openWindows()).read(id),
       compareAndSwap: async (id, expectedRevision, next) => (await openWindows()).compareAndSwap(id, expectedRevision, next),
     }
-    let resourceOpening: Promise<ResourceStorage> | undefined
     let resourceOpened: ResourceStorage | undefined
-    const openResources = () => resourceOpening ??= open('resources', parseResourceDocument).then(table => {
+    const openResources = retryableDomain('resources', parseResourceDocument, table => {
       proveResources = () => versionedTableProof(table, 'resources')
       return resourceOpened = createDomainResourceStorage(table)
     })

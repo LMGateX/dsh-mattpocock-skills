@@ -325,7 +325,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     // epochs; the shared document's current health still has to be proved separately.
     return [...shared,versionedStorageProof(storage,true),...(coordinator?[versionedStorageProof(worktreeStores.get(owner)),versionedStorageProof(observationStores.get(owner))]:[])]
   }
-  const historyFor=async(view:SessionControlsView)=>{
+  type HistoryCommit = (effect:()=>Promise<boolean>)=>Promise<boolean>
+  const historyFor=async(view:SessionControlsView,issueCommit?:HistoryCommit)=>{
     const key=view.instance.instrumentInstanceId
     let store=historyStores.get(key)
     if(!store){
@@ -339,7 +340,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     const opened=await store
     openedHistoryStores.set(store,opened)
-    return new SessionHistory(view.instance,opened)
+    return new SessionHistory(view.instance,issueCommit===undefined?opened:{
+      read:()=>opened.read(),
+      compareAndSwap:(expected,next)=>issueCommit(()=>opened.compareAndSwap(expected,next)),
+    })
   }
   const capturePreparedHistory=async(history:SessionHistory,view:SessionControlsView,observations:readonly HistoryObservationInput[],signal?:AbortSignal,losslessHostJson?:true)=>{
     const verifyPrepared=()=>requireCapturePolicy(view,signal)
@@ -364,7 +368,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // change replaces that session's token, rather than accumulating arbitrary grant strings.
   // This is capture bookkeeping only; current identity and permission are checked first.
   const businessCaptureVersion=(records:NonNullable<ConsumptionSnapshot['records']>):string=>createHash('sha256').update(canonical([records.revision,records.businessRevision,records.scope])).digest('hex')
-  const captureBusiness=async(view:SessionControlsView,records:RuntimeSnapshot['records'],signal?:AbortSignal) => {
+  const captureBusiness=async(view:SessionControlsView,records:RuntimeSnapshot['records'],signal?:AbortSignal,issueCommit?:HistoryCommit) => {
     signal?.throwIfAborted()
     if(!records)return
     await requireCapturePolicy(view,signal)
@@ -377,7 +381,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:h.policySelection===undefined?h.value:{...h.value,policySelection:h.policySelection,references:h.references},source:{kind:'authored',domain:'instruments',author:h.author,recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
       }
     }
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal,true)}
+    if(observations.length>0){const history=await historyFor(view,issueCommit).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal,true)}
     marks.business.delete(consumer);marks.business.set(consumer,version)
     while(marks.business.size>64)marks.business.delete(marks.business.keys().next().value as string)
   }
@@ -385,11 +389,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // fingerprint is computed after the capture, so invalidating here would rebuild on every
   // read and never converge. Only real document mutations touch the gate.
   const captureSafely=async(view:SessionControlsView,effect:()=>Promise<void>,signal?:AbortSignal):Promise<{readonly status:'recorded'|'failed';readonly diagnostic:string|null}>=>{try{await effect();historyFailures.delete(view.instance.instrumentInstanceId);return {status:'recorded',diagnostic:null}}catch(error){if(signal?.aborted&&error===signal.reason)throw error;const diagnostic=String(error).slice(0,1024);historyFailures.set(view.instance.instrumentInstanceId,diagnostic);return {status:'failed',diagnostic}}}
-  const captureCurrent=async(view:SessionControlsView,items:readonly {kind:string;recordId:string;version:number;snapshot:unknown;domain:string;author?:HostCaller}[],signal?:AbortSignal)=>{
+  const captureCurrent=async(view:SessionControlsView,items:readonly {kind:string;recordId:string;version:number;snapshot:unknown;domain:string;author?:HostCaller}[],signal?:AbortSignal,issueCommit?:HistoryCommit)=>{
     signal?.throwIfAborted()
     if(items.length===0)return true
     await requireCapturePolicy(view,signal)
-    const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
+    const history=await historyFor(view,issueCommit).catch(error=>{signal?.throwIfAborted();throw error});signal?.throwIfAborted()
     const store=await historyStores.get(view.instance.instrumentInstanceId)!;signal?.throwIfAborted()
     const readPrior=()=>store.read()
     const raw=await (signal===undefined?readPrior():waitForAbort(signal,readPrior));signal?.throwIfAborted()
@@ -408,14 +412,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     await capturePreparedHistory(history,view,observations,signal)
     return true
   }
-  const captureRuntime=async(view:SessionControlsView,doc:RuntimeDocument,signal?:AbortSignal)=>{
+  const captureRuntime=async(view:SessionControlsView,doc:RuntimeDocument,signal?:AbortSignal,issueCommit?:HistoryCommit)=>{
     signal?.throwIfAborted()
     const owner=view.instance.instrumentInstanceId,marks=marksFor(owner)
     if(marks.runtime===doc.revision)return
     const captured=await captureCurrent(view,[...doc.assignments.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'assignment',recordId:row.sessionId,version:doc.revision,snapshot:row,domain:'runtime'})),
       ...doc.bindings.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'execution-binding',recordId:JSON.stringify([row.executionId,row.generation]),version:doc.revision,snapshot:row,domain:'runtime'})),
       ...doc.notifications.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'notification',recordId:row.notificationId,version:doc.revision,snapshot:row,domain:'runtime'})),
-      ...doc.nativeExecutions.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'native-execution',recordId:row.executionId,version:doc.revision,snapshot:row,domain:'runtime'}))],signal)
+      ...doc.nativeExecutions.filter(row=>row.instrumentInstanceId===owner).map(row=>({kind:'native-execution',recordId:row.executionId,version:doc.revision,snapshot:row,domain:'runtime'}))],signal,issueCommit)
     if(captured)marks.runtime=doc.revision
   }
   const readCaptureSource=async<T,R>(fallback:T, source:(()=>CaptureSource<T>)|undefined, read:(opened:T)=>Promise<R>,signal?:AbortSignal):Promise<R>=>{
@@ -431,7 +435,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }catch(error){signal?.throwIfAborted();throw error}
   }
   const windowCaptureRevisions=new Map<string,number>()
-  const captureOthers=async(view:SessionControlsView,caller:HostCaller,signal?:AbortSignal)=>{
+  const captureOthers=async(view:SessionControlsView,caller:HostCaller,signal?:AbortSignal,issueCommit?:HistoryCommit)=>{
     signal?.throwIfAborted()
     // Raw operation journals are read only after the actual owner scope has been proved.
     await requireCapturePolicy(view,signal)
@@ -463,16 +467,16 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const registry=await (signal===undefined?queryRegistry():waitForAbort(signal,queryRegistry));signal?.throwIfAborted()
     const worktreeRevision=registry.revision,worktreePending=marks.worktrees!==worktreeRevision
     if(worktreePending)for(const row of registry.rows){for(const h of row.history)observations.push({kind:'worktree',recordId:row.bindingId,recordKey:h.operationId,version:h.revision,snapshot:parseHostJson(h.value),source:{kind:h.source==='program'?'program':'authored',domain:'worktree-bindings',author:parseHostJson(h.author),recordedAt:h.recordedAt,coverage:'recorded-history'},flags:{cleanedWorktree:h.value.business.state==='cleaned'}})}
-    if(observations.length>0){const history=await historyFor(view).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal)}
+    if(observations.length>0){const history=await historyFor(view,issueCommit).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal)}
     if(windowRevision!==null)marks.windows=windowRevision
     if(worktreePending)marks.worktrees=worktreeRevision
     windowCaptureRevisions.set(key,capturedThrough)
     signal?.throwIfAborted()
     const runtime=await load(signal);signal?.throwIfAborted()
-    await captureRuntime(view,runtime,signal)
+    await captureRuntime(view,runtime,signal,issueCommit)
     signal?.throwIfAborted()
     if(marks.configuration!==savedPolicy.revision){
-      await captureCurrent(view,[{kind:'configuration',recordId:view.instance.controlWorkspaceId,version:savedPolicy.revision,snapshot:savedPolicy,domain:'controls'}],signal)
+      await captureCurrent(view,[{kind:'configuration',recordId:view.instance.controlWorkspaceId,version:savedPolicy.revision,snapshot:savedPolicy,domain:'controls'}],signal,issueCommit)
       marks.configuration=savedPolicy.revision
     }
     signal?.throwIfAborted()
@@ -482,7 +486,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     else{
       const doc=record(resourceRaw,'resource history document'),resourceRevision=revision(doc.revision,'resource revision')
       if(marks.resources!==resourceRevision){
-        await captureCurrent(view,array(doc.resources,'resources').map(value=>record(value,'resource')).filter(row=>row.ownerInstanceId===key).map(row=>({kind:'resource',recordId:id(row.resourceId,'resourceId'),version:resourceRevision,snapshot:row,domain:'resources'})),signal)
+        await captureCurrent(view,array(doc.resources,'resources').map(value=>record(value,'resource')).filter(row=>row.ownerInstanceId===key).map(row=>({kind:'resource',recordId:id(row.resourceId,'resourceId'),version:resourceRevision,snapshot:row,domain:'resources'})),signal,issueCommit)
         marks.resources=resourceRevision
       }
     }
@@ -792,9 +796,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       }
     }catch{/* Persistence or windows unavailable during mount: the ordinary read path reports unknown. */}
   }
-  const resourceModule=(caller:HostCaller,view:SessionControlsView,signal:AbortSignal)=>{
+  const resourceModule=(caller:HostCaller,view:SessionControlsView,signal:AbortSignal,resourceStorage=ports.resourceStorage)=>{
     const getGit=()=>concreteGitAdapter(ports.gitRunnerForSession(view.association.sessionId,signal))
-    return createResourceModule({storage:ports.resourceStorage,lifecycle:ports.resourceLifecycle,
+    return createResourceModule({storage:resourceStorage,lifecycle:ports.resourceLifecycle,
       authority:{async authorize(principal,access,resource){
         if(principal!==caller.principalId)denied('resource caller mismatch')
         await check(caller,view.association.sessionId,signal)
@@ -805,7 +809,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if((access==='create'||access==='borrow')&&current.policy.features.binding.status!=='configured')throw new ControlsError('feature-disabled','new worktree resources require enabled binding intent')
         if(access==='retire'&&current.policy.features.lifecycle.status!=='configured')throw new ControlsError('feature-disabled','physical retirement requires enabled lifecycle intent')
         return {controlWorkspaceId:current.instance.controlWorkspaceId,instrumentInstanceId:current.instance.instrumentInstanceId,authorId:principal}
-      }},git:{planCreate:(spec,s)=>getGit().planCreate(spec,s),create:(planned,s)=>getGit().create(planned,s),borrow:(path,s)=>getGit().borrow(path,s),inspect:(r,s)=>getGit().inspect(r,s),retire:(r,d,s)=>getGit().retire(r,d,s)}})
+    }},git:{planCreate:(spec,s)=>getGit().planCreate(spec,s),create:(planned,s)=>getGit().create(planned,s),borrow:(path,s)=>getGit().borrow(path,s),inspect:(r,s)=>{s?.throwIfAborted();return getGit().inspect(r,s)},retire:(r,d,s)=>getGit().retire(r,d,s)}})
   }
   /** Small, current-only UI reads share the permission FIFO, not the full snapshot machinery.
    * Yield between members so a 32-session batch cannot monopolize the effect queue. */
@@ -1262,6 +1266,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     // was rejected before its durable write claims nothing, so it must not degrade the next
     // snapshot to unknown durability. Real write outcomes stay unknown.
     consumptionProgram.trackCommit(instanceId,commit.then(()=>undefined,error=>{if(preCommit(error))return;throw error}))
+    return commit
+  }
+  // Use from inside the permission FIFO when validation/preparation is pure and the
+  // caller can identify the exact CAS. Register before issuing it; cancellation cannot
+  // release the fence after dispatch or turn an uncertain outcome into a rejection of preparation.
+  const committing=<T>(instanceId:string,effect:()=>Promise<T>):Promise<T>=>{
+    const settle=stateWrite(instanceId)
+    let resolve!:(value:T)=>void,reject!:(error:unknown)=>void
+    const commit=new Promise<T>((ok,no)=>{resolve=ok;reject=no})
+    consumptionProgram.trackCommit(instanceId,commit)
+    void (async()=>{try{resolve(await effect())}catch(error){reject(error)}finally{settle()}})()
     return commit
   }
   const consumptionIdentity=(caller:HostCaller,view:SessionControlsView,permission:InstrumentScope,ownerPolicy:OwnerDecisionPolicyPublic):ConsumptionIdentity=>Object.assign({principalId:caller.principalId,sessionId:view.association.sessionId,instrumentInstanceId:view.instance.instrumentInstanceId,ownerSessionId:view.instance.ownerSessionId},{scopeFingerprint:sourceVersion(permission),sourceToken:sourceVersion(ownerPolicy)})
@@ -1853,7 +1868,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     catch(error){signal.throwIfAborted();return owner?deliverOwnerFailure(error):[]}
   }
   const facade:RuntimeFacade={
-    async serializePolicyPermission(effect){const settle=stateWrite();return queue.run(async()=>{try{return await effect()}finally{settle()}})},
+    async serializePolicyPermission(effect,options){
+      if(options?.explicitWrite===true)return queue.run(()=>effect(async write=>{
+        const settle=stateWrite()
+        try{return await writeSnapshotAuthority(new Set([undefined]),write)}finally{settle()}
+      }))
+      const settle=stateWrite()
+      return queue.run(async()=>{try{return await effect()}finally{settle()}})
+    },
     async readPolicy(caller,signal){await check(caller,caller.kind==='agent'?caller.sessionId??undefined:undefined,signal);return controls.readPolicy(caller.principalId)},
     async savePolicy(caller,intent:PolicyIntent,expectedRevision,signal){
       await check(caller,undefined,signal)
@@ -1980,11 +2002,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     async applyTicketWindow(caller,sessionId,command:TicketWindowCommand,signal){const view=await identity(caller,sessionId,signal);return track(view.instance.instrumentInstanceId,async()=>{signal.throwIfAborted();await check(caller,sessionId,signal);if(command.action!=='release')await requireRegisteredTicket(caller,sessionId,command.workflowId,command.localTicketId);const result=await windows.apply(caller.principalId,sessionId,command);const historyCapture=await captureSafely(view,()=>captureOthers(view,caller));modelMutationOutcomes.set(result,{historyCapture});return result})},
     async resourceAction(caller,sessionId,input:ResourceAction,signal){
       const request=parseResourceAction(input),view=await identity(caller,sessionId,signal)
-      return track(view.instance.instrumentInstanceId,async()=>{
-        await check(caller,sessionId,signal)
-        if((await scope(caller.principalId,sessionId,view)).kind!=='coordinator')denied('legacy resource access requires actual coordinator')
+      return queue.read(signal,async()=>{
+        const requireCurrentOwner=async()=>{
+          const current=await identity(caller,sessionId,signal,false)
+          if(canonical([current.instance,current.association])!==canonical([view.instance,view.association]))throw new ControlsError('association-conflict','legacy resource owner changed during read')
+          if((await scope(caller.principalId,sessionId,current,signal)).kind!=='coordinator')denied('legacy resource access requires actual coordinator')
+          signal.throwIfAborted()
+        }
+        await requireCurrentOwner()
         if(request.action!=='read')throw new ResourceError('unsupported','legacy resource instrument is read-only; agents manage Git worktrees natively')
-        return resourceModule(caller,view,signal).resources.read(caller.principalId,request.resourceId,signal)
+        const read=async(storage=ports.resourceStorage)=>resourceModule(caller,view,signal,storage).resources.read(caller.principalId,request.resourceId,signal)
+        const result=await readCaptureSource(ports.resourceStorage,ports.captureResourceStorage?.bind(ports),read,signal)
+        await requireCurrentOwner()
+        return result
       })
     },
     async created(caller,signal,actualAgent){
@@ -2145,11 +2175,27 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     context(caller){return caller.sessionId!==null&&cachedSessions.has(caller.sessionId)?'Collaboration instruments: use mattpocock_record for current records, mattpocock_history for scoped history, mattpocock_worktree for recorded bindings. Re-read with mattpocock_record when the injected snapshot is missing or stale.':''},
     async historyAction(caller,sessionId,input,signal,projectRead){
       const r=record(input,'history action'),view=await identity(caller,sessionId,signal)
-      if((await scope(caller.principalId,sessionId,view)).kind!=='coordinator')denied('session history requires actual owner coordinator')
-      return track(view.instance.instrumentInstanceId,async()=>{
-        await check(caller,sessionId,signal)
+      const reading=r.action==='query'||r.action==='detail'
+      const requireCurrentOwner=async()=>{
+        const current=await identity(caller,sessionId,signal,false)
+        if(canonical([current.instance,current.association])!==canonical([view.instance,view.association]))throw new ControlsError('association-conflict','history owner changed during operation')
+        if((await scope(caller.principalId,sessionId,current,signal)).kind!=='coordinator')denied('session history requires actual owner coordinator')
+        signal.throwIfAborted()
+      }
+      if((await scope(caller.principalId,sessionId,view,signal)).kind!=='coordinator')denied('session history requires actual owner coordinator')
+      const effect=async()=>{
+        await requireCurrentOwner()
+        if(r.action==='query'){
+          record(input,'history query action',['action','query'])
+          if(record(r.query,'history query').kind==='viewer')throw new ResourceError('unsupported','personal viewer history is not exposed by shared owner history; use the original instrument personal view read')
+        }
+        const issueCommit:HistoryCommit|undefined=reading?async write=>{
+          await requireCurrentOwner()
+          signal.throwIfAborted()
+          return committing(view.instance.instrumentInstanceId,write)
+        }:undefined
         const publishRead=async(result:unknown,sources:readonly import('./controls/history.js').HistoryRow[])=>{
-          if(!projectRead)return result
+          if(!projectRead){await requireCurrentOwner();return result}
           const {identity:who}=await modelIdentity(caller,sessionId,signal)
           if(who.scope.kind!=='coordinator')denied('session history requires actual owner coordinator')
           if(canonical(who.instance)!==canonical(view.instance))throw new ControlsError('revision-conflict','history authorization cut changed')
@@ -2164,9 +2210,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           signal.throwIfAborted()
           sourceRefreshFailures.push(stage+': '+(projectRead?'unavailable':String(error)))
         }
-        try{records=await instruments.read(caller.principalId,sessionId,{},signal);signal.throwIfAborted();await captureBusiness(view,records,signal)}catch(error){sourceFailure('records',error)}
+        try{records=await instruments.read(caller.principalId,sessionId,{},signal);signal.throwIfAborted();await captureBusiness(view,records,signal,issueCommit)}catch(error){sourceFailure('records',error)}
         signal.throwIfAborted()
-        try{await captureOthers(view,caller,signal);signal.throwIfAborted()}catch(error){sourceFailure('other-sources',error)}
+        try{await captureOthers(view,caller,signal,issueCommit);signal.throwIfAborted()}catch(error){sourceFailure('other-sources',error)}
         const history=await historyFor(view)
         signal.throwIfAborted()
         if(r.action==='compact-source'||r.action==='purge-source'){
@@ -2261,18 +2307,16 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           return receipt
         }
         if(r.action==='query'){
-          record(input,'history query action',['action','query'])
-          if(record(r.query,'history query').kind==='viewer')throw new ResourceError('unsupported','personal viewer history is not exposed by shared owner history; use the original instrument personal view read')
-          const {page,rows}=await history.queryWithSources(r.query as unknown as HistoryQuery)
+          const {page,rows}=await waitForAbort(signal,()=>history.queryWithSources(r.query as unknown as HistoryQuery))
           let windowRevision:number|null=null,worktreeRevision:number|null=null
-          try{const raw=await ports.windowStorage.read(view.instance.instrumentInstanceId);windowRevision=raw===undefined?0:memoized(raw,parseWindowDocument).revision}catch(error){sourceFailure('windows revision',error)}
-          try{worktreeRevision=(await (await openWorktrees(view)).query(view.instance)).revision}catch(error){sourceFailure('worktrees revision',error)}
+          try{const raw=await readCaptureSource(ports.windowStorage,ports.captureWindowStorage?.bind(ports),store=>store.read(view.instance.instrumentInstanceId),signal);windowRevision=raw===undefined?0:memoized(raw,parseWindowDocument).revision}catch(error){sourceFailure('windows revision',error)}
+          try{const registry=await openWorktrees(view);worktreeRevision=(await waitForAbort(signal,()=>registry.query(view.instance,signal))).revision}catch(error){sourceFailure('worktrees revision',error)}
           signal.throwIfAborted()
           return publishRead({...page,sourceRevisions:{records:records?.revision??null,windows:windowRevision,worktrees:worktreeRevision},sourceRefresh:{status:sourceRefreshFailures.length?'unknown':'current',failures:sourceRefreshFailures}},rows)
         }
         if(r.action==='detail'){
           record(input,'history detail action',['action','historyIds'])
-          const detail=await history.detail(array(r.historyIds,'historyIds').map(value=>id(value,'historyId')))
+          const detail=await waitForAbort(signal,()=>history.detail(array(r.historyIds,'historyIds').map(value=>id(value,'historyId'))))
           signal.throwIfAborted()
           return publishRead({...detail,sourceRefresh:{status:sourceRefreshFailures.length?'unknown':'current',failures:sourceRefreshFailures}},detail.rows)
         }
@@ -2282,7 +2326,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           return r.action==='purge'?{...result,scope:'derived-session-history',sourceRecordsDeleted:false,nativeConversationDeleted:false}:result
         }
         throw new ControlsError('invalid-input','unknown history action; accepted actions: query, detail, set-context, purge, compact, compact-source, purge-source')
-      })
+      }
+      // Source opens stay ordered. Query/backfill only claims durability at a real
+      // capture CAS; ordinary mutation commands keep their existing admission fence.
+      return reading?queue.run(effect):track(view.instance.instrumentInstanceId,effect)
     },
     async worktreeAction(caller,sessionId,input,signal){
       const r=record(input,'worktree action')
