@@ -1,3 +1,34 @@
+import { ControlsError } from './controls/validation.js'
+
+/** Publicly discoverable query vocabulary; it describes shape, not caller access. */
+export const RECORD_QUERY_KINDS = [
+  'workflow', 'ticket', 'task-reference', 'decision', 'status-count', 'window-ticket', 'window-execution',
+  'worktree-binding', 'worktree-observation', 'resource', 'native-execution', 'pending-release', 'native-stop', 'capability', 'health',
+] as const
+export type RecordQueryKind = (typeof RECORD_QUERY_KINDS)[number]
+
+const queryKindRepair = 'request.query.kind must be one of: ' + RECORD_QUERY_KINDS.join(', ') + '. Omit query in {request:{action:"read"}} for the overview and its windows summary; use window-ticket or window-execution for detail rows. policy.detail is a response field, not a query kind: use its returned locator in {request:{action:"detail",locator}}.'
+const recordInputDiagnostics = {
+  'query-shape': 'request.query must be an object with kind and optional workflowId, recordId, target, limit and cursor. Omit query entirely to read the overview.',
+  'query-kind': queryKindRepair,
+  workflowId: 'request.query.workflowId must be a string.',
+  recordId: 'request.query.recordId must be a string; legacy composite record IDs remain accepted.',
+  cursor: 'request.query.cursor must be the opaque string returned by the previous page. Keep the same query filters.',
+  limit: 'request.query.limit must be an integer from 1 to 100 (default 20).',
+  'target-conflict': 'request.query.target cannot be combined with request.query.workflowId or request.query.recordId; choose one selector form.',
+  'target-kind': 'request.query.target is supported for workflow, ticket, task-reference, window-ticket, pending-release, decision and status-count. For other kinds, omit target and use the supported query fields.',
+  'target-shape': 'request.query.target must be an object with workflowId and only the matching kind-specific field: localTicketId for ticket, task-reference, window-ticket or pending-release; decisionId for decision; axisKey for status-count.',
+  'target-workflowId': 'request.query.target.workflowId must be a nonempty string without NUL.',
+  'target-localTicketId': 'request.query.target.localTicketId must be a nonempty string without NUL.',
+  'target-decisionId': 'request.query.target.decisionId must be a nonempty string without NUL.',
+  'target-axisKey': 'request.query.target.axisKey must be a nonempty string without NUL.',
+} as const
+
+/** Model-only rejection from static shape checks. Never accepts raw exception text. */
+export class RecordRequestError extends ControlsError {
+  constructor(problem: keyof typeof recordInputDiagnostics) { super('invalid-input', recordInputDiagnostics[problem]) }
+}
+
 /** Fixed model guidance: no caller, policy state or authorization is captured here.
  * RC3's public ValueSchemaSpec supports object, array and oneOf. We deliberately
  * retain request:json for the existing >=RC1 surface and domain-parser correction
