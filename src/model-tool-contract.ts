@@ -147,7 +147,12 @@ function commandSchema(action: RecordCommandAction) {
 const recordQuerySchema = closed({
   kind: required(enumeration(RECORD_QUERY_KINDS)), workflowId: text, recordId: text, cursor: text,
   limit: { ...choice(integer, nil), description: '1..100; omit or use null for the default 20.' },
-  target: closed({ workflowId: required(text), localTicketId: text, decisionId: text, axisKey: text }),
+  target: choice(
+    closed({ workflowId: required(text) }),
+    closed({ workflowId: required(text), localTicketId: required(text) }),
+    closed({ workflowId: required(text), decisionId: required(text) }),
+    closed({ workflowId: required(text), axisKey: required(text) }),
+  ),
 })
 export const recordToolParameters: ParameterSchemaSpec = {
   request: required(choice(
@@ -182,7 +187,8 @@ export function recordCommandShape(command: unknown): string {
     return 'request.command.references must be an array of at most 256 nonempty text strings (or omitted/null for no declarations).'
   const keys = ['action', 'value', ...Object.keys(commandFields), ...(target === undefined ? [] : [target])]
   if (Object.keys(raw).some(key => !keys.includes(key))) return 'request.command accepts only these fields for ' + action + ': ' + keys.join(', ') + '.'
-  return 'request.command.value must match the published object shape for ' + action + '; provide the required fields and remove undeclared fields.'
+  const shape = contracts.mattpocock_record?.actions.find(entry => entry.shape.startsWith(`Apply<{action:"${action}",`))?.shape
+  return 'request.command.value must match the ' + action + ' object shape' + (shape === undefined ? ' in the tool contract.' : ': ' + shape + '.')
 }
 
 /** Fixed model guidance: no caller, policy state or authorization is captured here. */
@@ -199,7 +205,7 @@ interface ToolContract {
 
 const query = 'query?: {kind?: string, recordId?: string, limit?: number, cursor?: string}'
 const queryLimit = 'limit is 1..100 (default 20).'
-const command = 'operationId: string, expectedRevision: number, workflowId: string, references?: string[]'
+const command = 'operationId: string, expectedRevision: number, workflowId: string, references?: string[] | null'
 const result = 'DecisionResult = {answer: string, selectedOptionKey?: string, source?: {kind: string, sessionId?: string, messageId?: string, text?: string, position?: string}, included?: string | string[], excluded?: string | string[]}'
 const contracts: Readonly<Record<string, ToolContract>> = {
   mattpocock_controls: {
@@ -216,9 +222,9 @@ const contracts: Readonly<Record<string, ToolContract>> = {
   mattpocock_record: {
     shared: 'CommandFields = {' + command + '}. Apply<A> = {action:"apply", command: CommandFields & A}; each Apply below supplies only action-specific fields.',
     actions: [
-      { shape: '{action:"read", query?: {kind: string, workflowId?: string, recordId?: string, target?: {workflowId: string, localTicketId?: string, decisionId?: string, axisKey?: string}, limit?: number, cursor?: string}}',
+      { shape: '{action:"read", query?: {kind: string, workflowId?: string, recordId?: string, target?: {workflowId: string, localTicketId?: string, decisionId?: string, axisKey?: string}, limit?: number | null, cursor?: string}}',
          rules: 'Omit query for the overview, including the windows summary. For rows use window-ticket or window-execution; policy.detail is a response field, not a query kind. Use the returned current-query entry for available kinds. target selects workflow by workflowId; ticket/task-reference/window-ticket/pending-release add localTicketId; decision adds decisionId; status-count adds axisKey. Do not combine target with legacy workflowId/recordId selectors. Legacy composite recordId remains accepted. Current cursors are opaque strings; pass them unchanged with the same filters. Page revisions cover only consulted sources: if a needed revision is null, read the overview or the relevant domain; never substitute another revision.', example: { action: 'read' } },
-      { shape: '{action:"detail", locator: string, offset?: number}', rules: 'Use only the returned authorized locator; offset defaults to 0. It is not an arbitrary file/key/JSONPath selector.' },
+      { shape: '{action:"detail", locator: string, offset?: number | null}', rules: 'Use only the returned authorized locator; offset defaults to 0. It is not an arbitrary file/key/JSONPath selector.' },
       { shape: 'Apply<{action:"put-workflow", value:{title: string, axes: {axisKey: string, label: string, counting:"exclusive"|"overlapping", statuses: {statusKey: string, label: string, meaning?: string|null, summaryPriority?: number, terminal?: boolean}[]}[]}}>',
         rules: 'terminal is a boolean, not a status name or completion receipt. A workflow value replaces its title and axes; [] is allowed for a workflow used only as a reference group.' },
       { shape: 'Apply<{action:"put-task-reference", localTicketId: string, value:{source: object, locator: string, label?: string}}>',
