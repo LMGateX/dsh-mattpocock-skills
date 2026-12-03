@@ -58,7 +58,7 @@ export interface ConsumptionProgramPort {
   trackCommit(instrumentInstanceId: string, commit: Promise<unknown>): void
 }
 /** Mechanical phase markers for the program-owned read, not model input. */
-export interface ConsumptionReadTiming { enterQueue(): void; finishProjection(): void }
+export interface ConsumptionReadTiming { enterQueue(): void; requeue(): void; finishProjection(): void }
 export type ConsumptionTiming =
   | { readonly mode: 'prepared-cache'; readonly outcome: 'current' | 'degraded' }
   | { readonly mode: 'refresh'; readonly stage: 'frontier' | 'queue' | 'projection' | 'reader' | 'verify' | 'render';
@@ -622,8 +622,16 @@ export class InstrumentConsumption {
     let stage: Extract<ConsumptionTiming, { mode: 'refresh' }>['stage'] = 'frontier'
     let outcome: Extract<ConsumptionTiming, { mode: 'refresh' }>['outcome'] = 'degraded'
     let frontierEnd: number | undefined, entered: number | undefined, projected: number | undefined, readEnd: number | undefined, verified: number | undefined, budgetFired: number | undefined
+    let requeuedAt: number | undefined, extraQueueMs = 0
     const timing: ConsumptionReadTiming = {
-      enterQueue: () => { if (!controller.signal.aborted) { entered ??= performance.now(); stage = 'projection' } },
+      enterQueue: () => {
+        if (controller.signal.aborted) return
+        const now = performance.now()
+        entered ??= now
+        if (requeuedAt !== undefined) { extraQueueMs += now - requeuedAt; requeuedAt = undefined }
+        stage = 'projection'
+      },
+      requeue: () => { if (!controller.signal.aborted) { requeuedAt = performance.now(); stage = 'queue' } },
       finishProjection: () => { if (!controller.signal.aborted) { projected ??= performance.now(); stage = 'reader' } },
     }
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -700,9 +708,12 @@ export class InstrumentConsumption {
         const ended = performance.now(), ms = (duration: number) => Math.max(0, Math.round(duration))
         const span = (from: number | undefined, to?: number) => from === undefined ? null : ms((to ?? ended) - from)
         const elapsedMs = ms(ended - started), budgetWall = budgetFired ?? verified ?? ended
+        const queueWaitMs = frontierEnd === undefined ? null : ms((entered ?? readEnd ?? ended) - frontierEnd
+          + extraQueueMs + (requeuedAt === undefined ? 0 : ended - requeuedAt))
+        const projectionMs = entered === undefined ? null : ms((requeuedAt ?? projected ?? readEnd ?? ended) - entered - extraQueueMs)
         const sample: ConsumptionTiming = {
           mode: 'refresh', stage, outcome, elapsedMs, frontierWaitMs: ms((frontierEnd ?? ended) - started),
-          queueWaitMs: span(frontierEnd, entered ?? readEnd), projectionMs: span(entered, projected ?? readEnd),
+          queueWaitMs, projectionMs,
           readMs: span(projected, readEnd), verifyMs: span(readEnd, verified),
           renderMs: stage === 'render' ? span(verified) : null,
           overBudgetMs: ms(budgetWall - started - this.#timeoutMs),

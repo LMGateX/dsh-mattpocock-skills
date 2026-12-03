@@ -123,6 +123,7 @@ test('mounted pre-step abort frees the FIFO while an open worktree registry quer
     assert.equal(current.kind, 'enter')
     assert.equal(current.messages[0], native)
     assert.match(text(current.messages.slice(1)), /Current runtime facts/, 'another admitted session is current before the late read settles')
+    assert.match(text(current.messages.slice(1)), /MOUNTED-OTHER/, 'the queued writer is visible in the same budgeted consumption')
     assert.equal((await writing).snapshot.tickets[0].localTicketId, 'MOUNTED-OTHER')
     assert.equal(reads, 2)
   } finally {

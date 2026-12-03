@@ -46,6 +46,23 @@ test('a stopped refresh reports only mechanical timing at the stage actually rea
   assert.equal(samples.length, 1, 'late settlement cannot rewrite the sample')
 })
 
+test('one FIFO re-entry counts both queue waits separately from projection work', async t => {
+  let now = 0
+  const samples = []
+  t.mock.method(performance, 'now', () => now)
+  const { feed } = fixture({ onTiming: value => samples.push(value), readSnapshot: async (_who, _signal, timing) => {
+    now = 3; timing.enterQueue()
+    now = 7; timing.requeue()
+    now = 12; timing.enterQueue()
+    now = 16; timing.finishProjection()
+    now = 18; return snapshot()
+  } })
+  assert.equal((await feed.readForConsumption(identity)).freshness, 'current')
+  assert.equal(samples.length, 1)
+  const [{ frontierWaitMs, queueWaitMs, projectionMs, readMs }] = samples
+  assert.deepEqual([frontierWaitMs, queueWaitMs, projectionMs, readMs], [0, 8, 8, 2])
+})
+
 test('blocking synchronous reader time is reported without pretending the budget timer fired', async () => {
   const samples = []
   const { feed } = fixture({ timeoutMs: 5, onTiming: value => samples.push(value), readSnapshot: async (_who, _signal, timing) => {

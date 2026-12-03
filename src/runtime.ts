@@ -1015,6 +1015,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const currentProjectionKey=(view:SessionControlsView,permission:InstrumentScope,ownerPolicy:OwnerDecisionPolicyPublic):string=>
     sourceVersion([view.instance,view.policy,permission,ownerPolicy])
+  const yieldToQueuedWrite=Symbol('automatic projection must release its FIFO permit')
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly?:false):Promise<RuntimeSnapshot>
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true,timing?:ConsumptionReadTiming):Promise<CurrentRuntimeSnapshot>
   function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false,timing?:ConsumptionReadTiming):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
@@ -1023,6 +1024,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     // Rebuild once under this same FIFO permit; never stamp B onto the discarded A body.
     for(let attempt=0;attempt<2;attempt++){
     const view=await identity(caller,sessionId,signal,false)
+    // A producer can queue its real write after a prior identity check has left
+    // the FIFO. Rebuilding under this permit cannot let that queued write settle.
+    if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
     const permission=await scope(caller.principalId,sessionId,view,signal)
     const projectionBase=caller.principalId+'|'+sessionId+'|'+(currentOnly?'current':'full')
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
@@ -1037,8 +1041,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)
       &&(currentOnly?currentProofMatches&&(prior.eventDriven||performance.now()-prior.observedAt<reconciliationMs):!project.shouldRefresh(projectionBase,view.instance.instrumentInstanceId))){
       await validateProjection(caller,projection.value,permission,signal,currentOnly)
+      if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
       if(liveCut.token(projection.dependencies)!==captureLiveCut(view.instance.ownerSessionId).token(projection.dependencies)
-        ||currentOnly&&(epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||stateWriting(view.instance.instrumentInstanceId)||!sameSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during validation')}
+        ||currentOnly&&(epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||!sameSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during validation')}
       return projection.value
     }
     if(currentOnly)try{ports.reportConsumptionActivity?.('projectionBuilds')}catch{/* Diagnostics never change the result. */}
@@ -1173,8 +1178,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       ...runtimeDocument.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId).flatMap(row=>[row.sessionId,row.parentSessionId]),
     ])].sort()
     const liveToken=liveCut.token(dependencies)
+    if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
     if(liveToken!==captureLiveCut(view.instance.ownerSessionId).token(dependencies)
-      ||currentOnly&&(epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||stateWriting(view.instance.instrumentInstanceId)||changedKnownSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during construction')}
+      ||currentOnly&&(epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||changedKnownSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during construction')}
     signal.throwIfAborted()
     const current:CurrentProof|undefined=currentOnly?{key:projectionKey,liveToken,dependencies,epoch,sources,history:undefined,observedAt:performance.now(),
       eventDriven:liveCut.reusable&&sources.every(proof=>typeof proof==='number')&&resources.length===0&&windowView?.S.countKnown===true
@@ -1188,7 +1194,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     throw new ControlsError('revision-conflict','live projection sources did not stabilize')
   }).catch(error=>{signal.throwIfAborted();throw error})}
   const activeSnapshot=async(caller:HostCaller,signal:AbortSignal,timing:ConsumptionReadTiming):Promise<ConsumptionSnapshot>=>{
-    const raw=await snapshot(caller,caller.sessionId!,signal,true,timing)
+    const read=()=>snapshot(caller,caller.sessionId!,signal,true,timing)
+    const raw=await read().catch(error=>{
+      if(error!==yieldToQueuedWrite)throw error
+      signal.throwIfAborted();timing.requeue()
+      // Re-enter only once, behind the already queued work. Use the same
+      // signal and captured frontier; never start a fresh consumption budget.
+      return read().catch(repeated=>{
+        if(repeated===yieldToQueuedWrite)throw new ControlsError('revision-conflict','projection sources did not settle after one FIFO retry')
+        throw repeated
+      })
+    })
     timing.finishProjection()
     const view=await identity(caller,caller.sessionId!,signal,false)
     const cut=verifiedCurrentCuts.get(raw),instanceId=view.instance.instrumentInstanceId
