@@ -157,6 +157,8 @@ domain 只接受 records / windows / worktrees。records 的 targets 为 workflo
 
 ### 8.3 多域部分结果、取消与恢复
 
+**alpha.9 回执与来源规则。** 完成组织/确认某个阶段与真实删除几条是两件事；只能用实际副本 suppression 或源回执证实删除，0 条不能报 `true`，无证据保留未知。跟随原 operationId 的重放不得再做原生动作、重选旧版本或回填猜测的实际删除数。作者 references 属于对应源版本，不与政策选择是否存在绑定；旧派生行缺引用不改写历史，不把该缺口解释为作者从未登记。
+
 runtime 持久保存操作计划，将稳定 operationId、实际 caller 的请求摘要与选中历史 ID 绑定。计划重放不重新猜对象或扩选范围；同 ID 不同请求/作者冲突。
 
 处理先对选中副本正文做 suppression，再执行该源域的 checkpoint/删除，最后保存回执。History 域、源域与协调计划不是跨域原子事务：副本已处理而源写失败、窗口 checkpoint 已完成但后续 purge 未确认、写入已持久但回执保存失败，都可能留下部分结果。返回 phase=partial、derivedOutcome / sourceOutcome 或 receiptRecording 的不确定说明，不把这些情况报成完整成功。
