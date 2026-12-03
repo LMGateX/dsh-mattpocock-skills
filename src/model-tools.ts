@@ -9,6 +9,7 @@ import type { ResourceErrorCode } from './controls/resources.js'
 import type { InstrumentScope } from './controls/instruments.js'
 import type { InstrumentInstance } from './controls/state.js'
 import type { HostCaller } from './controls/remote-contract.js'
+import { historyReferenceCoverage } from './controls/history.js'
 import type { HistoryRow } from './controls/history.js'
 
 const controlsMessages: Record<ControlsErrorCode, string> = {
@@ -273,7 +274,8 @@ export function createModelTools(runtime: RuntimeFacade) {
       signal.throwIfAborted()
       if(selected.historyId!==row.historyId||selected.version!==row.version||selected.purged!==row.purged)throw new ControlsError('revision-conflict','history publication cut changed')
       const source=selected.purged?null:contentSource(modelSource('history',[selected.historyId],selected.version,selected))
-      const value={historyId:row.historyId,sequence:row.sequence,kind:row.kind,recordId:row.recordId,version:row.version,purged:row.purged,sourceDomain:row.sourceDomain,...previewFields({summary:row.summary??null},192),...(
+      const referenceCoverage=historyReferenceCoverage(selected)
+      const value={historyId:row.historyId,sequence:row.sequence,kind:row.kind,recordId:row.recordId,version:row.version,purged:row.purged,sourceDomain:row.sourceDomain,...(referenceCoverage===undefined?{}:{referenceCoverage}),...previewFields({summary:row.summary??null},192),...(
         source===null?{coverage:'purged'}:{detail:{tool:'mattpocock_record',action:'detail',locator:output.locatorPlaceholder(bound,source)}})}
       return {value,source}
     }
@@ -303,10 +305,10 @@ export function createModelTools(runtime: RuntimeFacade) {
   }
   function receipt(name:string,who:ModelIdentity,raw:Record<string,unknown>,data:Record<string,unknown>) {
     const command=object(raw.command),snapshot=object(data.snapshot),action=raw.action??name.replace('mattpocock_','')
-    const operationId=command.operationId??raw.operationId
+    const operationId=command.operationId??raw.operationId??(name==='mattpocock_history'?data.operationId:undefined)
     const target={workflowId:command.workflowId??raw.workflowId,localTicketId:command.localTicketId??raw.localTicketId,decisionId:command.decisionId,bindingId:command.bindingId??data.bindingId,observationId:command.observationId??data.observationId}
     const facts:Record<string,unknown>={action,...(operationId===undefined?{}:{operationId}),...Object.fromEntries(Object.entries(target).filter(([,value])=>value!==undefined)),...mutationOutcome(data)}
-    for(const key of ['appliedRevision','replayed','ignored','generation','revision','businessRevision','viewerRevision','phase','domain','derivedHistoryDeleted','derivedOutcome','acknowledgedSuppressionRows','sourceRecordsDeleted','sourceOutcome','nativeConversationDeleted','checkpointAppliedRevision','receiptRecording','removedVersions','checkpointRev','checkpointRevision','compactedThroughRevision','notificationRecording','recording','persistence','accepted','creation','binding','assignment','childId','messageId','recovery'])if(data[key]!==undefined)facts[key]=data[key]
+    for(const key of ['appliedRevision','replayed','ignored','generation','revision','businessRevision','viewerRevision','phase','domain','derivedHistoryDeleted','derivedOutcome','derivedPurgedRows','acknowledgedSuppressionRows','sourceRecordsDeleted','sourceOutcome','sourceRemovedVersions','nativeConversationDeleted','checkpointAppliedRevision','receiptRecording','removedVersions','checkpointRev','checkpointRevision','compactedThroughRevision','notificationRecording','recording','persistence','accepted','creation','binding','assignment','childId','messageId','recovery'])if(data[key]!==undefined)facts[key]=data[key]
     for(const key of ['revision','businessRevision','viewerRevision'])if(snapshot[key]!==undefined)facts[key]=snapshot[key]
     Object.assign(facts,recommendationFacts(data,command))
     if(data.scope!==undefined)facts.sourceScope=data.scope
@@ -381,12 +383,12 @@ export function createModelTools(runtime: RuntimeFacade) {
     if(!isMutation(name,raw))throw error
     const data=object(result),snapshot=object(data.snapshot),command=object(raw.command)
     const facts:Record<string,unknown>={action:raw.action??name.replace('mattpocock_',''),projection:'failed',effect:'action-returned',commit:data.accepted===null||data.phase==='partial'||data.sourceOutcome==='failed-or-uncertain'||data.persistence==='failed'?'unknown':data.appliedRevision!==undefined||data.revision!==undefined?'confirmed':'not-reported',diagnostic:modelDiagnosticCode(error,'model-projection-unavailable')}
-    for(const key of ['appliedRevision','replayed','ignored','generation','revision','businessRevision','viewerRevision','phase','domain','derivedHistoryDeleted','derivedOutcome','acknowledgedSuppressionRows','sourceRecordsDeleted','sourceOutcome','nativeConversationDeleted','checkpointAppliedRevision','receiptRecording','notificationRecording','recording','persistence','accepted','creation','binding','assignment','childId','messageId'])if(data[key]!==undefined)facts[key]=data[key]
+    for(const key of ['appliedRevision','replayed','ignored','generation','revision','businessRevision','viewerRevision','phase','domain','derivedHistoryDeleted','derivedOutcome','derivedPurgedRows','acknowledgedSuppressionRows','sourceRecordsDeleted','sourceOutcome','sourceRemovedVersions','nativeConversationDeleted','checkpointAppliedRevision','receiptRecording','notificationRecording','recording','persistence','accepted','creation','binding','assignment','childId','messageId'])if(data[key]!==undefined)facts[key]=data[key]
     for(const key of ['revision','businessRevision','viewerRevision'])if(snapshot[key]!==undefined)facts[key]=snapshot[key]
     Object.assign(facts,recommendationFacts(data,command),mutationOutcome(data))
     if(name==='mattpocock_worktree'&&data.value!==undefined)Object.assign(facts,{commit:'not-reported',businessRevision:data.revision,businessState:object(object(data.value).business).state,appliedRevision:null,appliedRevisionCoverage:'source-does-not-report-original-commit',replayed:null,replayCoverage:'source-does-not-report-replay'})
     if(data.recovery!==undefined)facts.recovery=previewFields(object(data.recovery),128)
-    const operationId=command.operationId??raw.operationId;if(operationId!==undefined)facts.operationId=operationId
+    const operationId=command.operationId??raw.operationId??(name==='mattpocock_history'?data.operationId:undefined);if(operationId!==undefined)facts.operationId=operationId
     for(const key of ['workflowId','localTicketId','decisionId','bindingId','observationId'])if(command[key]!==undefined)facts[key]=command[key]
     if(name==='mattpocock_assign'){delete facts.revision;const target=list(data.assignments).map(object).find(row=>row.sessionId===raw.sessionId&&row.parentSessionId===who.sessionId&&row.instrumentInstanceId===who.instance.instrumentInstanceId);facts.sessionId=raw.sessionId;facts.assignment=target===undefined?'unknown':'granted';if(target)Object.assign(facts,{parentSessionId:target.parentSessionId,workflowId:target.workflowId,ticketCount:list(target.ticketIds).length})}
     return modelReceipt(identityFields(who),facts)

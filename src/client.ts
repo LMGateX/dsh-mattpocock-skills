@@ -1655,13 +1655,21 @@ export function HistoryPanel(props: { readonly sessionId: string; readonly insta
     if (plan === null) return null
     const purgeSource = (): void => {
       if (plan.request === null) return
-      void run({ action: 'purge-source', domain: plan.domain, request: { ...object(plan.request), operationId: crypto.randomUUID() } } as HostJson, value => {
+      const operationId = crypto.randomUUID()
+      void run({ action: 'purge-source', domain: plan.domain, request: { ...object(plan.request), operationId } } as HostJson, value => {
         const receipt = object(value)
-        if (receipt.phase === 'partial') throw new Error('源清理部分完成/状态未知：' + (receipt.derivedHistoryDeleted === true ? '衍生副本已处理；' : '衍生副本状态未知；') + '源旧历史删除未完成或不确定。' + String(receipt.error ?? ''))
-        if (receipt.receiptRecording === 'failed-or-uncertain') throw new Error('源清理回执记录失败或不确定，不能声称全部成功。' + String(receipt.error ?? ''))
-        if (receipt.scope !== 'selected-source-history-only' || receipt.domain !== plan.domain || receipt.sourceRecordsDeleted !== true || receipt.derivedHistoryDeleted !== true || receipt.nativeConversationDeleted !== false || typeof receipt.replayed !== 'boolean') throw new Error('源清理回执不完整或归属不一致')
+        if ((receipt.operationId !== undefined && receipt.operationId !== operationId) || (receipt.domain !== undefined && receipt.domain !== plan.domain)) throw new Error('源清理回执操作身份不一致')
+        const sourceCount = receipt.sourceRemovedVersions == null ? null : safeCount(receipt.sourceRemovedVersions)
+        const derivedCount = receipt.derivedPurgedRows == null ? null : safeCount(receipt.derivedPurgedRows)
+        const confirmed = receipt.acknowledgedSuppressionRows == null ? 0 : safeCount(receipt.acknowledgedSuppressionRows)
+        const source = sourceCount === null ? '源旧历史删除条数未知' : sourceCount === 0 ? '源旧历史未删除（0 条）' : '已删除所选对象的源旧历史 ' + sourceCount + ' 条'
+        const derived = derivedCount === null ? (confirmed > 0 ? '衍生副本确认至少删除 ' + confirmed + ' 条，总数未知' : '衍生副本删除条数未知') : derivedCount === 0 ? '衍生副本未删除（0 条）' : '已删除衍生副本 ' + derivedCount + ' 条'
+        const evidence = source + '；' + derived + '。'
+        if (receipt.receiptRecording === 'failed-or-uncertain') throw new Error('源清理回执记录失败或不确定。' + evidence + String(receipt.error ?? ''))
+        if (receipt.phase === 'partial') throw new Error('源清理部分完成/状态未知。' + evidence + String(receipt.error ?? ''))
+        if (receipt.scope !== 'selected-source-history-only' || receipt.domain !== plan.domain || receipt.sourceOutcome !== 'completed' || receipt.derivedOutcome !== 'completed' || receipt.nativeConversationDeleted !== false || typeof receipt.replayed !== 'boolean') throw new Error('源清理回执不完整或归属不一致')
         safeCount(receipt.appliedRevision ?? receipt.revision); setPage(null); setDetails({})
-        setMessage('已删除所选对象的源旧历史及关联衍生副本；保留当前/最新记录。未删除原生会话，未执行 Git 或磁盘清理。' + (receipt.replayed ? '（原操作回执重放）' : ''))
+        setMessage('源清理阶段已确认：' + evidence + '保留当前/最新记录。未删除原生会话，未执行 Git 或磁盘清理。' + (receipt.replayed ? '（原操作回执重放）' : ''))
         void props.refresh()
       })
     }

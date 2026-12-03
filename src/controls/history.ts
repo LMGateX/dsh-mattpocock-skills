@@ -46,7 +46,7 @@ export interface HistorySuppression {readonly kind:string;readonly recordId:stri
 export interface HistoryContext { readonly kind:string; readonly recordId:string; readonly included:boolean }
 export type HistoryAction = {readonly action:'set-context';readonly kind:string;readonly recordId:string;readonly included:boolean}
   | {readonly action:'purge';readonly historyIds?:readonly string[];readonly range?:{readonly fromSequence:number;readonly toSequence:number};readonly archivedOnly?:boolean}
-export interface HistoryActionRecord {readonly revision:number;readonly action:HistoryAction;readonly source:HistorySource;readonly capturedAt:number}
+export interface HistoryActionRecord {readonly revision:number;readonly action:HistoryAction;readonly source:HistorySource;readonly capturedAt:number;readonly cleanupBatchId?:string}
 export interface HistoryApplyResult {readonly revision:number;readonly operation:HistoryActionRecord|null}
 export type HistoryStorage = VersionedStorage<HistoryDocument>
 export interface HistoryCursor {
@@ -67,6 +67,18 @@ export interface HistoryPage {
 export interface HistoryDetail {
   readonly revision:number; readonly rows:readonly HistoryRow[]; readonly missingHistoryIds:readonly string[]
   readonly coverage:HistoryCoverage; readonly notRecorded:boolean
+  readonly referenceCoverage:readonly {readonly historyId:string;readonly status:HistoryReferenceCoverage}[]
+}
+export type HistoryReferenceCoverage = 'captured'|'not-captured'|'purged'
+function fields(snapshot:HistoryJSON):Readonly<Record<string,HistoryJSON>>|undefined {
+  return snapshot!==null&&typeof snapshot==='object'&&!Array.isArray(snapshot)?snapshot as Readonly<Record<string,HistoryJSON>>:undefined
+}
+export function historyReferenceCoverage(row:HistoryRow):HistoryReferenceCoverage|undefined {
+  if(row.sourceDomain!=='instruments'||!(row.kind==='workflow'||row.kind==='ticket'||row.kind==='task-reference'||row.kind==='decision'))return undefined
+  if(row.purged)return 'purged'
+  if(row.source?.kind!=='authored')return undefined
+  const refs=fields(row.snapshot)?.references
+  return Array.isArray(refs)&&refs.every(ref=>typeof ref==='string')?'captured':'not-captured'
 }
 function coverage(rows: readonly HistoryRow[], missing = false): HistoryCoverage {
   const sources = new Map<string,{domain:string;coverage:'recorded-history'|'snapshot-only'}>()
@@ -175,7 +187,17 @@ function sameObservation(row: HistoryRow, next: HistoryObservation): boolean {
   return a !== null && a.kind === b.kind && a.recordedAt === b.recordedAt && a.coverage === b.coverage
     && row.summary === next.summary && (row.flags === undefined) === (next.flags === undefined)
     && row.flags?.done === next.flags?.done && row.flags?.cleanedWorktree === next.flags?.cleanedWorktree
-    && sameJson(a.author, b.author) && sameJson(row.snapshot, next.snapshot)
+    && sameJson(a.author, b.author) && sameSnapshot(row, next.snapshot)
+}
+function sameSnapshot(row:HistoryRow,snapshot:HistoryJSON):boolean {
+  if(sameJson(row.snapshot,snapshot))return true
+  const old=fields(row.snapshot),next=fields(snapshot)
+  if(!old||!next||Object.hasOwn(old,'references')||Object.hasOwn(next,'policySelection')||historyReferenceCoverage(row)!=='not-captured'||
+     !Array.isArray(next.references)||!next.references.every(ref=>typeof ref==='string'))return false
+  // Before reference coverage was recorded, these exact authored rows omitted only
+  // references. Match that legacy projection without rewriting or inventing old facts.
+  const {references:_references,...legacy}=next
+  return sameJson(old,legacy)
 }
 export function initialHistoryDocument(instance: InstrumentInstance): HistoryDocument {
   return parseHistoryDocument({...instance,schemaVersion:1,revision:0,rows:[],contexts:[],actions:[],suppression:[]})
@@ -212,9 +234,16 @@ export const parseHistoryDocument = immutableDocumentParser((value): HistoryDocu
       const contextKeys = contexts.map(entity)
       if(new Set(contextKeys).size!==contexts.length || contextKeys.some(key=>!rowEntities.has(key))) invalid('duplicate or unrecorded history context')
     }
-    const actions=array(d.actions,'history actions').map(value=>{const a=record(value,'history action record',['revision','action','source','capturedAt']);return {revision:revision(a.revision,'action revision'),action:parseAction(a.action),source:parseSource(a.source),capturedAt:revision(a.capturedAt,'action capturedAt')}})
+    const actions=array(d.actions,'history actions').map(value=>{const a=record(value,'history action record',['revision','action','source','capturedAt','cleanupBatchId']);return {revision:revision(a.revision,'action revision'),action:parseAction(a.action),source:parseSource(a.source),capturedAt:revision(a.capturedAt,'action capturedAt'),...(a.cleanupBatchId===undefined?{}:{cleanupBatchId:id(a.cleanupBatchId,'cleanup batch ID')})}})
     if(actions.some(a=>a.source.kind==='snapshot' || a.source.author===null)) invalid('history action requires actual author source')
     if(actions.some((a,index)=>a.revision<1 || a.revision>Number(d.revision) || index>0 && a.revision<=actions[index-1]!.revision)) invalid('invalid history action revisions')
+    const cleanupBatchIds=new Set<string>()
+    let purgedIds:Set<string>|undefined
+    for(const entry of actions) if(entry.cleanupBatchId!==undefined) {
+      const redacted=purgedIds??=new Set(rows.filter(row=>row.purged).map(row=>row.historyId))
+      if(cleanupBatchIds.has(entry.cleanupBatchId)||entry.source.domain!=='source-cleanup'||entry.action.action!=='purge'||!entry.action.historyIds||entry.action.range!==undefined||entry.action.archivedOnly||entry.action.historyIds.some(id=>!redacted.has(id))) invalid('invalid cleanup batch evidence')
+      cleanupBatchIds.add(entry.cleanupBatchId)
+    }
     const suppression=array(d.suppression,'history suppression').map(value=>{const s=record(value,'suppression',['kind','recordId','sourceDomain','throughVersion']);return {kind:id(s.kind,'kind'),recordId:historyRecordKey(s.recordId,'recordId'),sourceDomain:id(s.sourceDomain,'sourceDomain'),throughVersion:revision(s.throughVersion,'throughVersion')}})
     const lastPurgedVersion = new Map<string, number>()
     for(const row of rows) if(row.purged) {
@@ -323,13 +352,29 @@ export class SessionHistory {
     return current
   }
   async apply(input: HistoryAction, trustedSource: HistorySource, signal?: AbortSignal): Promise<HistoryApplyResult> {
+    return this.applyAction(input,trustedSource,signal)
+  }
+  /** Scoped cleanup only: retain exactly which rows this plan newly suppressed, in the same CAS. */
+  async suppressCleanupBatch(batchId:string, historyIds:readonly string[], trustedSource:HistorySource, signal?:AbortSignal):Promise<number> {
+    const {operation}=await this.applyAction({action:'purge',historyIds,archivedOnly:false},trustedSource,signal,id(batchId,'cleanup batch ID'))
+    return operation?.action.action==='purge'?operation.action.historyIds!.length:0
+  }
+  private async applyAction(input:HistoryAction,trustedSource:HistorySource,signal?:AbortSignal,cleanupBatchId?:string):Promise<HistoryApplyResult> {
     const action=parseAction(input), source=parseSource(trustedSource), capturedAt=revision(this.now(),'action capturedAt')
     if(source.kind==='snapshot' || source.author===null) invalid('history actions require a trusted actual author source')
     for(let attempt=0;attempt<32;attempt++) {
       signal?.throwIfAborted()
       const d=await this.load()
       signal?.throwIfAborted()
+      if(cleanupBatchId!==undefined){
+        const prior=d.actions.find(entry=>entry.cleanupBatchId===cleanupBatchId)
+        if(prior!==undefined){
+          if(prior.action.action!=='purge'||action.action!=='purge'||!prior.action.historyIds!.every(id=>action.historyIds!.includes(id))||!sameJson(prior.source.author,source.author)) throw new ControlsError('operation-conflict','cleanup batch identity differs from the recorded operation')
+          return freeze({revision:d.revision,operation:prior})
+        }
+      }
       let contexts=d.contexts, rows=d.rows, suppression=d.suppression
+      let recordedAction=action
       if(action.action==='set-context') {
         if(!d.rows.some(row=>entity(row)===entity(action))) invalid('context record is not recorded')
         const prior=d.contexts.find(c=>entity(c)===entity(action))
@@ -343,11 +388,12 @@ export class SessionHistory {
         const targets=d.rows.filter(row=>!row.purged && (action.historyIds?.includes(row.historyId) || action.range && row.sequence>=action.range.fromSequence && row.sequence<=action.range.toSequence) && (!action.archivedOnly || !active.has(entity(row))))
         if(targets.length===0) return freeze({revision:d.revision,operation:null})
         const ids=new Set(targets.map(row=>row.historyId)), high=new Map(d.suppression.map(s=>[suppressionKey(s),s]))
+        if(cleanupBatchId!==undefined) recordedAction={action:'purge',historyIds:[...ids],archivedOnly:false}
         for(const row of targets) {const key=suppressionKey(row), prior=high.get(key);high.set(key,{kind:row.kind,recordId:row.recordId,sourceDomain:row.sourceDomain,throughVersion:Math.max(prior?.throughVersion ?? 0,row.version)})}
         suppression=[...high.values()]
         rows=d.rows.map(row=>{if(!ids.has(row.historyId)) return row;const {summary:_summary,...rest}=row;return {...rest,snapshot:null,source:null,purged:true}})
       }
-      const operation={revision:increment(d.revision),action,source,capturedAt}
+      const operation={revision:increment(d.revision),action:recordedAction,source,capturedAt,...(cleanupBatchId===undefined?{}:{cleanupBatchId})}
       const next=parseHistoryDocument({...d,revision:operation.revision,contexts,rows,suppression,actions:[...d.actions,operation]})
       signal?.throwIfAborted()
       if(await this.storage.compareAndSwap(d.revision,next)) return freeze({revision:next.revision,operation})
@@ -401,8 +447,9 @@ export class SessionHistory {
       else missingHistoryIds.push(historyId)
     }
     const cov=coverage(rows,missingHistoryIds.length>0)
+    const referenceCoverage=freeze(rows.flatMap(row=>{const status=historyReferenceCoverage(row);return status===undefined?[]:[{historyId:row.historyId,status}]}))
     // The scoped document already deeply froze every row. Freeze only the new
     // containers rather than revisiting bodies that the model budget may defer.
-    return Object.freeze({revision:d.revision,rows:Object.freeze(rows),missingHistoryIds:Object.freeze(missingHistoryIds),coverage:cov,notRecorded:cov.notRecorded})
+    return Object.freeze({revision:d.revision,rows:Object.freeze(rows),missingHistoryIds:Object.freeze(missingHistoryIds),coverage:cov,notRecorded:cov.notRecorded,referenceCoverage})
   }
 }

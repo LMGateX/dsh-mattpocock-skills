@@ -824,7 +824,7 @@ test('mounted history source cleanup uses source document CAS and row cut while 
   fixture.ctx.remote.mattpocockControls.historyAction = async (id, request) => {
     calls.push([id, clone(request)])
     if (request.action === 'query') return ok(historyPage([historyRow('h:1', 'worktree', { version: 7 })], { revision: 99, sourceRevisions: { records: 12, windows: 15, worktrees: 18 } }))
-    return ok({ scope: 'selected-source-history-only', domain: 'worktrees', sourceRecordsDeleted: true, derivedHistoryDeleted: true, nativeConversationDeleted: false, revision: 19, replayed: false, removedVersions: 2 })
+    return ok({ scope: 'selected-source-history-only', domain: 'worktrees', sourceRecordsDeleted: true, derivedHistoryDeleted: false, sourceRemovedVersions: 2, derivedPurgedRows: 0, sourceOutcome: 'completed', derivedOutcome: 'completed', nativeConversationDeleted: false, revision: 19, replayed: false, removedVersions: 2 })
   }
   await client.apply(fixture.ctx); t.after(() => { for (const effect of fixture.effects.reverse()) effect?.() })
   const mounted = hookFixture(); t.after(() => mounted.unmount())
@@ -841,6 +841,7 @@ test('mounted history source cleanup uses source document CAS and row cut while 
     { action: 'purge-source', domain: 'worktrees', request: { operationId: 'generated', expectedRevision: 18, throughRevision: 7, bindingIds: ['binding-one'] } })
   assert.equal(calls[1][0], 'owner-one'); assert.equal(typeof calls[1][1].request.operationId, 'string')
   assert.match(JSON.stringify(tree), /已删除所选对象的源旧历史.*保留当前/)
+  assert.match(JSON.stringify(tree), /衍生副本未删除/)
   assert.match(JSON.stringify(tree), /未删除原生会话.*未执行 Git/)
   assert.equal(refreshes, 1)
 })
@@ -859,7 +860,7 @@ test('mounted source cleanup maps only authenticated source row identities to on
     calls.push(clone(request))
     if (request.action === 'query') return ok(historyPage([historyRow('h:1', current.kind, { sourceDomain: current.sourceDomain, recordId: current.recordId, version: 7 })],
       { revision: 99, sourceRevisions: { records: 23, windows: 29, worktrees: 31 } }))
-    return ok({ scope: 'selected-source-history-only', domain: current.domain, sourceRecordsDeleted: true, derivedHistoryDeleted: true, nativeConversationDeleted: false, appliedRevision: 40, replayed: false })
+    return ok({ scope: 'selected-source-history-only', domain: current.domain, sourceRecordsDeleted: false, derivedHistoryDeleted: false, sourceRemovedVersions: 0, derivedPurgedRows: 0, sourceOutcome: 'completed', derivedOutcome: 'completed', nativeConversationDeleted: false, appliedRevision: 40, replayed: false })
   }
   await client.apply(fixture.ctx); t.after(() => { for (const effect of fixture.effects.reverse()) effect?.() })
   const mounted = hookFixture(); t.after(() => mounted.unmount())
@@ -873,7 +874,7 @@ test('mounted source cleanup maps only authenticated source row identities to on
     const request = calls.at(-1)
     assert.deepEqual({ ...request, request: { ...request.request, operationId: 'generated' } }, { action: 'purge-source', domain: entry.domain,
       request: { operationId: 'generated', expectedRevision: entry.expectedRevision, throughRevision: 7, targets: [entry.target] } })
-    assert.match(JSON.stringify(tree), /已删除所选对象的源旧历史/)
+    assert.match(JSON.stringify(tree), /源旧历史未删除.*衍生副本未删除/)
   }
   assert.equal(new Set(calls.filter(request => request.action === 'purge-source').map(request => request.request.operationId)).size, 6)
 })

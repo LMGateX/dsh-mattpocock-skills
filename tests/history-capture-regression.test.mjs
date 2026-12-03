@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { caller, createRuntime, host, mountedFixture, operator, policy, sdk, signal, workflow, actualAgent } from './fixtures/runtime-host.mjs'
+import { caller, createRuntime, fixture, host, mountedFixture, operator, policy, sdk, signal, workflow, actualAgent } from './fixtures/runtime-host.mjs'
 import { operatorPeer } from './fixtures/peer.mjs'
 import { loadStorageSdk } from './fixtures/storage-sdk.mjs'
 const { MemoryHistoryStorage, SessionHistory, parseHistoryDocument } = await import('../src/controls/history.ts')
@@ -11,6 +11,73 @@ const { MemoryHistoryStorage, SessionHistory, parseHistoryDocument } = await imp
 const apply = (f, command) => f.execute('mattpocock_record', { request: { action: 'apply', command } })
 const call = (f, tool, request) => f.execute(tool, { request })
 const dec = (f, workflowId, decisionId, expectedRevision, extra = {}) => apply(f, { action: 'put-decision', operationId: 'decision-' + expectedRevision, expectedRevision, workflowId, decisionId, value: { question: 'fixture?', status: 'pending', pending: true, ...extra } })
+
+test('authored references follow their workflow, ticket and ordinary decision versions into history detail', async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  const writes = [
+    { action: 'put-workflow', value: workflow, references: ['workflow-source'] },
+    { action: 'put-ticket', localTicketId: 'A', value: { title: 'A', statuses: { delivery: ['partial'] } }, references: ['ticket-source'] },
+    { action: 'put-decision', decisionId: 'D', value: { question: 'Review?', status: 'pending', pending: true }, references: ['decision-source'] },
+    { action: 'put-ticket', localTicketId: 'A', value: { title: 'A refreshed', statuses: { delivery: ['repair'] } }, references: [] },
+  ]
+  for (const [expectedRevision, fields] of writes.entries()) {
+    const result = await apply(f, { ...fields, expectedRevision, workflowId: 'flow', operationId: 'authored-ref-' + expectedRevision })
+    assert.equal(result.value.historyCapture.status, 'recorded')
+  }
+  const page = await call(f, 'mattpocock_history', { action: 'query', query: {} })
+  const rows = page.value.rows.filter(row => row.sourceDomain === 'instruments')
+  const detail = await call(f, 'mattpocock_history', { action: 'detail', historyIds: rows.map(row => row.historyId) })
+  const snapshots = []
+  for (const row of detail.value.rows) {
+    const body = await call(f, row.detail.tool, { action: 'detail', locator: row.detail.locator })
+    snapshots.push(JSON.parse(body.value.data).snapshot.references)
+  }
+  assert.deepEqual(snapshots, [['workflow-source'], ['ticket-source'], ['decision-source'], []])
+  assert.deepEqual(detail.value.rows.map(row => row.referenceCoverage), ['captured', 'captured', 'captured', 'captured'])
+  assert.equal(rows.length, 4, 'same-version captures must deduplicate')
+})
+
+test('legacy authored history stays byte-stable, reports missing coverage, and cannot be resurrected by capture', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  await f.apply('put-workflow', { value: workflow, references: ['legacy-source-only'] })
+  const [unit, currentStorage] = [...f.units].find(([name]) => name.startsWith('history_'))
+  const legacyDocument = structuredClone(await currentStorage.read())
+  const legacy = legacyDocument.rows.find(row => row.kind === 'workflow')
+  delete legacy.snapshot.references // The old projection stored only the value, regardless of authored references.
+  const oldStorage = new MemoryHistoryStorage(legacyDocument, legacyDocument)
+  const before = JSON.stringify((await oldStorage.read()).rows.find(row => row.historyId === legacy.historyId))
+  f.units.set(unit, oldStorage)
+  await f.reopen()
+  const history = request => f.runtime.historyAction(caller('root'), 'root', request, signal())
+  const prior = await history({ action: 'detail', historyIds: [legacy.historyId] })
+  assert.equal(prior.sourceRefresh.status, 'current', 'a matching legacy row must not conflict on source refresh')
+  assert.deepEqual(prior.referenceCoverage, [{ historyId: legacy.historyId, status: 'not-captured' }])
+  assert.equal(Object.hasOwn(prior.rows[0].snapshot, 'references'), false)
+  await f.apply('put-workflow', { value: { ...workflow, title: 'new version' }, references: [] })
+  const page = await history({ action: 'query', query: { kind: 'workflow' } })
+  assert.equal(page.total, 2)
+  assert.equal(JSON.stringify((await oldStorage.read()).rows.find(row => row.historyId === legacy.historyId)), before)
+  const currentId = page.rows.at(-1).historyId
+  const latest = await history({ action: 'detail', historyIds: [currentId] })
+  assert.deepEqual(latest.rows[0].snapshot.references, [])
+  assert.deepEqual(latest.referenceCoverage, [{ historyId: currentId, status: 'captured' }])
+  await history({ action: 'purge', historyIds: [legacy.historyId] })
+  await f.reopen()
+  const suppressed = await history({ action: 'detail', historyIds: [legacy.historyId] })
+  assert.equal(suppressed.rows[0].snapshot, null)
+  assert.deepEqual(suppressed.referenceCoverage, [{ historyId: legacy.historyId, status: 'purged' }])
+  const oldRevision = (await f.read()).records.revision
+  const cleanup = await history({ action: 'purge-source', domain: 'records', request: { operationId: 'clear-legacy-version', expectedRevision: oldRevision, throughRevision: oldRevision, targets: [{ kind: 'workflow', workflowId: 'flow' }] } })
+  assert.equal(cleanup.sourceRemovedVersions, 1)
+  assert.equal(cleanup.derivedPurgedRows, 0, 'previously removed copies must not be attributed to this cleanup')
+  await f.reopen()
+  const purged = await history({ action: 'detail', historyIds: [legacy.historyId, currentId] })
+  assert.deepEqual(purged.referenceCoverage.map(row => row.status), ['purged', 'captured'])
+  assert.deepEqual(purged.rows.map(row => row.snapshot?.references ?? null), [null, []])
+  assert.doesNotMatch(JSON.stringify(purged), /legacy-source-only/)
+})
+
 test('mounted history retains decisions on both sides of the old composite-key limit', async t => {
   const f = await mountedFixture(t)
   await f.saveEnabledFixturePolicy(policy())

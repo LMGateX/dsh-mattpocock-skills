@@ -69,13 +69,32 @@ function delegationAssignment(row: TaskAssignment | undefined, instanceId: strin
   return row.instrumentInstanceId === instanceId && row.workflowId === workflowId
     && row.ticketIds.length === ticketIds.length && ticketIds.every(ticket => row.ticketIds.includes(ticket)) ? 'granted' : 'failed'
 }
-interface SourceCleanupJournal {readonly revision:number;readonly rows:readonly {readonly operationId:string;readonly fingerprint:string;readonly historyIds:readonly string[];readonly derivedDone:boolean;readonly result:HostJson|null}[]}
+interface SourceCleanupPlan {
+  readonly operationId:string;readonly fingerprint:string;readonly historyIds:readonly string[];readonly derivedDone:boolean;readonly result:HostJson|null
+  readonly tracksDerived?:true;readonly derivedCount?:number
+}
+interface SourceCleanupJournal {readonly revision:number;readonly rows:readonly SourceCleanupPlan[]}
 function parseSourceCleanupJournal(value:unknown):SourceCleanupJournal {
   const d=record(value,'source cleanup journal',['revision','rows'])
-  const rows=array(d.rows,'cleanup rows').map(value=>{const r=record(value,'cleanup receipt',['operationId','fingerprint','historyIds','derivedDone','result']);if(typeof r.derivedDone!=='boolean')throw new ControlsError('invalid-state','invalid cleanup acknowledgement');return {operationId:id(r.operationId,'operationId'),fingerprint:id(r.fingerprint,'fingerprint'),historyIds:array(r.historyIds,'history ids').map(value=>id(value,'historyId')),derivedDone:r.derivedDone,result:r.result===null?null:parseHostJson(r.result)}})
+  const rows=array(d.rows,'cleanup rows').map((value):SourceCleanupPlan=>{
+    const r=record(value,'cleanup receipt',['operationId','fingerprint','historyIds','derivedDone','result','tracksDerived','derivedCount'])
+    const historyIds=array(r.historyIds,'history ids').map(value=>id(value,'historyId'))
+    const derivedCount=r.derivedCount===undefined?undefined:revision(r.derivedCount,'confirmed derived count')
+    if(typeof r.derivedDone!=='boolean'||(r.tracksDerived!==undefined&&r.tracksDerived!==true)||
+       (derivedCount!==undefined&&(!r.derivedDone||derivedCount>historyIds.length))||(r.tracksDerived===true&&r.derivedDone&&derivedCount===undefined))
+      throw new ControlsError('invalid-state','invalid cleanup acknowledgement')
+    return {operationId:id(r.operationId,'operationId'),fingerprint:id(r.fingerprint,'fingerprint'),historyIds,derivedDone:r.derivedDone,result:r.result===null?null:parseHostJson(r.result),
+      ...(r.tracksDerived===true?{tracksDerived:true}:{}),...(derivedCount===undefined?{}:{derivedCount})}
+  })
   if(new Set(rows.map(row=>row.operationId)).size!==rows.length)throw new ControlsError('invalid-state','duplicate cleanup identity')
   return freeze({revision:revision(d.revision,'cleanup revision'),rows})
 }
+function sourceCleanupCount(action:'purge-source'|'compact-source',domain:'records'|'windows'|'worktrees',receipt:Readonly<Record<string,unknown>>):number|null {
+  if(action==='compact-source')return 0 // The source operation is lossless, even if its receipt was lost.
+  const count=domain==='windows'?(Array.isArray(receipt.purgedOperationIds)?receipt.purgedOperationIds.length:undefined):receipt.removedVersions
+  return typeof count==='number'&&Number.isSafeInteger(count)&&count>=0?count:null
+}
+function deletionEvidence(count:number|null,confirmed=0):boolean|null {return count===null?(confirmed>0?true:null):count>0}
 interface Dispatch {
   readonly caller: HostCaller; readonly exec: ToolRunContext; readonly instance: SessionControlsView
   readonly workflowId: string | null; readonly ticketIds: readonly string[]
@@ -378,7 +397,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const observations:HistoryObservationInput[]=[]
     for(const [kind,rows]of [['workflow',records.workflows],['ticket',records.tickets],['task-reference',records.taskReferences],['decision',records.decisions]] as const){
       for(const row of rows){const recordId=kind==='workflow'?row.workflowId:JSON.stringify([row.workflowId,'localTicketId' in row?row.localTicketId:'decisionId' in row?row.decisionId:null])
-        for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:h.policySelection===undefined?h.value:{...h.value,policySelection:h.policySelection,references:h.references},source:{kind:'authored',domain:'instruments',author:h.author,recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
+        for(const h of row.history)observations.push({kind,recordId,recordKey:recordId,version:h.revision,snapshot:{...h.value,references:h.references,...(h.policySelection===undefined?{}:{policySelection:h.policySelection})},source:{kind:'authored',domain:'instruments',author:h.author,recordedAt:h.recordedAt,coverage:'recorded-history'},...(kind==='decision'?{flags:{done:!('pending' in h.value&&h.value.pending===true)&&!('awaitingImplementation' in h.value&&h.value.awaitingImplementation===true)}}:{})})
       }
     }
     if(observations.length>0){const history=await historyFor(view,issueCommit).catch(error=>{signal?.throwIfAborted();throw error});await capturePreparedHistory(history,view,observations,signal,true)}
@@ -2266,7 +2285,15 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const initialRaw=await journal.read(),initial=initialRaw===undefined?{revision:0,rows:[]}:parseSourceCleanupJournal(initialRaw)
           let planned=initial.rows.find(row=>row.operationId===operationId)
           if(planned&&planned.fingerprint!==fingerprint)throw new ControlsError('operation-conflict','cleanup identity belongs to another request or caller')
-          if(planned?.result!==null&&planned?.result!==undefined)return {...record(planned.result,'cleanup result'),replayed:true}
+          if(planned?.result!==null&&planned?.result!==undefined){
+            const prior=record(planned.result,'cleanup result')
+            // Old receipts reported planned work as deletion. Source acknowledgement still has
+            // the real count; a nonempty legacy derived plan is not proof of actual deletions.
+            if(Object.hasOwn(prior,'derivedPurgedRows'))return {...prior,replayed:true}
+            const sourceRemovedVersions=sourceCleanupCount(r.action,r.domain,prior),derivedPurgedRows=planned.historyIds.length===0?0:null
+            return {...prior,operationId,replayed:true,derivedOutcome:'completed',derivedPurgedRows,acknowledgedSuppressionRows:0,derivedHistoryDeleted:deletionEvidence(derivedPurgedRows),
+              sourceOutcome:'completed',sourceRemovedVersions,sourceRecordsDeleted:deletionEvidence(sourceRemovedVersions),nativeConversationDeleted:false}
+          }
           if(!planned){
             const selected=new Map<string,number>(),selectedWindowOperations=new Set<string>()
             let sourceRevision=records?.revision??0
@@ -2300,23 +2327,30 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
             let cursor:HistoryQuery['cursor']
             do{const page=await history.query({...cursor?{cursor}:{},limit:100});for(const row of page.rows){const latest=selected.get(JSON.stringify([row.kind,row.recordId]));const selectedBody=r.domain==='windows'?row.sourceDomain==='windows'&&selectedWindowOperations.has(row.recordKey):row.sourceDomain===(r.domain==='records'?'instruments':'worktree-bindings')&&latest!==undefined&&row.version<=throughRevision&&row.version<latest;if(selectedBody&&!row.purged)ids.push(row.historyId)}cursor=page.nextCursor??undefined}while(cursor)
             signal.throwIfAborted()
-            planned={operationId,fingerprint,historyIds:ids,derivedDone:false,result:null}
+            planned={operationId,fingerprint,historyIds:ids,derivedDone:false,tracksDerived:true,result:null}
             if(!await journal.compareAndSwap(initial.revision,{revision:increment(initial.revision),rows:[...initial.rows,planned]}))throw new ControlsError('concurrent-update','cleanup plan changed')
           }
-          const save=async(change:{derivedDone?:boolean;result?:HostJson})=>{const old=parseSourceCleanupJournal(await journal.read());signal.throwIfAborted();if(!await journal.compareAndSwap(old.revision,{revision:increment(old.revision),rows:old.rows.map(row=>row.operationId===operationId?{...row,...change}:row)}))throw new ControlsError('concurrent-update','cleanup acknowledgement changed')}
-          let suppressionStarted=planned.derivedDone,acknowledgedSuppressionRows=planned.derivedDone?planned.historyIds.length:0
+          const save=async(change:{derivedDone?:true;derivedCount?:number;result?:HostJson})=>{const old=parseSourceCleanupJournal(await journal.read());signal.throwIfAborted();if(!await journal.compareAndSwap(old.revision,{revision:increment(old.revision),rows:old.rows.map(row=>row.operationId===operationId?{...row,...change}:row)}))throw new ControlsError('concurrent-update','cleanup acknowledgement changed')}
+          let derivedComplete=planned.derivedDone,batchUncertain=false,acknowledgedSuppressionRows=planned.derivedCount??0
+          const derivedEvidence=()=>{
+            const derivedPurgedRows=batchUncertain||(!planned.tracksDerived&&planned.historyIds.length>0)?null:acknowledgedSuppressionRows
+            return {derivedPurgedRows,acknowledgedSuppressionRows,derivedHistoryDeleted:deletionEvidence(derivedPurgedRows,acknowledgedSuppressionRows),
+              derivedOutcome:derivedComplete?'completed':(batchUncertain||acknowledgedSuppressionRows>0)?'partially-applied-or-uncertain':'not-started'}
+          }
           try{
             if(!planned.derivedDone){
               for(let offset=0;offset<planned.historyIds.length;offset+=100){
-                signal.throwIfAborted();suppressionStarted=true
-                await history.apply({action:'purge',historyIds:planned.historyIds.slice(offset,offset+100),archivedOnly:false},{kind:'authored',domain:'source-cleanup',author:parseHostJson(caller),recordedAt:null,coverage:'recorded-history'},signal)
-                acknowledgedSuppressionRows+=planned.historyIds.slice(offset,offset+100).length
-                signal.throwIfAborted()
+                signal.throwIfAborted();batchUncertain=true
+                acknowledgedSuppressionRows+=await history.suppressCleanupBatch(fingerprint+':'+offset,planned.historyIds.slice(offset,offset+100),
+                  {kind:'authored',domain:'source-cleanup',author:parseHostJson(caller),recordedAt:null,coverage:'recorded-history'},signal)
+                batchUncertain=false
               }
-              await save({derivedDone:true})
+              derivedComplete=true
+              signal.throwIfAborted()
+              await save({derivedDone:true,derivedCount:acknowledgedSuppressionRows})
             }
             signal.throwIfAborted()
-          }catch(error){return {operationId,phase:'partial',domain:r.domain,derivedHistoryDeleted:acknowledgedSuppressionRows>0?true:suppressionStarted?null:false,derivedOutcome:suppressionStarted?'partially-applied-or-uncertain':'not-started',acknowledgedSuppressionRows,sourceRecordsDeleted:false,sourceOutcome:'not-started',nativeConversationDeleted:false,error:String(error)}}
+          }catch(error){return {operationId,phase:'partial',domain:r.domain,...derivedEvidence(),sourceRecordsDeleted:false,sourceRemovedVersions:0,sourceOutcome:'not-started',nativeConversationDeleted:false,error:String(error)}}
           let result:unknown,sourceStarted=false,sourceDeletionStarted=false,checkpointAppliedRevision:number|null=null
           try{
             signal.throwIfAborted()
@@ -2325,9 +2359,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
             else if(r.action==='compact-source'){sourceStarted=true;result=await windowsProgram.compactHistory(caller.principalId,sessionId,sourceInput as WindowCompactRequest,signal)}
             else{sourceStarted=true;const checkpoint=await windowsProgram.compactHistory(caller.principalId,sessionId,{operationId:'source-checkpoint:'+operationId,expectedRevision},signal);checkpointAppliedRevision=checkpoint.appliedRevision;signal.throwIfAborted();sourceDeletionStarted=true;result=await windowsProgram.purgeHistory(caller.principalId,sessionId,{...sourceInput,expectedRevision:checkpoint.appliedRevision} as WindowPurgeRequest,signal)}
           }
-          catch(error){return {operationId,phase:'partial',derivedHistoryDeleted:true,sourceRecordsDeleted:sourceDeletionStarted?null:false,sourceOutcome:checkpointAppliedRevision!==null&&!sourceDeletionStarted?'checkpoint-committed-purge-not-started':sourceStarted?'failed-or-uncertain':'not-started',...(checkpointAppliedRevision===null?{}:{checkpointAppliedRevision}),nativeConversationDeleted:false,error:String(error)}}
+          catch(error){return {operationId,phase:'partial',domain:r.domain,...derivedEvidence(),sourceRecordsDeleted:sourceDeletionStarted?null:false,sourceRemovedVersions:sourceDeletionStarted?null:0,sourceOutcome:checkpointAppliedRevision!==null&&!sourceDeletionStarted?'checkpoint-committed-purge-not-started':sourceStarted?'failed-or-uncertain':'not-started',...(checkpointAppliedRevision===null?{}:{checkpointAppliedRevision}),nativeConversationDeleted:false,error:String(error)}}
           const {snapshot:_snapshot,...acknowledgement}=record(result,'source result')
-          const receipt=parseHostJson({...acknowledgement,domain:r.domain,scope:'selected-source-history-only',sourceRecordsDeleted:r.action==='purge-source',derivedHistoryDeleted:true,nativeConversationDeleted:false})
+          const sourceRemovedVersions=sourceCleanupCount(r.action,r.domain,acknowledgement)
+          const receipt=parseHostJson({...acknowledgement,operationId,domain:r.domain,scope:'selected-source-history-only',...derivedEvidence(),
+            sourceOutcome:'completed',sourceRemovedVersions,sourceRecordsDeleted:deletionEvidence(sourceRemovedVersions),nativeConversationDeleted:false})
           try{await save({result:receipt})}catch(error){return {...record(receipt,'cleanup receipt'),receiptRecording:'failed-or-uncertain',error:String(error)}}
           return receipt
         }

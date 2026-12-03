@@ -25,8 +25,29 @@ test('suppression page failure reports known committed rows and preserves a resu
  const request={action:'purge-source',domain:'records',request:{operationId:'paged-clear',expectedRevision:before.records.revision,throughRevision:before.records.revision,targets:[{kind:'ticket',workflowId:'flow',localTicketId:'A'}]}}
  const result=await f.runtime.historyAction(caller('root'),'root',request,signal())
  assert.equal(result.phase,'partial');assert.equal(result.sourceOutcome,'not-started');assert.equal(result.sourceRecordsDeleted,false);assert.equal(result.acknowledgedSuppressionRows,100)
+ assert.equal(result.derivedPurgedRows,null);assert.equal(result.derivedHistoryDeleted,true);assert.equal(result.sourceRemovedVersions,0)
  assert.equal((await f.instrumentStorage.read(before.instance.instrumentInstanceId)).revision,before.records.revision)
  const done=await f.runtime.historyAction(caller('root'),'root',request,signal());assert.equal(done.sourceRecordsDeleted,true)
+ assert.equal(done.sourceRemovedVersions,103);assert.equal(done.derivedPurgedRows,103);assert.equal(done.acknowledgedSuppressionRows,103)
+})
+
+test('lost derived CAS acknowledgement is unknown until the same plan reads its durable batch evidence',async t=>{
+ const f=await ready(t),before=await f.read()
+ const store=[...f.units].find(([key])=>key.startsWith('history_'))[1]
+ const swap=store.compareAndSwap.bind(store);let issued=0
+ store.compareAndSwap=async(rev,next)=>{
+  if(next.actions.at(-1)?.action.action!=='purge')return swap(rev,next)
+  issued++;const committed=await swap(rev,next);assert.equal(committed,true);throw new Error('synthetic lost derived acknowledgement')
+ }
+ const request={action:'purge-source',domain:'records',request:{operationId:'lost-derived-ack',expectedRevision:before.records.revision,throughRevision:before.records.revision,targets:[{kind:'ticket',workflowId:'flow',localTicketId:'A'}]}}
+ const invoke=()=>f.runtime.historyAction(caller('root'),'root',request,signal())
+ const partial=await invoke()
+ assert.equal(partial.phase,'partial');assert.equal(partial.derivedPurgedRows,null);assert.equal(partial.derivedHistoryDeleted,null)
+ assert.equal(partial.acknowledgedSuppressionRows,0);assert.equal(partial.sourceRemovedVersions,0)
+ store.compareAndSwap=swap;await f.reopen()
+ const completed=await invoke()
+ assert.equal(completed.derivedPurgedRows,1);assert.equal(completed.sourceRemovedVersions,1);assert.equal(issued,1)
+ assert.deepEqual(await invoke(),{...completed,replayed:true})
 })
 
 test('lossless source checkpoint acknowledgements never copy private history bodies into a side journal',async t=>{
@@ -97,6 +118,7 @@ test('a genuinely committed source CAS with a lost acknowledgment reports unknow
  const result=await f.runtime.historyAction(caller('root'),'root',{action:'purge-source',domain:'records',request:{operationId:'committed-lost-ack',expectedRevision:before.records.revision,throughRevision:before.records.revision,targets:[{kind:'ticket',workflowId:'flow',localTicketId:'A'}]}},signal())
  assert.equal(result.phase,'partial');assert.equal(result.sourceOutcome,'failed-or-uncertain')
  assert.equal(result.sourceRecordsDeleted,null,'an unacknowledged invocation is not proof that source deletion failed')
+ assert.equal(result.sourceRemovedVersions,null);assert.equal(result.derivedPurgedRows,1)
  assert.equal(result.derivedHistoryDeleted,true);assert.equal(sourceCAS,1)
  const durable=await f.instrumentStorage.read(before.instance.instrumentInstanceId)
  assert.equal(durable.revision,before.records.revision+1)
