@@ -11,6 +11,7 @@ import type { InstrumentInstance } from './controls/state.js'
 import type { HostCaller } from './controls/remote-contract.js'
 import { historyReferenceCoverage } from './controls/history.js'
 import type { HistoryRow } from './controls/history.js'
+import { parseRecordReadQuery } from './model-tool-contract.js'
 
 const controlsMessages: Record<ControlsErrorCode, string> = {
   'invalid-input': 'Invalid request; check the documented tool input.',
@@ -146,20 +147,12 @@ function previewFields(fields: Readonly<Record<string, unknown>>, byteLimit=256)
   }
   return {...exact,...(Object.keys(previews).length?{previews}:{})}
 }
-function parseQuery(value: unknown, kinds: readonly string[], allowTarget=false) {
-  const q=value===undefined?{}:record(value,'model current query',['kind','workflowId','recordId','limit','cursor',...(allowTarget?['target']:[])])
+const queryFields=['kind','workflowId','recordId','limit','cursor'] as const
+const queryStringFields=['workflowId','recordId','cursor'] as const
+function parseQuery(value: unknown, kinds: readonly string[]) {
+  const q=value===undefined?{}:record(value,'model current query',queryFields)
   if(q.kind!==undefined&&(typeof q.kind!=='string'||!kinds.includes(q.kind)))throw new ControlsError('invalid-input','query kind must be one of: '+kinds.join(', '))
-  for(const field of ['workflowId','recordId','cursor'])if(q[field]!==undefined&&typeof q[field]!=='string')throw new ControlsError('invalid-input',field+' must be a string')
-  if(q.target!==undefined){
-    if(q.workflowId!==undefined||q.recordId!==undefined)throw new ControlsError('invalid-input','target cannot be combined with workflowId or recordId')
-    const local=({workflow:null,ticket:'localTicketId','task-reference':'localTicketId','window-ticket':'localTicketId','pending-release':'localTicketId',decision:'decisionId','status-count':'axisKey'} as Record<string,string|null>)[String(q.kind)]
-    if(local===undefined)throw new ControlsError('invalid-input','target requires a supported current record kind')
-    const target=record(q.target,'query target',['workflowId',...(local===null?[]:[local])])
-    for(const key of ['workflowId',...(local===null?[]:[local])])if(typeof target[key]!=='string'||!target[key]||String(target[key]).includes('\0'))throw new ControlsError('invalid-input','target.'+key+' must be a nonempty string without NUL')
-    q.workflowId=target.workflowId
-    q.recordId=local===null?target.workflowId:JSON.stringify([target.workflowId,target[local]])
-    delete q.target
-  }
+  for(const field of queryStringFields)if(q[field]!==undefined&&typeof q[field]!=='string')throw new ControlsError('invalid-input',field+' must be a string')
   const limit=q.limit??20
   if(!Number.isSafeInteger(limit)||Number(limit)<1||Number(limit)>100)throw new ControlsError('invalid-input','limit must be between 1 and 100')
   return {...q,limit:Number(limit)} as {kind?:string;workflowId?:string;recordId?:string;limit:number;cursor?:string}
@@ -216,8 +209,14 @@ export function createModelTools(runtime: RuntimeFacade) {
     }})
   }
   const current=async(caller:HostCaller,rawQuery:unknown,signal:AbortSignal)=>{
-    requireReads();const view=await runtime.readModelCurrent!(caller,caller.sessionId!,signal),kinds=Object.keys(view.collections),q=parseQuery(rawQuery,kinds,true)
-    if(rawQuery!==undefined){if(!q.kind)throw new ControlsError('invalid-input','query.kind is required');return page(view,view.collections[q.kind]!,q,'mattpocock_record',q.kind,{revisions:view.revisions,localCoverage:view.collections[q.kind]!.coverage==='current'?'local-current':view.collections[q.kind]!.coverage,...(q.kind==='task-reference'?{sourceObservation:'authored-unverified'}:{})})}
+    signal.throwIfAborted()
+    const q=parseRecordReadQuery(rawQuery)
+    requireReads();const view=await runtime.readModelCurrent!(caller,caller.sessionId!,signal,q?.kind)
+    if(q!==undefined){
+      const selected=view.collections[q.kind]
+      if(selected===undefined)throw new ModelOutputError('unavailable','Selected collection is unavailable in current authorized coverage')
+      return page(view,selected,q,'mattpocock_record',q.kind,{revisions:view.revisions,localCoverage:selected.coverage==='current'?'local-current':selected.coverage,...(q.kind==='task-reference'?{sourceObservation:'authored-unverified'}:{})})
+    }
     const collections=Object.fromEntries(Object.entries(view.collections).map(([kind,collection])=>{const shown=['native-stop','health','capability','pending-release','worktree-binding','worktree-observation'].includes(kind)?collection.rows.slice(0,2).map(row=>({recordId:row.recordId,...previewFields(row.preview,128)})):[];return [kind,{rows:shown,shown:shown.length,total:collection.coverage==='current'?collection.rows.length:null,more:collection.coverage==='current'&&collection.rows.length>shown.length,coverage:collection.coverage,...previewFields({reason:collection.reason??null}),...(kind==='health'?{counts:Object.fromEntries(['unknown','restricted','unsupported','pending'].map(status=>[status,collection.rows.filter(row=>row.preview.status===status).length]))}:{}),query:collection.coverage==='current'?{tool:'mattpocock_record',action:'read',query:{kind,limit:20}}:null}]}))
     const policy=object(view.policy)
     const effective=modelSource('policy',['effective',view.instance.controlWorkspaceId],view.revisions.configuration??0,view.policy)

@@ -1,11 +1,109 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mountedFixture, caller, operator, policy, signal, workflow, ticket, actualAgent } from './fixtures/runtime-host.mjs'
+import { mountedFixture, fixture, caller, operator, policy, signal, workflow, ticket, actualAgent, deferred } from './fixtures/runtime-host.mjs'
 
-// Recovery is observed only through the real mounted SDK tool pipeline's typed value
+// Recovery uses the authorized Runtime source-read seams or the SDK tool pipeline's typed value
 // and rendered content. No preStep/model-step assembly is invoked and no automatic
 // additionalContexts are consumed. Production postExecute hooks remain enabled.
 // Native Agents/catalog entries below are controlled public fixtures, not live models.
+
+function observeRecordSources(f, failures = new Set()) {
+  const calls = [], watched = new WeakSet()
+  const watch = (storage, name) => {
+    if (watched.has(storage)) return storage
+    watched.add(storage)
+    const read = storage.read.bind(storage)
+    storage.read = async (...args) => {
+      calls.push(name)
+      if (failures.has(name)) throw new Error('synthetic backend diagnostic')
+      return read(...args)
+    }
+    return storage
+  }
+  watch(f.instrumentStorage, 'records')
+  watch(f.windowStorage, 'windows')
+  watch(f.resourceStorage, 'resources')
+  for (const [name, store] of f.units) watch(store, name.split(/_[a-f0-9]{32,}$/)[0])
+  const open = f.ports.openUnitStorage.bind(f.ports)
+  f.ports.openUnitStorage = async (name, parse) => watch(await open(name, parse), name.split(/_[a-f0-9]{32,}$/)[0])
+  const native = f.ports.nativeSubagentActivity.bind(f.ports)
+  f.ports.nativeSubagentActivity = async (...args) => { calls.push('native-count'); return native(...args) }
+  return calls
+}
+
+test('record workflow page reads only its source, not unrelated window and coordinator ledgers', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  await f.apply('put-workflow', { value: workflow })
+  const { createModelTools } = await import('../src/model-tools.ts')
+  const model = createModelTools(f.runtime), calls = observeRecordSources(f)
+  const page = await model.current(caller('root'), { kind: 'workflow' }, signal())
+  assert.equal(page.coverage, 'current')
+  assert.deepEqual(page.rows.map(row => row.workflowId), ['flow'])
+  assert.equal(page.revisions.business, 1)
+  assert.equal(calls.filter(name => name === 'records').length, 1)
+  assert.deepEqual(calls.filter(name => ['windows', 'native-count', 'worktrees', 'worktree_observations', 'resources'].includes(name)), [], 'a workflow page must not consult any of these unrelated domains')
+})
+
+test('fixed invalid record query shapes do not trigger business reads', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  await f.runtime.readModelIdentity(caller('root'), 'root', signal())
+  const { createModelTools } = await import('../src/model-tools.ts')
+  const model = createModelTools(f.runtime), calls = observeRecordSources(f)
+  for (const query of [null, {}, { kind: 'policy.detail' }, { kind: 'window-summary' }, { kind: 'workflow', limit: 0 }, { kind: 'workflow', cursor: [] }, { kind: 'ticket', target: { workflowId: 'flow' } }]) {
+    await assert.rejects(model.current(caller('root'), query, signal()), error => error.code === 'invalid-input')
+  }
+  assert.deepEqual(calls, [], 'fixed protocol errors must not construct a business projection')
+})
+
+test('a queued selected read sees assignment revocation, and cancelled reads publish nothing', { timeout: 10000 }, async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  await f.apply('put-workflow', { value: workflow })
+  await f.apply('put-ticket', { localTicketId: 'T1', value: ticket() })
+  await f.assign('old-child', 'flow', ['T1'])
+  const child = caller('old-child')
+  const { createModelTools } = await import('../src/model-tools.ts')
+  const model = createModelTools(f.runtime), query = { kind: 'ticket' }
+  assert.equal((await model.current(child, query, signal())).rows[0].localTicketId, 'T1')
+
+  const store = f.units.get('runtime_bindings'), compareAndSwap = store.compareAndSwap.bind(store)
+  const writing = deferred(), release = deferred()
+  store.compareAndSwap = async (...args) => { writing.resolve(); await release.promise; return compareAndSwap(...args) }
+  const revoke = f.assign('old-child', null)
+  await Promise.race([writing.promise, revoke])
+  const reads = observeRecordSources(f)
+  const control = new AbortController(), reason = new Error('synthetic caller cancellation')
+  const cancelled = model.current(child, query, control.signal)
+  const visible = model.current(child, query, signal())
+  try {
+    control.abort(reason)
+    await assert.rejects(cancelled, error => error === reason)
+    assert.equal(reads.includes('records'), false, 'neither selected read consults business sources before revocation settles')
+  } finally { release.resolve() }
+  await revoke
+  const after = await visible
+  assert.equal(after.scope.kind, 'assigned')
+  assert.equal(after.scope.ticketCount, 0)
+  assert.deepEqual(after.rows, [])
+  assert.equal(after.total, 0)
+})
+
+test('a native-stop page keeps witnessed outcomes when worktree enrichment is unavailable', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  await f.runtime.readModelIdentity(caller('root'), 'root', signal())
+  const { createModelTools } = await import('../src/model-tools.ts')
+  const model = createModelTools(f.runtime)
+  const calls = observeRecordSources(f, new Set(['worktree_observations']))
+  f.stop({ itemId: 'stop-1', sessionId: 'worker', turn: 1, outcome: 'error', observed: 'subagent/end: error', cancelCause: null, diagnostic: null, evidence: null })
+  const page = await model.current(caller('root'), { kind: 'native-stop' }, signal())
+  assert.equal(page.coverage, 'unknown')
+  assert.equal(page.reason, 'worktree-observation-source-unavailable')
+  assert.equal(page.total, null)
+  assert.equal(page.nextCursor, null)
+  assert.equal(page.rows[0].outcome, 'error')
+  assert.equal(page.rows[0].createdWorktrees, undefined, 'unreadable tree enrichment must not claim none')
+  assert.doesNotMatch(JSON.stringify(page), /synthetic backend diagnostic/)
+  assert.deepEqual(calls.filter(name => !name.startsWith('runtime_')), ['native-count', 'windows', 'worktree_observations'])
+})
 
 async function modelRead(f, query, agent = f.root) {
   const result = await f.execute('mattpocock_record', { request: { action: 'read', ...(query ? { query } : {}) } }, agent)
@@ -16,6 +114,76 @@ async function modelRead(f, query, agent = f.root) {
   assert(Buffer.byteLength(rendered) <= 65536)
   return result.value
 }
+
+test('mounted selected pages keep their CAS revisions and separate FIFO, projection, and dispatch', { timeout: 10000 }, async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  for (let index = 0; index < 6; ++index) {
+    await f.runtime.applyInstrument(caller('root'), 'root', { action: 'put-workflow', operationId: 'seed-' + index, expectedRevision: index, workflowId: 'flow-' + index, value: workflow }, signal())
+  }
+  const unrelated = await modelRead(f, { kind: 'capability' })
+  assert.equal(unrelated.revisions.business, null, 'do not claim an unread revision is current')
+
+  const measure = async query => {
+    const queued = deferred(), release = deferred()
+    const original = f.runtime.readModelCurrent.bind(f.runtime)
+    const ports = f.mounted.ports
+    const recordsRead = ports.instrumentStorage.read.bind(ports.instrumentStorage)
+    const windowsRead = ports.windowStorage.read.bind(ports.windowStorage)
+    let enqueuedAt, releasedAt, projectedAt, settledAt, records = 0, windows = 0
+    ports.instrumentStorage.read = (...args) => { records++; return recordsRead(...args) }
+    ports.windowStorage.read = (...args) => { windows++; return windowsRead(...args) }
+    f.runtime.readModelCurrent = async (...args) => {
+      const held = deferred()
+      const holder = f.runtime.serializePolicyPermission(async () => {
+        held.resolve()
+        await release.promise
+        releasedAt = performance.now()
+      })
+      await held.promise
+      enqueuedAt = performance.now()
+      const pending = original(...args)
+      queued.resolve()
+      const view = await pending
+      projectedAt = performance.now()
+      await holder
+      return view
+    }
+    try {
+      const pending = modelRead(f, query).finally(() => { settledAt = performance.now() })
+      try {
+        await Promise.race([queued.promise, pending])
+        assert.equal(settledAt, undefined)
+        assert.equal(records + windows, 0, 'business sources are not consulted before their FIFO turn')
+      } finally { release.resolve() }
+      const result = await pending
+      assert(enqueuedAt <= releasedAt && releasedAt <= projectedAt && projectedAt <= settledAt)
+      return { result, counts: { records, windows }, times: { queueMs: releasedAt - enqueuedAt, projectionMs: projectedAt - releasedAt, dispatchTailMs: settledAt - projectedAt } }
+    } finally {
+      f.runtime.readModelCurrent = original
+      ports.instrumentStorage.read = recordsRead
+      ports.windowStorage.read = windowsRead
+    }
+  }
+  const overview = await measure(undefined)
+  assert.equal(overview.result.revisions.business, 6, 'overview still carries the actual business revision')
+  assert.deepEqual(overview.counts, { records: 1, windows: 1 })
+  const selected = await measure({ kind: 'workflow', limit: 2 })
+  assert.deepEqual(selected.counts, { records: 1, windows: 0 })
+  const page = selected.result
+  assert.equal(page.shown, 2)
+  assert.equal(page.total, 6)
+  assert.equal(page.revisions.business, 6)
+  assert.equal(page.revisions.viewer, 0)
+  assert.equal(page.revisions.windows, null)
+  t.diagnostic(JSON.stringify({ overview: { ...overview.times, reads: overview.counts }, selected: { ...selected.times, reads: selected.counts } }))
+  const continuation = await f.execute(page.next.tool, { request: page.next.request })
+  assert.equal(continuation.error, undefined)
+  assert(continuation.value.rows.every(row => !page.rows.some(prior => prior.recordId === row.recordId)))
+  const write = await f.execute('mattpocock_record', { request: { action: 'apply', command: { action: 'put-workflow', operationId: 'from-page-cas', expectedRevision: page.revisions.business, workflowId: 'next-flow', value: workflow } } })
+  assert.equal(write.error, undefined)
+  assert.equal(write.value.businessRevision, 7)
+})
 
 test('record model read alone recovers current window knowledge without preStep or consumed injection', async t => {
   const f = await mountedFixture(t, { futureNativeActivityKnown: true })

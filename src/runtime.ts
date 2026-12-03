@@ -16,6 +16,8 @@ import type { OwnerDecisionPolicyState, OwnerDecisionPolicySnapshot, OwnerDecisi
 import type { InstrumentAuthority, InstrumentScope, InstrumentCurrentSnapshot } from './controls/instruments.js'
 import { modelBackendDiagnostic, modelDiagnosticCode, modelObservationDiagnostic, modelSource, sourceKey, sourceVersion } from './model-tools.js'
 import type { ModelIdentity, ModelSource, ModelRow, ModelCollection, ModelCurrent } from './model-tools.js'
+import { isRecordQueryKind, RecordRequestError } from './model-tool-contract.js'
+import type { RecordQueryKind } from './model-tool-contract.js'
 import { SessionWindows, parseWindowDocument } from './controls/windows.js'
 import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest } from './controls/windows.js'
 import { InstrumentConsumption } from './controls/consumption.js'
@@ -964,13 +966,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const current=(await modelIdentity(caller,sessionId,signal)).identity
     if(canonical(current)!==canonical(expected))throw new ControlsError('revision-conflict','model identity or authorization changed')
   }
-  const recordSources=(records:InstrumentCurrentSnapshot,ownerDecisionPolicy:OwnerDecisionPolicyPublic):ModelRow[]=>[
-    ...records.workflows.map(row=>({...modelSource('records',['workflow',row.workflowId],row.revision,row),recordId:row.workflowId,workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,revision:row.revision,title:row.value.title}})),
-    ...records.taskReferences.map(row=>({...modelSource('records',['task-reference',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{kind:'task-reference',workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,label:row.value.label,source:row.value.source,locator:row.value.locator,sourceObservation:'authored-unverified'}})),
-    ...records.tickets.map(row=>({...modelSource('records',['ticket',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,title:row.value.title,statuses:row.value.statuses}})),
-    ...records.decisions.map(row=>({...modelSource('records',['decision',row.workflowId,row.decisionId],sourceVersion([row.revision,records.viewerRevision,ownerDecisionPolicy]),row),recordId:JSON.stringify([row.workflowId,row.decisionId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,decisionId:row.decisionId,revision:row.revision,question:row.value.question,status:row.value.status,pending:row.value.pending,awaitingImplementation:row.value.awaitingImplementation,view:row.view,recommendationSupport:row.recommendationSupport,policyBinding:row.policyBinding,policySelection:row.policySelection}})),
-    ...records.summary.statusCounts.map(value=>({...modelSource('records',['status-count',value.workflowId,value.axisKey],records.revision,value),recordId:JSON.stringify([value.workflowId,value.axisKey]),workflowId:value.workflowId,durable:true,preview:{...value}})),
-  ]
+  const recordKinds=['workflow','ticket','task-reference','decision','status-count'] as const
+  const recordSources=(records:InstrumentCurrentSnapshot,ownerDecisionPolicy:OwnerDecisionPolicyPublic|undefined,kind?:typeof recordKinds[number]):ModelRow[]=>{
+    const sources={
+      workflow:()=>records.workflows.map(row=>({...modelSource('records',['workflow',row.workflowId],row.revision,row),recordId:row.workflowId,workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,revision:row.revision,title:row.value.title}})),
+      ticket:()=>records.tickets.map(row=>({...modelSource('records',['ticket',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,title:row.value.title,statuses:row.value.statuses}})),
+      'task-reference':()=>records.taskReferences.map(row=>({...modelSource('records',['task-reference',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{kind:'task-reference',workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,label:row.value.label,source:row.value.source,locator:row.value.locator,sourceObservation:'authored-unverified'}})),
+      decision:()=>records.decisions.map(row=>({...modelSource('records',['decision',row.workflowId,row.decisionId],sourceVersion([row.revision,records.viewerRevision,ownerDecisionPolicy]),row),recordId:JSON.stringify([row.workflowId,row.decisionId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,decisionId:row.decisionId,revision:row.revision,question:row.value.question,status:row.value.status,pending:row.value.pending,awaitingImplementation:row.value.awaitingImplementation,view:row.view,recommendationSupport:row.recommendationSupport,policyBinding:row.policyBinding,policySelection:row.policySelection}})),
+      'status-count':()=>records.summary.statusCounts.map(value=>({...modelSource('records',['status-count',value.workflowId,value.axisKey],records.revision,value),recordId:JSON.stringify([value.workflowId,value.axisKey]),workflowId:value.workflowId,durable:true,preview:{...value}})),
+    }
+    return kind===undefined?recordKinds.flatMap<ModelRow>(key=>sources[key]()):sources[kind]()
+  }
   const bindingSource=(row:WorktreeBindingCurrentRow):ModelRow=>{
     const last=row.latest
     const value={bindingId:row.bindingId,revision:row.revision,value:row.value,source:last.source,author:last.author,recordedAt:last.recordedAt}
@@ -981,64 +987,115 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const value={observationId:row.observationId,revision:row.revision,value:row.value,source:observed.source,author:observed.author,recordedAt:observed.recordedAt,provenance:{source:last.source,author:last.author,recordedAt:last.recordedAt}}
     return {...modelSource('observation',[row.observationId],row.revision,value),recordId:row.observationId,durable:true,preview:{observationId:row.observationId,revision:row.revision,source:observed.source,creatorSessionId:row.value.creatorSessionId,path:row.value.path,branch:row.value.branch,businessState:row.value.business.state,businessSource:'authored',checkState:row.value.check.state}}
   }
-  const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<ModelCurrent>=>modelReadOrder(signal,async()=>{
+  const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal,selectedKind?:RecordQueryKind):Promise<ModelCurrent>=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal)
-    const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
+    const overview=selectedKind===undefined, withHealth=overview||selectedKind==='health'
+    const wants=(kind:RecordQueryKind)=>withHealth||selectedKind===kind
+    const coordinator=who.scope.kind==='coordinator'
+    const ownerDecisionPolicy=wants('decision')?await readOwnerPolicy(view,signal):undefined
     const collections:Record<string,ModelCollection>={}
     const health:{scope:string;status:string;reason:string|null}[]=[]
-    const add=(kind:string,rows:readonly ModelRow[],version:unknown,coverage:ModelCollection['coverage']='current',reason?:string)=>{
+    const add=(kind:RecordQueryKind,rows:readonly ModelRow[],version:unknown,coverage:ModelCollection['coverage']='current',reason?:string)=>{
       collections[kind]={rows,version:sourceVersion(version),coverage,...(reason===undefined?{}:{reason})}
     }
+    // Retain witnessed rows when a secondary source is down, but do not promise a
+    // complete cut (or issue a reusable cursor over missing enrichment).
+    const addEnriched=(kind:RecordQueryKind,rows:readonly ModelRow[],version:unknown,missing?:string)=>{
+      if(missing===undefined||withHealth)add(kind,rows,version)
+      else add(kind,rows,[version,missing],'unknown',missing)
+    }
     let records:InstrumentCurrentSnapshot|null=null,windowView:RuntimeSnapshot['windows']=null
-    try{records=await instruments.readCurrent(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
-    const rows=records===null?[]:recordSources(records,ownerDecisionPolicy)
-    for(const kind of ['workflow','ticket','task-reference','decision'])add(kind,rows.filter(row=>kind==='workflow'?row.preview.axisKey===undefined&&!(row.preview.localTicketId||row.preview.decisionId):kind==='task-reference'?row.preview.kind==='task-reference':kind==='ticket'?row.preview.localTicketId!==undefined&&row.preview.kind!=='task-reference':row.preview.decisionId!==undefined),records===null?null:[records.revision,records.viewerRevision,...(kind==='decision'?[ownerDecisionPolicy]:[])],records===null?'unknown':'current')
-    add('status-count',rows.filter(row=>row.preview.axisKey!==undefined),records?.revision??null,records===null?'unknown':'current')
-    try{windowView=await windows.read(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
-    add('window-ticket',windowView?.tickets.map(row=>({...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowView!.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
-    add('window-execution',windowView?.executions.map(row=>({...modelSource('windows',['execution',row.executionId],windowView!.revision,row),recordId:row.executionId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
-    const runtime=await load();signal.throwIfAborted()
-    const coordinator=who.scope.kind==='coordinator'
-    for(const kind of ['worktree-binding','worktree-observation','resource','native-execution'])if(!coordinator){add(kind,[],null,'restricted');health.push({scope:kind,status:'restricted',reason:'coordinator registry is not assigned-child task data'})}
+    if(recordKinds.some(wants)||wants('pending-release')){
+      try{records=await instruments.readCurrent(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
+      for(const kind of recordKinds)if(wants(kind)){
+        const version=kind==='status-count'?records?.revision??null:records===null?null:[records.revision,records.viewerRevision,...(kind==='decision'?[ownerDecisionPolicy]:[])]
+        add(kind,records===null?[]:recordSources(records,ownerDecisionPolicy,kind),version,records===null?'unknown':'current')
+      }
+    }
+    if(wants('window-ticket')||wants('window-execution')||wants('pending-release')||(wants('native-stop')&&coordinator)){
+      try{windowView=await windows.read(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
+    }
+    if(wants('window-ticket'))add('window-ticket',windowView?.tickets.map(row=>({...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowView!.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
+    if(wants('window-execution'))add('window-execution',windowView?.executions.map(row=>({...modelSource('windows',['execution',row.executionId],windowView!.revision,row),recordId:row.executionId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
+    // Scope always rechecks runtime authority. Only use the ledger as a data source
+    // when the selected projection needs its contents as well.
+    const runtime=withHealth||(coordinator&&(wants('worktree-observation')||wants('native-execution')||(wants('native-stop')&&windowView!==null)))?await load(signal):undefined
+    signal.throwIfAborted()
+    for(const kind of ['worktree-binding','worktree-observation','resource','native-execution'] as const)if(!coordinator&&wants(kind)){
+      add(kind,[],null,'restricted');health.push({scope:kind,status:'restricted',reason:'coordinator registry is not assigned-child task data'})
+    }
     let bindingRows:readonly WorktreeBindingCurrentRow[]=[],observationRows:readonly WorktreeObservationCurrentRow[]=[]
-    if(coordinator){
-      // Live cleanup observations fence page cuts, never the durable binding body's version.
-      try{signal.throwIfAborted();const registryModule=await openWorktrees(view);signal.throwIfAborted();const registry=await registryModule.readCurrent(view.instance);signal.throwIfAborted();bindingRows=registry.rows;const projected=bindingRows.map(bindingSource);add('worktree-binding',projected,[registry.revision,projected.map(row=>[row.key,row.preview.cleanupDue])])}catch(error){signal.throwIfAborted();add('worktree-binding',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))}
-      try{signal.throwIfAborted();const registryModule=await openObservations(view);signal.throwIfAborted();const registry=await registryModule.readCurrent(view.instance);signal.throwIfAborted();observationRows=registry.rows;add('worktree-observation',observationRows.map(row=>{
-        const source=observationSource(row),agent=ports.liveAgent(row.value.creatorSessionId),assignment=runtime.assignments.find(item=>item.sessionId===row.value.creatorSessionId&&item.instrumentInstanceId===view.instance.instrumentInstanceId),binding=bindingRows.find(item=>item.value.plannedChildSessionId===row.value.creatorSessionId||item.value.actualChildSessionId===row.value.creatorSessionId)
-        return {...source,preview:{...source.preview,creatorActivity:agent===undefined?'gone':(agent as unknown as {status?:string}).status==='running'?'running':'idle',lane:assignment===undefined&&binding===undefined?null:{workflowId:assignment?.workflowId??null,ticketIds:assignment?.ticketIds??binding?.value.ticketIds??[],task:binding?.value.task??null,source:'inferred'},nativeChildren:nativeChildrenForObservation(row.value.creatorSessionId,runtime.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId))}}
-      }),[registry.revision,runtime.revision,bindingRows.map(row=>[row.bindingId,row.revision]),observationRows.map(row=>[row.value.creatorSessionId,(ports.liveAgent(row.value.creatorSessionId) as unknown as {status?:string}|undefined)?.status??'gone'])])}catch(error){signal.throwIfAborted();add('worktree-observation',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))}
+    let bindingMissing:string|undefined,observationMissing:string|undefined
+    if(coordinator&&(wants('worktree-binding')||wants('worktree-observation')||wants('native-execution'))){
+      try{
+        signal.throwIfAborted();const registryModule=await openWorktrees(view);signal.throwIfAborted()
+        const registry=await registryModule.readCurrent(view.instance);signal.throwIfAborted();bindingRows=registry.rows
+        // Live cleanup observations fence page cuts, never the durable binding body's version.
+        if(wants('worktree-binding')){const projected=bindingRows.map(bindingSource);add('worktree-binding',projected,[registry.revision,projected.map(row=>[row.key,row.preview.cleanupDue])])}
+      }catch(error){
+        signal.throwIfAborted();bindingMissing='worktree-binding-source-unavailable'
+        if(wants('worktree-binding'))add('worktree-binding',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))
+      }
+    }
+    if(coordinator&&(wants('worktree-observation')||(wants('native-stop')&&windowView!==null))){
+      try{
+        signal.throwIfAborted();const registryModule=await openObservations(view);signal.throwIfAborted()
+        const registry=await registryModule.readCurrent(view.instance);signal.throwIfAborted();observationRows=registry.rows
+        if(wants('worktree-observation')&&runtime!==undefined)addEnriched('worktree-observation',observationRows.map(row=>{
+          const source=observationSource(row),agent=ports.liveAgent(row.value.creatorSessionId),assignment=runtime.assignments.find(item=>item.sessionId===row.value.creatorSessionId&&item.instrumentInstanceId===view.instance.instrumentInstanceId),binding=bindingRows.find(item=>item.value.plannedChildSessionId===row.value.creatorSessionId||item.value.actualChildSessionId===row.value.creatorSessionId)
+          return {...source,preview:{...source.preview,creatorActivity:agent===undefined?'gone':(agent as unknown as {status?:string}).status==='running'?'running':'idle',lane:assignment===undefined&&binding===undefined?null:{workflowId:assignment?.workflowId??null,ticketIds:assignment?.ticketIds??binding?.value.ticketIds??[],task:binding?.value.task??null,source:'inferred'},nativeChildren:nativeChildrenForObservation(row.value.creatorSessionId,runtime.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId))}}
+        }),[registry.revision,runtime.revision,bindingRows.map(row=>[row.bindingId,row.revision]),observationRows.map(row=>[row.value.creatorSessionId,(ports.liveAgent(row.value.creatorSessionId) as unknown as {status?:string}|undefined)?.status??'gone'])],bindingMissing)
+      }catch(error){
+        signal.throwIfAborted();observationMissing='worktree-observation-source-unavailable'
+        if(wants('worktree-observation'))add('worktree-observation',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))
+      }
+    }
+    if(coordinator&&wants('resource')){
       try{const raw=await ports.resourceStorage.read(),data=raw===undefined?null:memoized(raw,parseResourceDocument);add('resource',data?.resources.filter(row=>row.ownerInstanceId===view.instance.instrumentInstanceId).map(row=>({...modelSource('resource',[row.resourceId],data.revision,row),recordId:row.resourceId,durable:true,preview:{resourceId:row.resourceId,status:row.status,identity:row.identity,business:row.business,ledgerRevision:data.revision,physicalCoverage:'not-checked-current-overview'}}))??[],data?.revision??0)}catch(error){signal.throwIfAborted();add('resource',[],null,'unknown',modelDiagnosticCode(error,'source-unavailable'))}
+    }
+    if(coordinator&&wants('native-execution')&&runtime!==undefined){
       // The durable collection already has one current fact per child; the injection/UI cap is not a model query limit.
       const facts=runtime.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId)
       const nativeRows=facts.map(fact=>{const assignment=runtime.assignments.find(row=>row.sessionId===fact.sessionId),binding=bindingRows.find(row=>row.value.plannedChildSessionId===fact.sessionId||row.value.actualChildSessionId===fact.sessionId),value=projectNativeExecution(fact,assignment,binding?.value,ports.liveAgent(fact.sessionId) as unknown as {readonly status?:string}|undefined);return {...modelSource('native-execution',[fact.sessionId],sourceVersion([runtime.revision,binding?.revision??null,value.activity,fact.recordedAt]),value),recordId:fact.sessionId,durable:false,preview:{...value}}})
-      add('native-execution',nativeRows,nativeRows.map(row=>[row.key,row.sourceVersion]))
+      addEnriched('native-execution',nativeRows,nativeRows.map(row=>[row.key,row.sourceVersion]),bindingMissing)
     }
-    const releases=records===null||windowView===null?[]:pendingReleaseFor(records as unknown as NonNullable<RuntimeSnapshot['records']>,windowView)
-    add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion([records?.revision,windowView?.revision]),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),[records?.revision,windowView?.revision],records===null||windowView===null?'unknown':'current')
-    const stops=windowView===null||!coordinator?[]:(ports.nativeSubagentStops?.(view.instance.ownerSessionId)??[]).map(stop=>{
+    if(wants('pending-release')){
+      const releases=records===null||windowView===null?[]:pendingReleaseFor(records as unknown as NonNullable<RuntimeSnapshot['records']>,windowView)
+      add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion([records?.revision,windowView?.revision]),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),[records?.revision,windowView?.revision],records===null||windowView===null?'unknown':'current')
+    }
+    const stops=!wants('native-stop')||windowView===null||!coordinator||runtime===undefined?[]:(ports.nativeSubagentStops?.(view.instance.ownerSessionId)??[]).map(stop=>{
       const managed=managedExecutions.get(stop.sessionId),binding=runtime.bindings.find(row=>row.sessionId===stop.sessionId&&!row.released),lease=binding===undefined?undefined:windowView!.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
-      return modelNativeStop({...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.localTicketId}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))})
+      const createdWorktrees=observationMissing!==undefined&&!withHealth?{}:{createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))}
+      return modelNativeStop({...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.localTicketId}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},...createdWorktrees})
     })
-    add('native-stop',stops.map((row,index)=>({...modelSource('native-stop',[row.sessionId,index],sourceVersion(row),row),recordId:row.sessionId,durable:false,preview:{...row}})),stops,windowView===null?'unknown':'current')
-    const notificationRows=runtime.notifications.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId),pending=notificationRows.filter(row=>row.state==='pending').length,accepted=notificationRows.filter(row=>row.state==='accepted').length
-    health.push({scope:'notifications',status:pending>0?'pending':accepted>0?'accepted':'current',reason:pending>0||accepted>0?'pending='+pending+', accepted-not-consumed='+accepted:null})
-    for(const [kind,collection]of Object.entries(collections))if(collection.coverage==='unknown')health.push({scope:kind,status:'unknown',reason:collection.reason??'source-unavailable'})
-    for(const stop of stops)health.push({scope:'native-subagent-outcome',status:'unsupported',reason:nativeOutcomeText(stop)})
-    if(windowView)health.push({scope:'native-count',status:windowView.S.countKnown?'current':'unknown',reason:windowView.S.countReason},{scope:'execution-admission',status:windowView.S.countKnown?'current':'unsupported',reason:windowView.S.countReason})
-    const failure=historyFailures.get(view.instance.instrumentInstanceId);if(failure)health.push({scope:'history',status:'unknown',reason:'history-capture-unavailable'})
-    for(const [session,row]of nativeExecutionFailures)if(row.owner===view.instance.instrumentInstanceId||row.owner===null&&cachedSessions.get(session)?.instance.instrumentInstanceId===view.instance.instrumentInstanceId)health.push({scope:'native-executions',status:'unknown',reason:'native-execution-recording-unavailable'})
-    const observationFailure=observationFailures.get(view.instance.instrumentInstanceId)
-    if(observationFailure)health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-recording-unavailable'})
-    else if(coordinator&&observationReplayReadFailures.has(view.instance.instrumentInstanceId))health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-source-unavailable'})
-    const capabilities=Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null}))
-    add('capability',capabilities.map(row=>({...modelSource('capability',[row.key],sourceVersion(row),row),recordId:row.key,durable:false,preview:row})),capabilities)
-    add('health',health.map((row,index)=>({...modelSource('health',[row.scope,index],sourceVersion(row),row),recordId:String(index),durable:false,preview:row})),health)
+    if(wants('native-stop')){
+      const stopRows=stops.map((row,index)=>({...modelSource('native-stop',[row.sessionId,index],sourceVersion(row),row),recordId:row.sessionId,durable:false,preview:{...row}}))
+      if(!coordinator&&!withHealth)add('native-stop',[],null,'restricted')
+      else if(windowView===null)add('native-stop',stopRows,stops,'unknown')
+      else addEnriched('native-stop',stopRows,stops,observationMissing)
+    }
+    if(withHealth&&runtime!==undefined){
+      const notificationRows=runtime.notifications.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId),pending=notificationRows.filter(row=>row.state==='pending').length,accepted=notificationRows.filter(row=>row.state==='accepted').length
+      health.push({scope:'notifications',status:pending>0?'pending':accepted>0?'accepted':'current',reason:pending>0||accepted>0?'pending='+pending+', accepted-not-consumed='+accepted:null})
+      for(const [kind,collection]of Object.entries(collections))if(collection.coverage==='unknown')health.push({scope:kind,status:'unknown',reason:collection.reason??'source-unavailable'})
+      for(const stop of stops)health.push({scope:'native-subagent-outcome',status:'unsupported',reason:nativeOutcomeText(stop)})
+      if(windowView)health.push({scope:'native-count',status:windowView.S.countKnown?'current':'unknown',reason:windowView.S.countReason},{scope:'execution-admission',status:windowView.S.countKnown?'current':'unsupported',reason:windowView.S.countReason})
+      const failure=historyFailures.get(view.instance.instrumentInstanceId);if(failure)health.push({scope:'history',status:'unknown',reason:'history-capture-unavailable'})
+      for(const [session,row]of nativeExecutionFailures)if(row.owner===view.instance.instrumentInstanceId||row.owner===null&&cachedSessions.get(session)?.instance.instrumentInstanceId===view.instance.instrumentInstanceId)health.push({scope:'native-executions',status:'unknown',reason:'native-execution-recording-unavailable'})
+      const observationFailure=observationFailures.get(view.instance.instrumentInstanceId)
+      if(observationFailure)health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-recording-unavailable'})
+      else if(coordinator&&observationReplayReadFailures.has(view.instance.instrumentInstanceId))health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-source-unavailable'})
+    }
+    if(wants('capability')){
+      const capabilities=Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null}))
+      add('capability',capabilities.map(row=>({...modelSource('capability',[row.key],sourceVersion(row),row),recordId:row.key,durable:false,preview:row})),capabilities)
+    }
+    if(withHealth)add('health',health.map((row,index)=>({...modelSource('health',[row.scope,index],sourceVersion(row),row),recordId:String(index),durable:false,preview:row})),health)
     signal.throwIfAborted()
     assertProjectionScope({records,windows:windowView},who.scope)
     await validateModelIdentity(caller,sessionId,who,signal)
-    if(sourceVersion(ownerDecisionPolicy)!==sourceVersion(await readOwnerPolicy((await modelIdentity(caller,sessionId,signal)).view,signal)))throw new ControlsError('revision-conflict','owner policy source changed during model projection')
-    return {...who,ownerDecisionPolicy,policy:view.policy,revisions:{configuration:view.policy.configurationRevision,records:records?.revision??null,business:records?.businessRevision??null,viewer:records?.viewerRevision??null,windows:windowView?.revision??null},records:records===null?null:{capabilities:records.capabilities,localCoverage:'local-current',sourceObservation:'authored-unverified',revision:records.revision,businessRevision:records.businessRevision,viewerRevision:records.viewerRevision,summary:{...records.summary,statusCounts:undefined}},windows:windowView===null?null:{revision:windowView.revision,configurationRevision:windowView.configurationRevision,status:windowView.status,reason:windowView.reason,runtimeKnowledge:windowView.runtimeKnowledge,T:windowView.T,S:windowView.S},nativeCount:windowView?.nativeBaseline??null,collections}
+    if(ownerDecisionPolicy!==undefined&&sourceVersion(ownerDecisionPolicy)!==sourceVersion(await readOwnerPolicy((await modelIdentity(caller,sessionId,signal)).view,signal)))throw new ControlsError('revision-conflict','owner policy source changed during model projection')
+    return {...who,...(overview&&ownerDecisionPolicy!==undefined?{ownerDecisionPolicy}:{}),policy:view.policy,revisions:{configuration:view.policy.configurationRevision,records:records?.revision??null,business:records?.businessRevision??null,viewer:records?.viewerRevision??null,windows:windowView?.revision??null},records:records===null?null:{capabilities:records.capabilities,localCoverage:'local-current',sourceObservation:'authored-unverified',revision:records.revision,businessRevision:records.businessRevision,viewerRevision:records.viewerRevision,summary:{...records.summary,statusCounts:undefined}},windows:windowView===null?null:{revision:windowView.revision,configurationRevision:windowView.configurationRevision,status:windowView.status,reason:windowView.reason,runtimeKnowledge:windowView.runtimeKnowledge,T:windowView.T,S:windowView.S},nativeCount:windowView?.nativeBaseline??null,collections}
   }).catch(error=>{signal.throwIfAborted();throw error})
   const modelReadSource=async(caller:HostCaller,sessionId:string,selector:{domain:string;key:string},signal:AbortSignal)=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal),domain=selector.domain,key=selector.key
@@ -2079,7 +2136,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       })}finally{permit.open=false}
     })},
     async readModelIdentity(caller,sessionId,signal){return modelReadOrder(signal,async()=>(await modelIdentity(caller,id(sessionId,'sessionId'),signal)).identity)},
-    async readModelCurrent(caller,sessionId,signal){return modelCurrent(caller,id(sessionId,'sessionId'),signal)},
+    async readModelCurrent(caller,sessionId,signal,kind){
+      signal.throwIfAborted()
+      if(kind!==undefined&&!isRecordQueryKind(kind))throw new RecordRequestError('query-kind')
+      return modelCurrent(caller,id(sessionId,'sessionId'),signal,kind)
+    },
     async readModelSource(caller,sessionId,selector,signal){return modelReadSource(caller,id(sessionId,'sessionId'),selector,signal)},
     async readOwnerDecisionPolicy(caller,sessionId,signal){return queue.run(async()=>{
       const view=await requireOperator(caller,sessionId,signal),state=await ownerPolicies.read(view.instance)
