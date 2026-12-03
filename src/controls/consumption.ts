@@ -332,6 +332,7 @@ function nativeExecutionFacts(snapshot: ConsumptionSnapshot, important: readonly
 function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tickets: TicketClaimRows) {
   const records = snapshot.records
   const windows = snapshot.windows
+  const windowOverview = { tool: 'mattpocock_record', action: 'read' }
   const taskReferencesAvailable = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
   return {
     sessionId: snapshot.sessionId, instance: snapshot.instance, delegateRegistered: snapshot.delegateRegistered === true,
@@ -354,8 +355,8 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
         row.workflowId, row.decisionId])).map(row => ({ workflowId: row.workflowId, decisionId: row.decisionId, sourceRevision: row.revision, value: row.value,
           recommendationSupport: row.recommendationSupport, policySelection: row.policySelection, source: provenance(row) })), { kind: 'decisions' }) },
     windows: windows === null ? null : { configRevision: windows.configurationRevision,
-      status: windows.status, reason: brief(windows.reason, { kind: 'windows' }), scope: brief(windows.scope, { kind: 'windows' }),
-      runtimeKnowledge: brief(windows.runtimeKnowledge, { kind: 'windows' }), T: windows.T,
+      status: windows.status, reason: brief(windows.reason, windowOverview), scope: brief(windows.scope, windowOverview),
+      runtimeKnowledge: brief(windows.runtimeKnowledge, windowOverview), T: windows.T,
       S: { ...windows.S, byState: Object.fromEntries(Object.entries(windows.S.byState).filter(([state]) => state !== 'released')) },
       tickets: category(sorted(windows.tickets.filter(row => row.held), row => canonical([row.workflowId, row.localTicketId])), { kind: 'ticket-window' }),
       executions: category(sorted(windows.executions.filter(row => row.state !== 'released'), row => canonical([row.executionId, row.generation])), { kind: 'executions' }) },

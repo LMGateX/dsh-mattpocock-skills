@@ -124,6 +124,23 @@ test('downshifted Git details and configuration sources remain recoverable and i
   assert.equal((await feed.readForConsumption(identity)).text, null)
 })
 
+test('truncated window reasons point to an authorized overview, not a window row kind', async () => {
+  const snapshot = fixture(true)
+  const reason = 'synthetic runtime reason '.repeat(32)
+  Object.assign(snapshot.windows, { status: 'reconciling', reason,
+    runtimeKnowledge: { known: false, runtimeId: 'R', reason } })
+  const feed = feedFor(snapshot)
+  const { windows } = parse((await feed.readForConsumption(identity)).text)
+  for (const truncated of [windows.reason, windows.runtimeKnowledge.reason]) {
+    assert.equal(truncated.truncated, true)
+    assert.equal(truncated.originalChars, reason.length)
+    assert.deepEqual(truncated.query, { tool: 'mattpocock_record', action: 'read' })
+  }
+  assert.equal((await feed.readForConsumption(identity)).text, null)
+  snapshot.windows.reason = reason.slice(0, -1) + '!'
+  assert.notEqual((await feed.readForConsumption(identity)).text, null, 'otherwise identical previews must still detect changed reason tails')
+})
+
 const decision = (id, over = {}) => ({ workflowId: 'F', decisionId: id, revision: 3,
   value: { question: 'Qualified input?', status: 'partial', pending: true, awaitingImplementation: true,
     result: { answer: '只授权fixture', source: { kind: 'native', messageId: 'user-message' }, included: ['isolated'], excluded: ['install', 'restart'] }, ...over },
