@@ -1,4 +1,5 @@
-import { ControlsError, record } from './controls/validation.js'
+import type { ParameterSchemaSpec, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
+import { ControlsError, id, record, revision } from './controls/validation.js'
 
 /** Publicly discoverable query vocabulary; it describes shape, not caller access. */
 export const RECORD_QUERY_KINDS = [
@@ -81,11 +82,110 @@ export function parseRecordReadQuery(value: unknown): RecordPageQuery | undefine
   return { kind, limit, ...(workflowId === undefined ? {} : { workflowId }), ...(recordId === undefined ? {} : { recordId }), ...(cursor === undefined ? {} : { cursor }) }
 }
 
-/** Fixed model guidance: no caller, policy state or authorization is captured here.
- * RC3's public ValueSchemaSpec supports object, array and oneOf. We deliberately
- * retain request:json for the existing >=RC1 surface and domain-parser correction
- * semantics; the following action types/examples are not nested schema enforcement.
- */
+const text = { type: 'string' } as const
+const integer = { type: 'integer' } as const
+const bool = { type: 'boolean' } as const
+const nil = { type: 'null' } as const
+const literal = (value: string) => ({ type: 'string', const: value } as const)
+const enumeration = (values: readonly string[]) => ({ type: 'string', enum: values } as const)
+const closed = (properties: ParameterSchemaSpec) => ({ type: 'object', properties, additionalProperties: false } as const)
+const listOf = (items: ValueSchemaSpec) => ({ type: 'array', items } as const)
+const choice = (...oneOf: [ValueSchemaSpec, ValueSchemaSpec, ...ValueSchemaSpec[]]) => ({ oneOf })
+const required = <T extends ValueSchemaSpec>(spec: T) => ({ ...spec, required: true } as const)
+const textOrNull = choice(text, nil)
+
+const source = choice(
+  closed({ kind: required(literal('external')), instance: required(text), project: required(text), taskId: required(text) }),
+  closed({ kind: required(literal('repository')), repositoryAnchor: required(text), relativePath: required(text), anchor: text }),
+  closed({ kind: required(literal('unverified')) }),
+)
+const decisionScope = choice(text, listOf(text))
+const decisionResult = closed({
+  answer: required(text), selectedOptionKey: text,
+  source: closed({ kind: required(text), sessionId: text, messageId: text, text, position: text }),
+  included: decisionScope, excluded: decisionScope,
+})
+const workflowStatus = closed({
+  statusKey: required(text), label: required(text), meaning: textOrNull, summaryPriority: integer, terminal: bool,
+})
+const workflowAxis = closed({
+  axisKey: required(text), label: required(text), counting: required(enumeration(['exclusive', 'overlapping'])), statuses: required(listOf(workflowStatus)),
+})
+
+// All branches are disjoint by their required action. The DSL cannot constrain
+// arbitrary axis-name map entries; the instrument parser still checks their values.
+const recordCommandValues = {
+  'put-workflow': closed({ title: required(text), axes: required(listOf(workflowAxis)) }),
+  'put-task-reference': closed({ source: required(source), locator: required(text), label: text }),
+  'put-ticket': closed({
+    title: required(text), statuses: required({ type: 'object', additionalProperties: true, description: 'Map of axis keys to arrays of status keys.' }),
+    externalRef: textOrNull, summary: textOrNull, disposition: textOrNull, suspicionMode: enumeration(['auto', 'off']),
+  }),
+  'put-decision': closed({
+    question: required(text), status: required(text), pending: bool, awaitingImplementation: bool, ticketIds: listOf(text),
+    context: textOrNull, options: listOf(closed({ key: required(text), label: required(text) })), recommendation: textOrNull, impact: textOrNull,
+    addressee: closed({ kind: required(enumeration(['user', 'agent', 'unspecified'])), principalId: textOrNull, label: textOrNull }),
+    result: choice(text, decisionResult, nil),
+  }),
+  'set-decision-view': closed({ read: required(bool), hidden: required(bool) }),
+  'adopt-decision-recommendation': closed({ optionKey: required(text), decisionRevision: required(integer), policyEpochId: required(text), policyRevision: required(integer) }),
+} as const
+type RecordCommandAction = keyof typeof recordCommandValues
+
+function commandTarget(action: RecordCommandAction) {
+  if (action === 'put-ticket' || action === 'put-task-reference') return 'localTicketId'
+  if (action !== 'put-workflow') return 'decisionId'
+  return undefined
+}
+const commandFields = {
+  operationId: required(text), expectedRevision: required(integer), workflowId: required(text), references: choice(listOf(text), nil),
+}
+function commandSchema(action: RecordCommandAction) {
+  const target = commandTarget(action)
+  return closed({ action: required(literal(action)), ...commandFields, ...(target === undefined ? {} : { [target]: required(text) }), value: required(recordCommandValues[action]) })
+}
+const recordQuerySchema = closed({
+  kind: required(enumeration(RECORD_QUERY_KINDS)), workflowId: text, recordId: text, cursor: text,
+  limit: { ...choice(integer, nil), description: '1..100; omit or use null for the default 20.' },
+  target: closed({ workflowId: required(text), localTicketId: text, decisionId: text, axisKey: text }),
+})
+export const recordToolParameters: ParameterSchemaSpec = {
+  request: required(choice(
+    closed({ action: required(literal('read')), query: recordQuerySchema }),
+    closed({ action: required(literal('detail')), locator: required(text), offset: choice(integer, nil) }),
+    closed({ action: required(literal('apply')), command: required(choice(
+      commandSchema('put-workflow'), commandSchema('put-task-reference'), commandSchema('put-ticket'),
+      commandSchema('put-decision'), commandSchema('set-decision-view'), commandSchema('adopt-decision-recommendation'),
+    )) }),
+  )),
+}
+
+/** Only static, recognized action and field names can enter model diagnostics. */
+export function recordCommandShape(command: unknown): string {
+  let raw: Record<string, unknown>
+  try { raw = record(command, 'record command') }
+  catch (error) { if (error instanceof ControlsError) return 'request.command must be an object with action, operationId, expectedRevision, workflowId and value.'; throw error }
+  if (typeof raw.action !== 'string' || !Object.hasOwn(recordCommandValues, raw.action))
+    return 'request.command.action must be one of: ' + Object.keys(recordCommandValues).join(', ') + '.'
+  const action = raw.action as RecordCommandAction, target = commandTarget(action)
+  for (const field of ['operationId', 'workflowId', ...(target === undefined ? [] : [target])] as const) {
+    try { id(raw[field], field) } catch (error) {
+      if (!(error instanceof ControlsError)) throw error
+      return 'request.command.' + field + ' must be a nonempty opaque ID (1..256 characters, without edge whitespace or control characters).'
+    }
+  }
+  try { revision(raw.expectedRevision, 'expectedRevision') } catch (error) {
+    if (!(error instanceof ControlsError)) throw error
+    return 'request.command.expectedRevision must be a nonnegative safe integer; use the revision for the applicable domain.'
+  }
+  if (raw.references != null && (!Array.isArray(raw.references) || raw.references.length > 256 || raw.references.some(value => typeof value !== 'string' || !value.trim() || value.length > 65536 || value.includes('\0'))))
+    return 'request.command.references must be an array of at most 256 nonempty text strings (or omitted/null for no declarations).'
+  const keys = ['action', 'value', ...Object.keys(commandFields), ...(target === undefined ? [] : [target])]
+  if (Object.keys(raw).some(key => !keys.includes(key))) return 'request.command accepts only these fields for ' + action + ': ' + keys.join(', ') + '.'
+  return 'request.command.value must match the published object shape for ' + action + '; provide the required fields and remove undeclared fields.'
+}
+
+/** Fixed model guidance: no caller, policy state or authorization is captured here. */
 interface ActionContract {
   readonly shape: string
   readonly rules?: string
@@ -117,7 +217,7 @@ const contracts: Readonly<Record<string, ToolContract>> = {
     shared: 'CommandFields = {' + command + '}. Apply<A> = {action:"apply", command: CommandFields & A}; each Apply below supplies only action-specific fields.',
     actions: [
       { shape: '{action:"read", query?: {kind: string, workflowId?: string, recordId?: string, target?: {workflowId: string, localTicketId?: string, decisionId?: string, axisKey?: string}, limit?: number, cursor?: string}}',
-        rules: 'Use the returned current-query entry for available kinds. target selects workflow by workflowId; ticket/task-reference/window-ticket/pending-release add localTicketId; decision adds decisionId; status-count adds axisKey. Do not combine target with legacy workflowId/recordId selectors. Legacy composite recordId remains accepted. Current cursors are opaque strings; pass them unchanged with the same filters.', example: { action: 'read' } },
+         rules: 'Omit query for the overview, including the windows summary. For rows use window-ticket or window-execution; policy.detail is a response field, not a query kind. Use the returned current-query entry for available kinds. target selects workflow by workflowId; ticket/task-reference/window-ticket/pending-release add localTicketId; decision adds decisionId; status-count adds axisKey. Do not combine target with legacy workflowId/recordId selectors. Legacy composite recordId remains accepted. Current cursors are opaque strings; pass them unchanged with the same filters. Page revisions cover only consulted sources: if a needed revision is null, read the overview or the relevant domain; never substitute another revision.', example: { action: 'read' } },
       { shape: '{action:"detail", locator: string, offset?: number}', rules: 'Use only the returned authorized locator; offset defaults to 0. It is not an arbitrary file/key/JSONPath selector.' },
       { shape: 'Apply<{action:"put-workflow", value:{title: string, axes: {axisKey: string, label: string, counting:"exclusive"|"overlapping", statuses: {statusKey: string, label: string, meaning?: string|null, summaryPriority?: number, terminal?: boolean}[]}[]}}>',
         rules: 'terminal is a boolean, not a status name or completion receipt. A workflow value replaces its title and axes; [] is allowed for a workflow used only as a reference group.' },
@@ -201,5 +301,8 @@ export function modelToolDescription(name: string, purpose: string): string {
   const contract = contracts[name]
   if (!contract) throw new Error('Unknown model tool contract: ' + name)
   const actions = contract.actions.map(action => [action.shape, action.rules, action.example === undefined ? undefined : 'Example request: ' + JSON.stringify(action.example)].filter(Boolean).join(' '))
-  return [purpose, 'request:json; action types guide the strict parser, not nested schema. Unknown keys rejected.', 'Action contract:', contract.shared, ...actions, ...contract.rules ?? [], outputGuidance(name)].filter(Boolean).join(' ')
+  const parameterNote = name === 'mattpocock_record'
+    ? 'The request schema describes action shapes; limits, selector pairing, source revisions and current permissions are checked by the plugin.'
+    : 'request:json; action types guide the strict parser, not nested schema. Unknown keys rejected.'
+  return [purpose, parameterNote, 'Action contract:', contract.shared, ...actions, ...contract.rules ?? [], outputGuidance(name)].filter(Boolean).join(' ')
 }

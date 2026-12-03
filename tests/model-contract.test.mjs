@@ -3,9 +3,8 @@ import { test } from 'node:test'
 
 import { caller, mountedFixture, operator, policy, sdk, signal } from './fixtures/runtime-host.mjs'
 
-// Model-facing contract. A tool request is raw JSON, so the description and the rejection
-// message are the only schema a model has: an omitted optional field must behave exactly like
-// an explicit null, and every rejection must name the accepted values or the fix.
+// Model-facing contract: publish usable request shapes and safe rejections. An omitted
+// optional field and explicit null are equivalent only where the request contract says so.
 
 const FIXED_TOOLS = ['mattpocock_controls', 'mattpocock_record', 'mattpocock_window',
   'mattpocock_resource', 'mattpocock_assign', 'mattpocock_history', 'mattpocock_worktree']
@@ -125,21 +124,23 @@ test('model-facing rejections name the accepted values', async t => {
   const worktree = await f.execute('mattpocock_worktree', { request: { action: 'bogus' } })
   assert.equal(worktree.isError, true)
   const worktreeMessage = worktree.error?.message ?? ''
-  assert.match(worktreeMessage, /worktree action required: received action="bogus" with request keys \["action"\]/)
+  assert.match(worktreeMessage, /worktree action required at request\.action/u)
+  assert.doesNotMatch(worktreeMessage, /bogus/u)
   assert.match(worktreeMessage, /expected one of .*"action":"update-observation","command"/)
   const history = await f.execute('mattpocock_history', { request: { action: 'bogus' } })
   assert.equal(history.isError, true)
   assert.match(text(history), /accepted actions: query, detail, set-context, purge/)
 })
 
-test('a nested worktree action names the received key and the expected shape', async t => {
+test('a nested worktree action names the expected shape without echoing the input', async t => {
   const f = await readyMounted(t)
   const result = await f.execute('mattpocock_worktree', {
-    request: { 'update-observation': { action: 'update-observation', command: {} } },
+    request: { 'update-observation': { action: 'update-observation', command: {} }, 'fixture-private-key': true },
   })
   assert.equal(result.isError, true)
   const message = result.error?.message ?? ''
-  assert.match(message, /worktree action required: received no action with request keys \["update-observation"\]/)
+  assert.match(message, /worktree action required at request\.action/u)
+  assert.doesNotMatch(message, /fixture-private-key/u)
   assert.match(message, /expected one of .*"action":"update-observation","command"/)
 })
 

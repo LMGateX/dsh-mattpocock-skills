@@ -24,7 +24,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { DomainSpec, Domain } from '@deepseek-ai/dsh-storage-domain'
 import { foldSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import type { SubagentCatalogEntry, SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolExecution, ToolExecutionResult, ToolRunContext, ToolGuard } from '@deepseek-ai/dsh-tools'
 import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
@@ -32,7 +32,7 @@ import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import { z } from 'zod'
 import { createModelTools, modelAdapterError, sourceKey } from './model-tools.js'
 import { isWorktreeCreationTool } from './runtime.js'
-import { modelToolDescription } from './model-tool-contract.js'
+import { modelToolDescription, parseRecordReadQuery, recordCommandShape, RecordRequestError, recordToolParameters } from './model-tool-contract.js'
 import { isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay } from './silent-replay.js'
 import { projectSilentCompactionInput } from './silent-compaction.js'
 import { previewText } from './controls/model-output.js'
@@ -2671,49 +2671,86 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const model = createModelTools(active)
     // Readable input diagnostics produced from the tool's own parser (not a backend exception).
     class RequestError extends ControlsError { constructor(message: string) { super('invalid-input', previewText(message, 768).text) } }
-    const boundedError = (error: unknown): Error => error instanceof RequestError ? error : modelAdapterError(error)
-    const toolInput = <T,>(parse: () => T): T => {
+    const boundedError = (error: unknown): Error => error instanceof RequestError || error instanceof RecordRequestError ? error : modelAdapterError(error)
+    const toolInput = <T,>(parse: () => T, guidance: string | (() => string)): T => {
       try { return parse() }
-      catch (error) { if (error instanceof ControlsError) throw new RequestError(error.message); throw error }
+      catch (error) { if (error instanceof ControlsError && error.code === 'invalid-input') throw new RequestError(typeof guidance === 'string' ? guidance : guidance()); throw error }
     }
-    const toolRecord: typeof record = (value, where, keys) => toolInput(() => record(value, where, keys))
-    const tool = (name: string, description: string, action: (raw: Record<string, unknown>, caller: HostCaller, exec: ToolRunContext) => Promise<unknown>) => {
-      disposers.push(registerCollaborationTool(defineTool({ name, description: modelToolDescription(name, description), parameters: { request: { type: 'json', required: true } },
+    const toolRecord: typeof record = (value, where, keys) => toolInput(() => record(value, where, keys),
+      where + ' must be a JSON object' + (keys === undefined ? '.' : ' with only these keys: ' + keys.join(', ') + '.'))
+    const recordAction = (raw: Record<string, unknown>) => {
+      switch (raw.action) {
+        case 'read': toolRecord(raw, 'request', ['action', 'query']); return raw.action
+        case 'apply': toolRecord(raw, 'request', ['action', 'command']); return raw.action
+        case 'detail':
+          toolRecord(raw, 'request', ['action', 'locator', 'offset'])
+          if (typeof raw.locator !== 'string') throw new RequestError('request.locator must be the string locator returned by an authorized read, not a path or query kind.')
+          if (raw.offset != null && (typeof raw.offset !== 'number' || !Number.isSafeInteger(raw.offset) || raw.offset < 0))
+            throw new RequestError('request.offset must be a nonnegative safe integer UTF-8 byte position; use the returned next.request.offset or omit it to start at 0.')
+          return raw.action
+        default: throw new RequestError('request.action is required and must be read, detail, or apply.')
+      }
+    }
+    const recordCommand = (raw: Record<string, unknown>) => toolInput(() => parseInstrumentCommand(raw.command), () => recordCommandShape(raw.command))
+    type MountedAction = (raw: Record<string, unknown>, caller: HostCaller, exec: ToolRunContext) => Promise<unknown>
+    const tool = (name: string, description: string, action: MountedAction) => {
+      const structured = name === 'mattpocock_record'
+      const run = async (args: unknown, exec: ToolRunContext, act: MountedAction) => {
+        const signal = AbortSignal.any([exec.signal, lifetime.signal])
+        try {
+          signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request')
+          const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
+          return parseHostJson(JSON.parse(JSON.stringify(await track(async () => {
+            if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
+            const who = await model.identity(caller, controlled.signal)
+            if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
+            const result = await act(raw, caller, controlled)
+            try { return model.finish(await model.project(name, who, raw, result, controlled.signal), name, raw) }
+            catch (error) { controlled.signal.throwIfAborted(); return model.finish(model.projectionFailure(name, who, raw, result, error), name, raw) }
+          }))))
+        } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
+      }
+      const definition = defineTool({ name, description: modelToolDescription(name, description), parameters: structured ? recordToolParameters : { request: { type: 'json', required: true } },
         output: { schema: { type: 'json' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        execute: (args, exec) => run(args, exec, action),
+      })
+      disposers.push(registerCollaborationTool(!structured ? definition : { ...definition,
         async execute(args, exec) {
-          const signal = AbortSignal.any([exec.signal, lifetime.signal])
-          try {
-            signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request')
-            const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
-            return parseHostJson(JSON.parse(JSON.stringify(await track(async () => {
-              if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-              const who = await model.identity(caller, controlled.signal)
-              if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-              const result = await action(raw, caller, controlled)
-              try { return model.finish(await model.project(name, who, raw, result, controlled.signal), name, raw) }
-              catch (error) { controlled.signal.throwIfAborted(); return model.finish(model.projectionFailure(name, who, raw, result, error), name, raw) }
-            }))))
-          } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
+          try { return await definition.execute(args, exec) }
+          catch (error) {
+            if (!(error instanceof ToolArgsError)) throw error
+            // The SDK validates first and may describe a rejected key or only a failed
+            // union branch. Keep the rejection, but use our static parser to explain it
+            // after the same identity checks. This path can never dispatch a read/write.
+            return run(args, exec, async (raw, caller) => {
+              await ports.authorizeCaller(caller, caller.sessionId!)
+              const action = recordAction(raw)
+              if (action === 'read') parseRecordReadQuery(raw.query)
+              if (action === 'apply') recordCommand(raw)
+              throw new RequestError('request must match one of the published record action shapes: read, detail, or apply.')
+            })
+          }
         },
-      })))
+      }))
     }
     tool('mattpocock_controls', 'Read saved workspace controls or save an explicitly delegated policy change. Extra keys are rejected and the error lists the accepted keys.', async (raw, caller, exec) => {
       if (raw.action === 'read') { toolRecord(raw, 'policy read', ['action', 'query']); await ports.authority.authorizePolicy(caller.principalId, 'read'); return active.readPolicy(caller, exec.signal) }
       toolRecord(raw, 'policy save', ['action', 'intent', 'expectedRevision']); if (raw.action !== 'save') throw new RequestError('read/save action required')
       await ports.authority.authorizePolicy(caller.principalId, 'write')
-      const intent = toolInput(() => parsePolicyIntent(raw.intent)), expected = toolInput(() => revision(raw.expectedRevision, 'expectedRevision'))
+      const intent = toolInput(() => parsePolicyIntent(raw.intent), 'request.intent must be a complete sparse policy intent: extensionEnabled, defaults and workspaceOverrides with only the documented policy groups and leaves.')
+      const expected = toolInput(() => revision(raw.expectedRevision, 'expectedRevision'), 'request.expectedRevision must be the nonnegative safe integer revision of the complete policy intent.')
       const saved = await active.savePolicy(caller, intent, expected, exec.signal)
       onPolicyChanged(); return saved
     })
     tool('mattpocock_record', "Read the session instrument; write authored task references or genuine user decisions. Business facts stay in the agreed tracker/document, not duplicate tickets. local-current certifies only local state; references are unverified author reports, with no source fetch. Require capabilities.taskReferences=true (absent means unsupported); prefer references for T/assignment/decision links, never fake tickets. Legacy tickets remain readable. New decisions: genuine unresolved user questions only, pending=true and addressee.kind=user; implementation/research/completion belong in existing spec/ADR/task records, not self-question/answer entries. Record a real reply and source on the same decisionId; authenticated author stays agent. Partial/skipped/cancelled/silent replies are not approval; pending=false requires explicit real resolution. Preserve existing awaitingImplementation=true on answers; never default new await=true. Await counts are raw compatibility markers, not unfinished-task totals: review task evidence, append notes to context, preserve answer/task/source pointers; handoff is not completion, never auto-clear flags. Legacy agent/unspecified/missing-addressee updates remain legal; OFF allows old-record closeout, no new records. Recommendation support requires capabilities.decisionRecommendationAdoption=true and current active owner authorization. First put a genuine pending user question with recommendation exactly equal to a unique options.key. Candidate is not adopted: explicitly adopt on the SAME decisionId using exact returned candidate fields and current businessRevision (not decisionRevision) as expectedRevision. Only successful adopted receipt records selection; do not reconfirm the same authorized path. Path selection grants no operation permissions or external inputs: a maintainer-provided read-only runtime still requires qualified input, not installation/download/SDK changes. Higher-priority personal-confirmation requirements prevail. If support is missing, unknown or not eligible, use the ordinary user-question flow. On conflict, expiry, withdrawal or an earlier human answer, reread current state; never blindly replay authorization. Prior authorization is not a fresh user reply or completion proof; preserve result, references, await flags and task constraints. Never self-enable or renew the owner policy.", async (raw, caller, exec) => {
       await ports.authorizeCaller(caller, caller.sessionId!)
-      if (raw.action === 'read') { toolRecord(raw, 'instrument read', ['action', 'query']); return model.current(caller, raw.query, exec.signal) }
-      if (raw.action === 'detail') return model.detail(caller, raw, exec.signal)
-      toolRecord(raw, 'instrument apply', ['action', 'command']); if (raw.action !== 'apply') throw new RequestError('read/apply/detail action required')
-      return active.applyInstrument(caller, caller.sessionId!, toolInput(() => parseInstrumentCommand(raw.command)), exec.signal)
+      const action = recordAction(raw)
+      if (action === 'read') return model.current(caller, raw.query, exec.signal)
+      if (action === 'detail') return model.detail(caller, raw, exec.signal)
+      return active.applyInstrument(caller, caller.sessionId!, recordCommand(raw), exec.signal)
     })
     tool('mattpocock_window', "Explicitly reserve/release/reacquire local taskReferences or legacy ticket handles in one workflow, not duplicate business lifecycles (empty workflow axes allowed). Reserve/reacquire fail closed on unreadable handles. Release explicitly when leaving the advancement set under task agreements; it is not source completion and needs no source/local-ticket read. OFF permits authorized existing release only. Never auto-release on child end, source closure or hiding; legacy terminal pending-release is an authored hint.", async (raw, caller, exec) => {
-      await ports.authorizeCaller(caller, caller.sessionId!); return active.applyTicketWindow(caller, caller.sessionId!, toolInput(() => parseTicketWindowCommand(raw)), exec.signal)
+      await ports.authorizeCaller(caller, caller.sessionId!); return active.applyTicketWindow(caller, caller.sessionId!, toolInput(() => parseTicketWindowCommand(raw), 'request must contain action (reserve, release, or reacquire), operationId, workflowId and localTicketId. For release/reacquire, also supply the returned positive integer generation; omit it for reserve.'), exec.signal)
     })
     if (active.historyAction) tool('mattpocock_history', "Read retained instrument history separately from current context. Paging summaries are not full detail. Explicit source cleanup preserving current state differs from derived-copy cleanup; neither deletes Git worktrees or native conversation history.", async (raw, caller, exec) => {
       const keys: Record<string, readonly string[]> = {
@@ -2735,16 +2772,12 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       else if (action === 'update') toolRecord(raw, 'worktree update', ['action', 'command'])
       else if (action === 'update-observation') toolRecord(raw, 'worktree observation update', ['action', 'command'])
       else if (action === 'reconcile') toolRecord(raw, 'worktree reconcile', ['action', 'operationId'])
-      else {
-        const keys = JSON.stringify(Object.keys(raw).sort())
-        const received = typeof action === 'string' ? `action=${JSON.stringify(action)}` : action === undefined ? 'no action' : `action=<${typeof action}>`
-        throw new RequestError(`worktree action required: received ${received} with request keys ${keys}; expected one of {"action":"read"} | {"action":"update","command":{...}} | {"action":"update-observation","command":{...}} | {"action":"reconcile","operationId":"existing-delegation-operation-id"}`)
-      }
+      else throw new RequestError('worktree action required at request.action; expected one of {"action":"read"} | {"action":"update","command":{...}} | {"action":"update-observation","command":{...}} | {"action":"reconcile","operationId":"existing-delegation-operation-id"}')
       await ports.authorizeCaller(caller, caller.sessionId!); return active.worktreeAction!(caller, caller.sessionId!, parseHostJson(raw), exec.signal)
     })
     tool('mattpocock_resource', "Read one recorded resource: Git identity, retention and retirement facts. Use host worktree tools or Git for checkouts/branches and mattpocock_worktree for lane relationships.", async (raw, caller, exec) => {
       await ports.authorizeCaller(caller, caller.sessionId!)
-      const parsed = toolInput(() => parseResourceAction(raw))
+      const parsed = toolInput(() => parseResourceAction(raw), 'request for this tool must be {action:"read", resourceId: string} using a recorded resource ID.')
       if (parsed.action !== 'read') throw new ControlsError('feature-disabled', 'this tool only reads recorded resources; pass {action:"read", resourceId}. Creating, borrowing and retiring trees is Git work you do with the host tools.')
       return active.resourceAction(caller, caller.sessionId!, parsed, exec.signal)
     })
