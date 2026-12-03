@@ -99,6 +99,38 @@ test('native warm input drops an expired confirmation and recovers at the delaye
   assert.equal(pending.length, 2, 'fresh bytes need no extra lightweight RPC')
 })
 
+test('native input joining an in-flight conditional read shares one immediate recovery after its base expires', native, async t => {
+  const f = await inputFixture(t), pending = f.instance.pendingSummaries
+  const ordinary = f.instance.seats[3].inject(f.sessionId).summary
+  t.after(ordinary.retain())
+  await f.advance(0); await reply(pending[0])
+  await f.advance(5_000, false); await f.advance(8_000)
+  const conditional = pending[1]
+  assert.deepEqual(conditional?.request.sessions, [{ sessionId: f.sessionId, version }])
+
+  const checkComposer = await f.mount()
+  const section = f.section()
+  assert.ok(section?.querySelector(entrySelector), 'the newly mounted input can share the still-verified proof')
+  await f.advance(8_000)
+  assert.equal(pending.length, 2, 'a priority holder cannot restart an already dispatched flight')
+  assert.equal(conditional.signal.aborted, false)
+  await f.advance(15_000)
+  assert.equal(f.section(), null, 'confirmation expiry still withdraws the section')
+  assert.equal(section.isConnected, false)
+  checkComposer()
+
+  await f.advance(15_200)
+  assert.equal((await reply(conditional))[0].status, 'unchanged')
+  await f.advance(15_200)
+  assert.equal(f.section(), null, 'unchanged never revives data once the base has expired')
+  assert.equal(pending.length, 3, 'both holders share one versionless retry immediately, not five seconds later')
+  assert.deepEqual(pending[2].request.sessions, [{ sessionId: f.sessionId }])
+  assert.equal((await reply(pending[2]))[0].status, 'current')
+  assert.ok(f.section()?.querySelector(entrySelector), 'fresh bytes restore authorized input actions')
+  assert.equal(pending.length, 3)
+  checkComposer()
+})
+
 test('native warm input keeps exactly the same DOM on unchanged before confirmation expiry', native, async t => {
   const f = await inputFixture(t), pending = f.instance.pendingSummaries
   const checkComposer = await f.mount()
