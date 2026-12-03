@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { core, deferred, loadSDK, mountedFixture, operator, policy, sdk, signal } from './fixtures/runtime-host.mjs'
+import { caller, core, deferred, loadSDK, mountedFixture, operator, policy, sdk, signal, ticket, workflow } from './fixtures/runtime-host.mjs'
 
 const { Session, SessionStore } = await loadSDK('@deepseek-ai/dsh-session')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
@@ -175,5 +175,41 @@ for (const lost of ['the native registration', 'the exact registered Session', '
     const result = await f.step(2)
     assert.deepEqual(result.messages, [f.peer])
     assert.equal(result.startsRequestSeries, true)
+  })
+}
+
+for (const lost of ['owner workspace', 'registered parent Session']) {
+  test(`an already-copied assigned child proposal cannot survive withdrawal of its ${lost}`, async t => {
+    const f = await ready(t, { nativeRegistration: true })
+    const { runtime, child } = f
+    const descriptor = child.session.ownEvents()[0]
+    child.session = Session.create(child.id, [], child.session.header)
+    child.session.append(descriptor.type, descriptor.data)
+    let sequence = 0
+    const apply = async command => {
+      const current = await runtime.readSession(caller('root'), 'root', signal())
+      await runtime.applyInstrument(caller('root'), 'root', { operationId: 'child-cut-' + ++sequence,
+        expectedRevision: current.records.businessRevision, workflowId: 'flow', ...command }, signal())
+    }
+    await apply({ action: 'put-workflow', value: workflow })
+    await apply({ action: 'put-ticket', localTicketId: 'A', value: ticket('partial', 'fixture-assigned-detail') })
+    await runtime.assign(caller('root'), { sessionId: child.id, workflowId: 'flow', ticketIds: ['A'] }, signal())
+    t.after(f.ctx.on('agent/pre-step', async (_payload, next) => {
+      const decision = await next(), before = decision.messages
+      assert.match(before[1]?.content[0].text, /fixture-assigned-detail/)
+      if (lost === 'owner workspace') f.ctx.workspaceRegistry.get = () => undefined
+      else {
+        const replacement = Session.create(f.root.id, [], f.root.session.header)
+        const get = f.ctx.sessions.get.bind(f.ctx.sessions)
+        t.mock.method(f.ctx.sessions, 'get', id => id === f.root.id ? replacement : get(id))
+      }
+      assert.equal(await f.mounted.ports.readSessionPolicy(child.id, signal()), undefined)
+      assert.deepEqual([...before], [f.peer])
+      return decision
+    }, { prepend: true }))
+    const decision = await f.ctx.waterfall('agent/pre-step', { agent: child, messages: [f.peer], turn: 1, step: 1, signal: signal() },
+      async () => ({ kind: 'enter', messages: [f.peer], startsRequestSeries: true }))
+    assert.deepEqual(decision.messages, [f.peer])
+    assert.equal(decision.startsRequestSeries, true)
   })
 }

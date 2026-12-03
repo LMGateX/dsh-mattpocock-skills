@@ -2116,26 +2116,56 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         return observation.projections?.values.subagentCatalog
       } finally { observation[Symbol.dispose]() }
     }
-    const readSessionPolicy = async (sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined> => {
+    const provePolicyWorkspace = async (rawId: string, signal: AbortSignal): Promise<(() => boolean) | undefined> => {
+      signal.throwIfAborted()
+      const workspaceId = WorkspaceId(id(rawId, 'workspaceId')), registry = ctx.workspaceRegistry
+      const provider = Reflect.get(registry, symbols.original) ?? registry
+      const row = registry.get(workspaceId), path = row?.path
+      if (row === undefined || await row.status() !== 'ok') return undefined
+      signal.throwIfAborted()
+      const current = () => {
+        const registry = ctx.workspaceRegistry
+        return (Reflect.get(registry, symbols.original) ?? registry) === provider && registry.get(workspaceId) === row && row.path === path
+      }
+      return current() ? current : undefined
+    }
+    const captureLineageSource = (rawId: string): (() => boolean) => {
+      const sessionId = SessionId(rawId)
+      const live = ctx.agents.get(sessionId), session = live?.session, registered = ctx.get('sessions')?.get(sessionId)
+      return () => {
+        const latest = ctx.agents.get(sessionId)
+        return latest === live && latest?.session === session && ctx.get('sessions')?.get(sessionId) === registered
+      }
+    }
+    const readSessionPolicyCut = async (sessionId: string, signal?: AbortSignal, proveHandoff = false):
+      Promise<{ readonly policy: EffectivePolicy; proofCurrent?(): boolean } | undefined> => {
       const control = signal === undefined ? lifetime.signal : AbortSignal.any([signal, lifetime.signal])
       try {
         let cursor = sessionId
         const seen = new Set<string>()
+        const lineage: (() => boolean)[] = []
         for (let depth = 0; depth < 32; depth += 1) {
           control.throwIfAborted()
           if (seen.has(cursor)) return undefined
           seen.add(cursor)
+          if (proveHandoff) lineage.push(captureLineageSource(cursor))
           const resolved = await identity.authority.resolveSession(cursor, control)
           if (resolved === undefined) return undefined
           if (resolved.kind === 'managed-child') { cursor = resolved.parentSessionId; continue }
-          if (!await identity.authority.verifyWorkspace(resolved.controlWorkspaceId, control)) return undefined
+          const workspace = proveHandoff ? await provePolicyWorkspace(resolved.controlWorkspaceId, control) : undefined
+          if (proveHandoff ? workspace === undefined : !await identity.authority.verifyWorkspace(resolved.controlWorkspaceId, control)) return undefined
           const saved = await controlsStorage.read()
           control.throwIfAborted()
-          return resolvePolicy(saved === undefined ? INITIAL_POLICY : memoized(saved, parseControlsDocument).policy, resolved.controlWorkspaceId, true)
+          const policy = resolvePolicy(saved === undefined ? INITIAL_POLICY : memoized(saved, parseControlsDocument).policy, resolved.controlWorkspaceId, true)
+          if (workspace === undefined) return { policy }
+          const proofCurrent = () => workspace() && lineage.every(current => current())
+          return proofCurrent() ? { policy, proofCurrent } : undefined
         }
       } catch { /* Optional collaboration/Skill delivery must fail closed without failing native work. */ }
       return undefined
     }
+    const readSessionPolicy = async (sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined> =>
+      (await readSessionPolicyCut(sessionId, signal))?.policy
     const nativeCounter = new NativeRunningCounter({ liveAgents: () => ctx.agents.list(), liveAgent: sessionId => ctx.agents.get(SessionId(sessionId)), lister: () => nativeSubagentLister(ctx), directChildren, signal: lifetime.signal, onStop: (event, admission) => forwardNativeStop(event, admission), turnReader: readNativeTurn, readPolicy: readSessionPolicy })
     onNativePolicyCommitted = policy => nativeCounter.policyCommitted(policy)
     onNativePolicyUnavailable = () => nativeCounter.policyUnavailable()
@@ -2174,12 +2204,9 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       try {
         control.throwIfAborted()
         if (!nativeIdentity()) return null
-        const registry = ctx.workspaceRegistry, workspaceId = WorkspaceId(hint.workspaceId)
-        const provider = Reflect.get(registry, symbols.original) ?? registry
-        const workspace = registry.get(workspaceId), path = workspace?.path
-        const verified = workspace !== undefined && await workspace.status() === 'ok'
+        const workspaceId = WorkspaceId(hint.workspaceId), workspaceCurrent = await provePolicyWorkspace(workspaceId, control)
         control.throwIfAborted()
-        if (!nativeIdentity()) return null
+        if (workspaceCurrent === undefined || !nativeIdentity()) return null
         const sourceProof = versionedStorageProof(storedControls)
         if (typeof sourceProof !== 'number') return null
         const raw = await controlsStorage.read()
@@ -2194,11 +2221,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         if (instance?.ownerSessionId !== sessionId) return null
         if (instance.controlWorkspaceId !== workspaceId) return undefined
         const proofCurrent = () => {
-          try {
-            const current = ctx.workspaceRegistry
-            return nativeIdentity() && versionedStorageProof(storedControls) === sourceProof && verified
-              && (Reflect.get(current, symbols.original) ?? current) === provider && current.get(workspaceId) === workspace && workspace.path === path
-          }
+          try { return nativeIdentity() && versionedStorageProof(storedControls) === sourceProof && workspaceCurrent() }
           catch { return false }
         }
         if (!proofCurrent()) return null
@@ -2218,11 +2241,13 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // authoritative path; a denied or unreadable source never retries as cached ON.
       const sourceProof = versionedStorageProof(storedControls)
       if (typeof sourceProof !== 'number') return undefined
-      const policy = await readSessionPolicy(agent.id, signal)
+      const fallback = await readSessionPolicyCut(agent.id, signal, true)
+      if (fallback?.proofCurrent === undefined) return undefined
       const proofCurrent = () => {
-        try { return current() && versionedStorageProof(storedControls) === sourceProof } catch { return false }
+        try { return current() && versionedStorageProof(storedControls) === sourceProof && fallback.proofCurrent?.() === true } catch { return false }
       }
-      if (policy === undefined || !proofCurrent()) return undefined
+      if (!proofCurrent()) return undefined
+      const { policy } = fallback
       if (session instanceof Session && session.header.origin !== 'subagent') stepWorkspaceHints.set(agent, { session: new WeakRef(session), workspaceId: policy.controlWorkspaceId })
       return { policy, proofCurrent }
     }
