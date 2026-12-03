@@ -989,10 +989,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const value={observationId:row.observationId,revision:row.revision,value:row.value,source:observed.source,author:observed.author,recordedAt:observed.recordedAt,provenance:{source:last.source,author:last.author,recordedAt:last.recordedAt}}
     return {...modelSource('observation',[row.observationId],row.revision,value),recordId:row.observationId,durable:true,preview:{observationId:row.observationId,revision:row.revision,source:observed.source,creatorSessionId:row.value.creatorSessionId,path:row.value.path,branch:row.value.branch,businessState:row.value.business.state,businessSource:'authored',checkState:row.value.check.state}}
   }
-  const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal,selectedKind?:RecordQueryKind):Promise<ModelCurrent>=>modelReadOrder(signal,async()=>{
+  const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal,selectedKind?:RecordQueryKind|'worktree-overview'):Promise<ModelCurrent>=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal)
     const overview=selectedKind===undefined, withHealth=overview||selectedKind==='health'
-    const wants=(kind:RecordQueryKind)=>withHealth||selectedKind===kind
+    const wants=(kind:RecordQueryKind)=>withHealth||selectedKind===kind||selectedKind==='worktree-overview'&&(kind==='worktree-binding'||kind==='worktree-observation')
     const coordinator=who.scope.kind==='coordinator'
     const ownerDecisionPolicy=wants('decision')?await readOwnerPolicy(view,signal):undefined
     const collections:Record<string,ModelCollection>={}
@@ -2182,7 +2182,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     async readModelIdentity(caller,sessionId,signal){return modelReadOrder(signal,async()=>(await modelIdentity(caller,id(sessionId,'sessionId'),signal)).identity)},
     async readModelCurrent(caller,sessionId,signal,kind){
       signal.throwIfAborted()
-      if(kind!==undefined&&!isRecordQueryKind(kind))throw new RecordRequestError('query-kind')
+      if(kind!==undefined&&kind!=='worktree-overview'&&!isRecordQueryKind(kind))throw new RecordRequestError('query-kind')
       return modelCurrent(caller,id(sessionId,'sessionId'),signal,kind)
     },
     async readModelSource(caller,sessionId,selector,signal){return modelReadSource(caller,id(sessionId,'sessionId'),selector,signal)},
