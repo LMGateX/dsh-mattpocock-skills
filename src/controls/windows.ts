@@ -206,6 +206,18 @@ export interface WindowSnapshot {
     readonly depth: NativeRunningDepth | null
   }
 }
+export interface WindowModelRowSelection {
+  readonly tickets?: boolean
+  readonly executions?: boolean
+}
+/** Authorized durable ledger cut. Unselected rows and live window summaries are absent. */
+export interface WindowModelRows {
+  readonly instance: InstrumentInstance
+  readonly revision: number
+  readonly scope: InstrumentScope
+  readonly tickets?: readonly TicketLease[]
+  readonly executions?: readonly ExecutionWindowView[]
+}
 export interface TicketWindowResult {
   readonly appliedRevision: number
   readonly replayed: boolean
@@ -228,6 +240,7 @@ export interface ReceiptResult {
 }
 /** Object capability captured only by trusted construction; never serialize as a tool. */
 export interface WindowProgramPort {
+  readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows>
   reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>
   receipt(receipt: ExecutionReceipt): Promise<ReceiptResult>
   reconcileKnowledge(principal: string, sessionId: string, observation: RuntimeObservation): Promise<ReceiptResult>
@@ -769,10 +782,15 @@ function allowed(scope: InstrumentScope, value: { workflowId: string | null; loc
 function checkScope(scope: InstrumentScope, value: { workflowId: string | null; localTicketId: string | null }): void {
   if (!allowed(scope, value)) throw new ControlsError('access-denied', 'ticket/execution is outside trusted assignment')
 }
+function projectExecution(row: ExecutionLease, runtimeId: string): ExecutionWindowView {
+  return { ...row,
+    state: row.state !== 'released' && row.runtimeId !== runtimeId ? 'unknown' : row.state,
+    ticketApplicable: row.localTicketId !== null, ticketReason: row.localTicketId === null ? 'no-ticket-assignment' : null }
+}
 function token(lease: ExecutionLease): ExecutionToken {
   return { instrumentInstanceId: lease.instrumentInstanceId, executionId: lease.executionId, generation: lease.generation, leaseId: lease.leaseId }
 }
-/** Two-operation BUSINESS interface. All S mutations live in private closures. */
+/** Two-operation BUSINESS interface. Program operations live in private closures. */
 export class SessionWindows {
   #runtimeId: string
   #capability: WindowCapability
@@ -793,12 +811,22 @@ export class SessionWindows {
       receipt: (receipt: ExecutionReceipt) => this.#receipt(receipt),
       reconcileKnowledge: (principal: string, sessionId: string, observation: RuntimeObservation) => this.#knowledge(principal, sessionId, observation),
       compactHistory: (principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#compact(principal, sessionId, request, signal, progress),
-      purgeHistory: (principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#purge(principal, sessionId, request, signal, progress) }))
+      purgeHistory: (principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#purge(principal, sessionId, request, signal, progress),
+      readModelRows: (principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal) => this.#readModelRows(principal, sessionId, selection, signal) }))
   }
   async read(principal: string, sessionId: string, signal?: AbortSignal): Promise<WindowSnapshot> {
     const context = await this.#context(principal, sessionId, 'read', signal)
     const native = await this.#nativeCount(context.controls.instance.ownerSessionId, signal)
     return this.#snapshot(await this.#load(context.controls.instance, signal), context, native)
+  }
+  async #readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows> {
+    const { controls: { instance }, scope } = await this.#context(principal, sessionId, 'read', signal)
+    const document = await this.#load(instance, signal)
+    signal?.throwIfAborted()
+    return freeze({ instance, revision: document.revision, scope,
+      ...(selection.tickets ? { tickets: document.tickets.filter(row => allowed(scope, row)) } : {}),
+      ...(selection.executions ? { executions: document.executions.filter(row => allowed(scope, row)).map(row => projectExecution(row, this.#runtimeId)) } : {}),
+    })
   }
   async apply(principal: string, sessionId: string, input: TicketWindowCommand): Promise<TicketWindowResult> {
     const command = parseTicketWindowCommand(input)
@@ -1034,9 +1062,7 @@ export class SessionWindows {
   }
   #snapshot(document: WindowDocument, context: Context, native: NativeSubagentActivity): WindowSnapshot {
     const policy = context.controls.policy; const feature = policy.features.windows
-    const executions: ExecutionWindowView[] = document.executions.map(row => ({ ...row,
-      state: row.state !== 'released' && row.runtimeId !== this.#runtimeId ? 'unknown' : row.state,
-      ticketApplicable: row.localTicketId !== null, ticketReason: row.localTicketId === null ? 'no-ticket-assignment' : null }))
+    const executions = document.executions.map(row => projectExecution(row, this.#runtimeId))
     const byState = Object.fromEntries(STATES.map(value => [value, executions.filter(row => row.state === value).length])) as Record<ExecutionState, number>
     const knowledgeUnknown = document.knowledge.runtimeId === null ? this.#requireKnownRuntime : document.knowledge.runtimeId !== this.#runtimeId || !document.knowledge.known
     const runtimeKnowledge: RuntimeKnowledge = this.#capability === 'unsupported'
