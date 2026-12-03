@@ -5,7 +5,7 @@ import { versionedStorageProof } from './controls/versioned-storage.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
-import type { ToolExecution, ToolExecutionResult, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { CaptureSource, HostEvent, HostPorts, RuntimeFacade, SupervisionFacts } from './host.js'
 import { WorkspaceControls } from './controls/index.js'
 import type { InstrumentInstance, SessionControlsView } from './controls/index.js'
@@ -95,13 +95,16 @@ function sourceCleanupCount(action:'purge-source'|'compact-source',domain:'recor
   return typeof count==='number'&&Number.isSafeInteger(count)&&count>=0?count:null
 }
 function deletionEvidence(count:number|null,confirmed=0):boolean|null {return count===null?(confirmed>0?true:null):count>0}
-interface Dispatch {
-  readonly caller: HostCaller; readonly exec: ToolRunContext; readonly instance: SessionControlsView
-  readonly workflowId: string | null; readonly ticketIds: readonly string[]
-  readonly children: Set<Agent>; readonly live: Set<Agent>
+interface ManagedExecution {
+  readonly principalId:string; readonly parentSessionId:string; readonly workspaceId:string
+  readonly workflowId:string|null; readonly localTicketId:string|null
   token: ExecutionToken
   released: boolean
-  accepting:boolean
+  incarnation: object|null
+}
+interface Dispatch {
+  readonly childId:string; readonly execution:ManagedExecution
+  accepting:boolean; observed:boolean
 }
 const NATIVE_TOOLS = new Set(['subagent','subagent_fork','send_message'])
 const PLUGIN_HEALTH_SCOPES = new Set(['records','windows','resources','worktree-bindings','worktree-observations','native-executions','notifications','history'])
@@ -320,11 +323,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // Trusted launch configuration, not a cwd capability inference: the Host tells the runtime
   // whether the optional delegate tool was actually registered.
   let delegateRegistered=false
-  const exactExecutions=new WeakMap<Agent,Dispatch>(), initialized=new Set<string>(), readmitted=new Set<string>()
+  const exactExecutions=new WeakMap<Agent,{readonly execution:ManagedExecution;readonly incarnation:object}>(), disposedExecutions=new WeakSet<Agent>()
+  const initialized=new Set<string>(), readmitted=new Set<string>()
   // A continuable child is disposed between runs and re-created when it is woken, so the same child
   // session can run several times under one dispatch. Managed executions are therefore indexed by child
   // session as well: a wake re-admits the lane into the running window instead of reading as unmanaged.
-  const managedExecutions=new Map<string,Dispatch>(), reattached=new WeakMap<Agent,Dispatch>()
+  const managedExecutions=new Map<string,ManagedExecution>()
+  const attachExecution=(agent:Agent,execution:ManagedExecution)=>{
+    const incarnation={}
+    execution.incarnation=incarnation;exactExecutions.set(agent,{execution,incarnation})
+    managedExecutions.set(agent.id,execution)
+  }
   const worktreeStores=new Map<string,VersionedStorage<WorktreeBindingsDocument>>()
   const worktrees=createWorktreeBindings(owner=>{const store=worktreeStores.get(owner);if(!store)throw new ControlsError('invalid-state','worktree storage unopened');return store})
   const openWorktrees=async(view:SessionControlsView)=>{const owner=view.instance.ownerSessionId;if(!worktreeStores.has(owner))worktreeStores.set(owner,await ports.openUnitStorage('worktrees_'+createHash('sha256').update(view.instance.instrumentInstanceId).digest('hex').slice(0,48),parseWorktreeBindingsDocument));return worktrees}
@@ -810,19 +819,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const coordinator=callerFor(ports.operatorPrincipal,owner,ports.operatorPrincipal)
       const current=await windows.read(coordinator.principalId,view.association.sessionId as unknown as Parameters<typeof windows.read>[1])
       const admitted=new Set(current.executions.filter(row=>row.state==='running'||row.state==='accepted').map(row=>row.executionId))
+      const leases=new Map(current.executions.map(lease=>[lease.leaseId,lease]))
       for(const row of rows){
         const agent=live.get(row.sessionId)
-        if(agent===undefined||admitted.has(row.executionId))continue
+        const lease=leases.get(row.leaseId)
+        if(agent===undefined||agent.session.header.id!==row.sessionId||agent.session.header.parentSession!==row.parentSessionId||lease?.executionId!==row.executionId||lease.generation!==row.generation||admitted.has(row.executionId))continue
         try{
-          const caller=callerFor('agent:'+row.parentSessionId,row.parentSessionId,ports.operatorPrincipal)
           const token={instrumentInstanceId:row.instrumentInstanceId,executionId:row.executionId,generation:row.generation,leaseId:row.leaseId}
-          const dispatch:Dispatch={caller,exec:undefined as unknown as ToolRunContext,instance:view,workflowId:null,ticketIds:[],children:new Set(),live:new Set([agent]),token,released:false,accepting:false}
+          const execution:ManagedExecution={principalId:'agent:'+row.parentSessionId,parentSessionId:row.parentSessionId,workspaceId:view.instance.controlWorkspaceId,workflowId:lease.workflowId,localTicketId:lease.localTicketId,token,released:false,incarnation:null}
           await track(view.instance.instrumentInstanceId,async()=>{
-            const eligible=()=>allowsView(view,row.sessionId)
+            const eligible=async()=>ports.liveAgent(row.sessionId)===agent&&await allowsView(view,row.sessionId)&&ports.liveAgent(row.sessionId)===agent
             if(!await eligible())return
             await sendReceipt(token,'running')
             if(!await eligible())return
-            managedExecutions.set(agent.id,dispatch);reattached.set(agent,dispatch);exactExecutions.set(agent,dispatch)
+            attachExecution(agent,execution)
             await update(old=>({...old,bindings:[...old.bindings.filter(binding=>binding.sessionId!==agent.id),{...token,sessionId:agent.id,parentSessionId:row.parentSessionId,runtimeId,released:false}]}),eligible)
           })
         }catch{/* One lane that cannot be re-admitted stays an unknown window fact; it never fails the mount. */}
@@ -980,7 +990,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion([records?.revision,windowView?.revision]),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),[records?.revision,windowView?.revision],records===null||windowView===null?'unknown':'current')
     const stops=windowView===null||!coordinator?[]:(ports.nativeSubagentStops?.(view.instance.ownerSessionId)??[]).map(stop=>{
       const managed=managedExecutions.get(stop.sessionId),binding=runtime.bindings.find(row=>row.sessionId===stop.sessionId&&!row.released),lease=binding===undefined?undefined:windowView!.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
-      return modelNativeStop({...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.ticketIds.length===1?managed.ticketIds[0]!:null}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))})
+      return modelNativeStop({...stop,lane:managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.localTicketId}:lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId},createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))})
     })
     add('native-stop',stops.map((row,index)=>({...modelSource('native-stop',[row.sessionId,index],sourceVersion(row),row),recordId:row.sessionId,durable:false,preview:{...row}})),stops,windowView===null?'unknown':'current')
     const notificationRows=runtime.notifications.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId),pending=notificationRows.filter(row=>row.state==='pending').length,accepted=notificationRows.filter(row=>row.state==='accepted').length
@@ -1191,7 +1201,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const managed=managedExecutions.get(stop.sessionId)
           const binding=doc.bindings.find(row=>row.sessionId===stop.sessionId&&!row.released)
           const lease=binding===undefined?undefined:windowView.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
-          const lane=managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.ticketIds.length===1?managed.ticketIds[0]!:null}
+          const lane=managed!==undefined?{workflowId:managed.workflowId,localTicketId:managed.localTicketId}
             :lease===undefined?null:{workflowId:lease.workflowId,localTicketId:lease.localTicketId}
           const created=observedByCreator.get(stop.sessionId)
           const row={...stop,lane,...(created===undefined?{}:{createdWorktrees:created})}
@@ -2066,45 +2076,40 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       try{
       const eligible=async(view:SessionControlsView)=>await allowsView(view,caller.sessionId!,signal)&&await allowsView(view,String(actualAgent.id),signal)
       const dispatch=nativeDispatch.getStore()
-      if(dispatch?.accepting&&actualAgent.session.header.origin==='subagent'&&actualAgent.session.header.parentSession===dispatch.caller.sessionId&&ports.liveAgent(actualAgent.id)===actualAgent){
-        await track(dispatch.token.instrumentInstanceId,async()=>{
-          if(!await eligible(dispatch.instance))return
-          dispatch.children.add(actualAgent);dispatch.live.add(actualAgent);exactExecutions.set(actualAgent,dispatch)
-          managedExecutions.set(actualAgent.id,dispatch);reattached.set(actualAgent,dispatch)
-          const task:TaskAssignment={sessionId:actualAgent.id,parentSessionId:dispatch.caller.sessionId!,instrumentInstanceId:dispatch.token.instrumentInstanceId,workflowId:dispatch.workflowId,ticketIds:dispatch.ticketIds}
-          await update(async old=>{
-            const parent=await effectiveScope(old,dispatch.caller.sessionId!,dispatch.instance),allowed=parent.kind==='coordinator'||((task.workflowId===null||parent.workflowId===task.workflowId)&&task.ticketIds.every(ticket=>parent.ticketIds.includes(ticket)))
-            const granted=allowed?task:{...task,workflowId:null,ticketIds:[]}
-            return {...old,assignments:[...old.assignments.filter(a=>a.sessionId!==task.sessionId),granted],bindings:[...old.bindings,{...dispatch.token,sessionId:actualAgent.id,parentSessionId:task.parentSessionId,runtimeId,released:false}]}
-          },()=>eligible(dispatch.instance))
-          if(await eligible(dispatch.instance))await sendReceipt(dispatch.token,'accepted')
-          if(dispatch.children.size>1&&await eligible(dispatch.instance))await markKnowledge(dispatch.instance,false,'unexpected-multiple-native-executions')
+      const header=actualAgent.session.header,sessionId=String(actualAgent.id)
+      const matches=(execution:ManagedExecution)=>header.id===sessionId&&header.origin==='subagent'&&header.parentSession===execution.parentSessionId&&ports.liveAgent(sessionId)===actualAgent&&!disposedExecutions.has(actualAgent)
+      const canAttach=async(execution:ManagedExecution)=>matches(execution)&&await allowsCollaboration(sessionId,execution.workspaceId,signal)&&matches(execution)
+      if(dispatch?.accepting&&dispatch.childId===sessionId&&matches(dispatch.execution)){
+        const execution=dispatch.execution
+        await track(execution.token.instrumentInstanceId,async()=>{
+          if(!dispatch.accepting||dispatch.observed||!await canAttach(execution)||!dispatch.accepting)return
+          dispatch.observed=true;attachExecution(actualAgent,execution)
+          // Native creation establishes an execution lease only. The business assignment is
+          // a separate effect of the delegate receipt path after confirming the header.
+          await update(old=>({...old,bindings:[...old.bindings,{...execution.token,sessionId,parentSessionId:execution.parentSessionId,runtimeId,released:false}]}),()=>canAttach(execution))
+          if(await canAttach(execution))await sendReceipt(execution.token,'accepted')
         })
       }
-      if(!dispatch?.accepting&&actualAgent.session.header.origin==='subagent'){
-        const managed=managedExecutions.get(actualAgent.id)
-        if(managed&&managed.released){
-          // A continuable child's run ended and released its slot; waking the same session runs it again,
-          // so the lane is re-admitted through a fresh generation. S counts subagents that are actually
-          // running — that is what the sliding window is for — instead of the runs that once started.
-          try{
-            const reservation=await track(managed.token.instrumentInstanceId,async()=>await eligible(managed.instance)?windowsProgram.reserveExecution(managed.caller.principalId,managed.caller.sessionId!,{operationId:'readmit:'+randomUUID(),executionId:managed.token.executionId,workflowId:managed.workflowId,localTicketId:managed.ticketIds.length===1?managed.ticketIds[0]!:null}):undefined)
-            if(reservation?.dispatchable&&await eligible(managed.instance)){
-              managed.token=reservation.token;managed.released=false;managed.live.add(actualAgent)
-              exactExecutions.set(actualAgent,managed);reattached.set(actualAgent,managed)
-              await track(managed.token.instrumentInstanceId,async()=>{
-                if(!await eligible(managed.instance))return
-                await update(old=>({...old,bindings:[...old.bindings.filter(b=>b.sessionId!==actualAgent.id),{...managed.token,sessionId:actualAgent.id,parentSessionId:actualAgent.session.header.parentSession??managed.caller.sessionId!,runtimeId,released:false}]}),()=>eligible(managed.instance))
-                if(await eligible(managed.instance))await sendReceipt(managed.token,'running')
-              })
+      if(!dispatch?.accepting&&header.origin==='subagent'){
+        const managed=managedExecutions.get(sessionId)
+        if(managed){
+          try{await track(managed.token.instrumentInstanceId,async()=>{
+            if(managedExecutions.get(sessionId)!==managed||!await canAttach(managed))return
+            if(managed.released){
+              // The previous lease has a release receipt. Reserve the next generation for
+              // the same lane; in-place metadata and the weak attachment retain no runtime objects.
+              const reservation=await windowsProgram.reserveExecution(managed.principalId,managed.parentSessionId,{operationId:'readmit:'+randomUUID(),executionId:managed.token.executionId,workflowId:managed.workflowId,localTicketId:managed.localTicketId})
+              if(!reservation.dispatchable)return
+              managed.token=reservation.token;managed.released=false
+              if(!await canAttach(managed))return
+              attachExecution(actualAgent,managed)
+              await update(old=>({...old,bindings:[...old.bindings.filter(b=>b.sessionId!==sessionId),{...managed.token,sessionId,parentSessionId:managed.parentSessionId,runtimeId,released:false}]}),()=>canAttach(managed))
+            }else if(exactExecutions.get(actualAgent)?.incarnation!==managed.incarnation){
+              attachExecution(actualAgent,managed)
             }
-          }catch(error){signal.throwIfAborted()/* A woken lane that cannot be re-admitted is reported below rather than failing the wake. */}
-        }
-        if(managed&&!managed.released&&await eligible(managed.instance)){
-          // The same admitted lease is still current (a duplicate creation or a raced wake): re-attach.
-          managed.live.add(actualAgent);exactExecutions.set(actualAgent,managed);reattached.set(actualAgent,managed)
-          await track(managed.token.instrumentInstanceId,async()=>{if(await eligible(managed.instance))await sendReceipt(managed.token,'running')})
-        }else if(!managed){
+            if(await canAttach(managed))await sendReceipt(managed.token,'running')
+          })}catch(error){signal.throwIfAborted()/* Observation failure does not fail a wake. */}
+        }else{
           const parent=actualAgent.session.header.parentSession,view=parent&&cachedSessions.get(parent)
           if(view&&!knowledgeIsCurrent(view,false,'unmanaged-or-late-native-creation'))await track(view.instance.instrumentInstanceId,async()=>{if(await eligible(view))await markKnowledge(view,false,'unmanaged-or-late-native-creation')})
         }
@@ -2122,6 +2127,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       // A terminal-outcome item reported by the native counter is actionable, not a log line:
       // it takes the existing owner-notification path before any ledger bookkeeping.
       if(event.kind==='native-stop'){await reportNativeStop(event);return}
+      const actual=event.actualAgent
+      const alreadyDisposed=()=>actual!==undefined&&(event.kind==='agent-disposed'||event.kind==='agent-status')&&disposedExecutions.has(actual)
+      if(alreadyDisposed())return
       const lifecycle=beginLifecycle(event)
       try{
       // C: native lifecycle edges update the same owner row. Only local actual agents are
@@ -2151,45 +2159,37 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         cachedSessions.delete(id);nativeWindows.delete(id)
         if(!eligible){nativeExecutionOwners.delete(id);clearNativeExecutionFailure(id)}
       }
-      const actual=event.actualAgent,attached=actual&&(exactExecutions.get(actual)??reattached.get(actual))
-      if(attached){
-        // Re-check after every awaited admission: stale disposal may drop only old exact
-        // references, never the replacement’s binding, managed lease or receipt.
-        const detachSuperseded=()=>{
-          if(ports.liveAgent(event.sessionId)!==actual){
-            attached.live.delete(actual!);attached.children.delete(actual!);exactExecutions.delete(actual!);reattached.delete(actual!)
+      if(alreadyDisposed())return
+      const attached=actual===undefined?undefined:exactExecutions.get(actual)
+      if(actual!==undefined&&attached!==undefined){
+        const {execution,incarnation}=attached
+        const exactCurrent=()=>current()&&execution.incarnation===incarnation&&managedExecutions.get(actual.id)===execution
+          &&(event.kind==='agent-disposed'||ports.liveAgent(event.sessionId)===actual)
+        const canObserve=async()=>exactCurrent()&&await allowsCollaboration(event.sessionId,execution.workspaceId)&&exactCurrent()
+        const forget=()=>{exactExecutions.delete(actual);disposedExecutions.add(actual)}
+        if(!eligible){
+          if(event.kind==='agent-disposed'){
+            forget()
+            if(exactCurrent()){managedExecutions.delete(actual.id);receiptStates.delete(execution.token.leaseId)}
           }
-        }
-        const canObserve=async()=>current()&&await allowsView(attached.instance,event.sessionId)&&current()
-        if(event.kind==='agent-disposed'&&(!eligible||!await canObserve())){
-          if(!current()){detachSuperseded();return}
-          attached.live.delete(actual!);attached.children.delete(actual!);exactExecutions.delete(actual!);reattached.delete(actual!)
-          if(managedExecutions.get(actual!.id)===attached)managedExecutions.delete(actual!.id)
-          receiptStates.delete(attached.token.leaseId)
           return
         }
-        if(!eligible)return
-        const commit=track(attached.token.instrumentInstanceId,async()=>{
+        await track(execution.token.instrumentInstanceId,async()=>{
+          if(event.kind==='agent-disposed'&&disposedExecutions.has(actual))return
           const permitted=await canObserve()
           if(event.kind==='agent-disposed'){
-            if(!current()){detachSuperseded();return}
-            // Drop the exact Agent reference even if policy changed while queued. Only an
-            // eligible disposal may update the retained lease or write a release receipt.
-            const managed=managedExecutions.get(actual!.id)
-            attached.live.delete(actual!);exactExecutions.delete(actual!);reattached.delete(actual!)
-            if(!permitted){
-              attached.children.delete(actual!);receiptStates.delete(attached.token.leaseId)
-              if(managed===attached)managedExecutions.delete(actual!.id)
-              return
-            }
-            attached.released=true
-            if(managed)managed.released=true
-            await update(old=>({...old,bindings:old.bindings.map(b=>b.sessionId===actual!.id&&b.leaseId===attached.token.leaseId?{...b,released:true}:b)}),canObserve)
-            if(attached.live.size===0&&await canObserve())await sendReceipt(attached.token,'released')
-          }else if(permitted&&event.kind==='agent-status'&&event.status==='running'&&!attached.released)await sendReceipt(attached.token,'running')
-          // Idle and subagent/end are deliberately NOT implementation-release proofs.
+            forget()
+            if(!exactCurrent())return // A stale dispose cannot release the replacement's lease.
+            const token=execution.token
+            try{
+              if(!permitted){managedExecutions.delete(actual.id);return}
+              await update(old=>({...old,bindings:old.bindings.map(b=>b.sessionId===actual.id&&b.leaseId===token.leaseId?{...b,released:true}:b)}),canObserve)
+              if(await canObserve()){await sendReceipt(token,'released');execution.released=true}
+            }finally{execution.incarnation=null;receiptStates.delete(token.leaseId)}
+          }else if(permitted&&event.kind==='agent-status'&&event.status==='running'&&!execution.released)await sendReceipt(execution.token,'running')
+          // Idle and subagent/end are not execution-release proofs.
         })
-        await commit;return
+        return
       }
       if(eligible&&current()&&actual?.session.header.origin==='subagent'){
         const parent=actual.session.header.parentSession,view=parent&&cachedSessions.get(parent)
@@ -2476,7 +2476,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const recoveryFor=async(childId:string):Promise<DelegationRecovery|null>=>{
         try{
           const bindingRow=(await (await openWorktrees(view)).query(view.instance)).rows.find(row=>row.value.operationId===operationId)
-          const assignmentRow=(await load()).assignments.find(row=>row.sessionId===childId)
+          const assignmentRow=(await load()).assignments.find(row=>row.sessionId===childId&&row.parentSessionId===caller.sessionId)
+          await checkGrant()
           return freeze({binding:delegationBinding(bindingRow),assignment:delegationAssignment(assignmentRow,view.instance.instrumentInstanceId,workflowId,ticketIds)})
         }catch{return null}
       }
@@ -2502,14 +2503,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         try{
           const reservation=await track(view.instance.instrumentInstanceId,async()=>{await requireDelegationPolicy();return windowsProgram.reserveExecution(caller.principalId,caller.sessionId!,{operationId:'delegate-reserve:'+operationId,executionId:operationId,workflowId,localTicketId:ticketIds.length===1?ticketIds[0]!:null})})
           if(reservation.replayed||!reservation.dispatchable)throw new ControlsError('operation-conflict','delegation reservation replay is not permission to redispatch')
-          dispatch={caller,exec,instance:view,token:reservation.token,workflowId,ticketIds,children:new Set(),live:new Set(),released:false,accepting:true}
+          dispatch={childId:intent.row.childId,accepting:true,observed:false,execution:{principalId:caller.principalId,parentSessionId:caller.sessionId,workspaceId:view.instance.controlWorkspaceId,token:reservation.token,workflowId,localTicketId:ticketIds.length===1?ticketIds[0]!:null,released:false,incarnation:null}}
         }catch(error){exec.signal.throwIfAborted();if(error instanceof ControlsError&&['access-denied','invalid-input','operation-conflict','feature-disabled'].includes(error.code)){if(registry)try{await queue.run(async()=>{if(await allowsView(view,caller.sessionId!))await registry.recordOutcome(view.instance,operationId,{acceptance:'unknown',outcome:'failed',diagnostic:String(error)},caller)})}catch{/* A refused reservation still reports its failed intent. */}throw error}}
       }
       let receipt:Awaited<ReturnType<NonNullable<HostPorts['createContinuable']>>>
       try{exec.signal.throwIfAborted();await requireDelegationPolicy();const create=()=>ports.createContinuable!(exec,{provider,label:r.description as string,prompt:r.prompt as string,childId:intent.row.childId,...(cwd===undefined?{}:{cwd})});receipt=await (dispatch?nativeDispatch.run(dispatch,create):create())}
-      catch(error){if(registry)try{await queue.run(async()=>{if(await allowsView(view,caller.sessionId!))await registry.recordOutcome(view.instance,operationId,{acceptance:'unknown',outcome:exec.signal.aborted?'cancelled':'failed',diagnostic:String(error)},caller)})}catch{/* Preserve native failure and no replay dispatch. */}if(dispatch)try{await track(view.instance.instrumentInstanceId,async()=>{if(await allowsView(view,caller.sessionId!))await sendReceipt(dispatch!.token,'unknown')})}catch{}throw error}
+      catch(error){if(registry)try{await queue.run(async()=>{if(await allowsView(view,caller.sessionId!))await registry.recordOutcome(view.instance,operationId,{acceptance:'unknown',outcome:exec.signal.aborted?'cancelled':'failed',diagnostic:String(error)},caller)})}catch{/* Preserve native failure and no replay dispatch. */}if(dispatch)try{await track(view.instance.instrumentInstanceId,async()=>{if(await allowsView(view,caller.sessionId!))await sendReceipt(dispatch!.execution.token,'unknown')})}catch{}throw error}
       finally{if(dispatch)dispatch.accepting=false}
-      if(dispatch&&dispatch.children.size===0)try{await track(view.instance.instrumentInstanceId,async()=>{if(await allowsView(view,caller.sessionId!))await sendReceipt(dispatch!.token,'unknown')})}catch{}
+      if(dispatch&&!dispatch.observed)try{await track(view.instance.instrumentInstanceId,async()=>{if(await allowsView(view,caller.sessionId!))await sendReceipt(dispatch!.execution.token,'unknown')})}catch{}
       // The receipt already proved native acceptance: every later metadata failure keeps the
       // child identity and reports which effect actually happened. No post-acceptance path creates
       // again or grants implicitly.
@@ -2519,6 +2520,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         try{if(registry&&(!ports.flushSession||!await ports.flushSession(receipt.childId,exec.signal)))throw new ControlsError('storage-uncertain','accepted child native header checkpoint unavailable')}
         catch(error){binding='unknown';throw error}
         const facts=await (async()=>{try{return await ports.sessionFacts(receipt.childId,exec.signal)}catch(error){binding=error instanceof ControlsError&&error.code==='unknown-session'?'unconfirmed':'unknown';throw error}})()
+        if(facts.header.id!==receipt.childId){binding='unconfirmed';throw new ControlsError('association-conflict','native header differs from accepted child identity')}
         if(facts.header.origin!=='subagent'||facts.header.parentSession!==caller.sessionId){binding='unconfirmed';throw new ControlsError('association-conflict','native parent differs from actual caller')}
         if(registry&&typeof facts.header.cwd!=='string'){binding='unconfirmed';throw new ControlsError('association-conflict','native child cwd is unavailable')}
         if(registry){

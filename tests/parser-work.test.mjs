@@ -44,11 +44,14 @@ for (const [version, make] of [[1, n => windowTickets(0, n)], [2, windowCheckpoi
   })
 }
 
-test('runtime binding parser scales without losing the exact task identity join', t => {
+test('runtime binding parser scales and accepts an independent execution without relaxing the exact identity join', t => {
   const counts = sizes.map(n => countWork(parseRuntimeDocument, runtimeBindings(n)).visited)
   t.diagnostic(`candidate checks: ${counts.join(" → ")}`)
   assertLinear(counts)
-  for (const field of ['sessionId', 'parentSessionId', 'instrumentInstanceId']) {
+  const independent = runtimeBindings(2)
+  independent.assignments.pop()
+  assert.equal(parseRuntimeDocument(independent).bindings.length, 2)
+  for (const field of ['parentSessionId', 'instrumentInstanceId']) {
     const bad = runtimeBindings(2)
     bad.bindings[1][field] = 'other'
     assert.throws(() => parseRuntimeDocument(bad), { code: 'invalid-state' })

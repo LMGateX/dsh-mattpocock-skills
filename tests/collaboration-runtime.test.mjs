@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import {Session as HeapInspector} from 'node:inspector/promises'
 import {test} from 'node:test'
 import {core,fixture,mountedFixture,caller,signal,actualAgent,policy,workflow,ticket} from './fixtures/runtime-host.mjs'
 
@@ -177,6 +178,43 @@ test('replaying a legacy failed result reports conservative effects and never di
  f.runtime.assign=assign
 })
 
+test('managed delegate creation records S before the header checkpoint without granting the ticket',async t=>{
+ for(const confirmed of [false,true])await t.test(confirmed?'confirmed header':'unavailable header checkpoint',async t=>{
+  const f=await fixture(t,{initialPolicy:policy()}),calls=installCreation(f),native=f.ports.createContinuable
+  await f.apply('put-workflow',{value:workflow})
+  await f.apply('put-ticket',{localTicketId:'A',value:ticket()})
+  const rowsFor=async childId=>(await f.units.get('runtime_bindings').read()).assignments.filter(row=>row.sessionId===childId)
+  const beforeConfirmation=[]
+  f.ports.createContinuable=async(exec,request)=>{
+   const receipt=await native(exec,request)
+   const child=f.agents.get(receipt.childId)
+   await f.created(child)
+   await f.event(child,'agent-status',{status:'running'})
+   return receipt
+  }
+  f.ports.flushSession=async childId=>{beforeConfirmation.push(...await rowsFor(childId));return confirmed}
+  let assignmentAttempts=0
+  const assign=f.runtime.assign.bind(f.runtime)
+  f.runtime.assign=(...args)=>{assignmentAttempts+=1;return assign(...args)}
+  const request={description:'Build A',prompt:'Implement A',worktree:'/trees/A',operationId:'managed-checkpoint',workflowId:'flow',ticketIds:['A']}
+  const result=await f.runtime.delegate(caller('root'),request,f.exec())
+  assert.equal(result.creation,'accepted')
+  assert.equal(result.binding,confirmed?'confirmed':'unknown')
+  assert.equal(result.assignment,confirmed?'granted':'not-attempted')
+  assert.deepEqual(beforeConfirmation,[],'a native run is not a task assignment')
+  assert.deepEqual((await rowsFor(result.childId)).map(row=>[row.workflowId,row.ticketIds]),confirmed?[['flow',['A']]]:[])
+  const owner=await f.read()
+  assert.equal(owner.windows.S.used,1)
+  assert.equal(owner.windows.executions.find(row=>row.executionId===request.operationId).state,'running')
+  assert.deepEqual((await f.read(result.childId)).records.scope,{kind:'assigned',workflowId:confirmed?'flow':null,ticketIds:confirmed?['A']:[]})
+  const replay=await f.runtime.delegate(caller('root'),request,f.exec())
+  assert.deepEqual([replay.childId,replay.binding,replay.assignment,replay.replayed],[result.childId,result.binding,result.assignment,true])
+  assert.equal(replay.recovery.assignment,confirmed?'granted':'unknown')
+  assert.equal(assignmentAttempts,confirmed?1:0,'replay does not retry the business assignment')
+  assert.equal(calls.length,1)
+ })
+})
+
 test('a result journal write failure preserves actual effects and marks only persistence failed',async t=>{
  const f=await fixture(t,{initialPolicy:policy()}),calls=installCreation(f)
  await f.apply('put-workflow',{value:workflow})
@@ -263,19 +301,65 @@ test('RuntimeFacade delegation observes native-created child execution without m
  assert.equal(calls.length,2)
  // The window counts subagents that are actually running, so a finished run frees its slot even when
  // the durable session survives and can be woken again.
- await f.event(f.agents.get(first.childId))
+ const previous=f.agents.get(first.childId)
+ f.agents.delete(first.childId)
+ await f.event(previous)
  const parked=await f.read()
  assert.equal(parked.windows.S.used,1,'a finished run no longer occupies a running slot')
  assert.equal(parked.windows.S.byState.released,1)
  // Waking the same child session runs it again: the lane is re-admitted with a new generation so S
  // keeps counting subagents that are running, not runs that once started.
- const revived={...f.agents.get(first.childId)}
- await f.runtime.created(caller(first.childId),signal(),revived)
+ const revived=actualAgent(first.childId,{parent:'root',managed:true})
+ await f.created(revived)
  const awake=await f.read()
  assert.equal(awake.windows.S.used,2,'a woken lane is running again and occupies a slot')
  assert.equal(awake.windows.S.byState.running,1)
  assert.equal(awake.windows.executions.filter(row=>row.generation>1).length,1,'the wake re-admitted the same execution as a new generation')
  assert.notEqual(awake.windows.runtimeKnowledge.reason,'unmanaged-or-late-native-creation','a recognized wake is not unmanaged native activity')
+})
+
+test('managed delegate disposal drops runtime objects and preserves only the resumable lane',async t=>{
+ const f=await fixture(t,{known:true,initialPolicy:policy()}),calls=installCreation(f),native=f.ports.createContinuable
+ f.ports.createContinuable=async(exec,request)=>{const receipt=await native(exec,request);await f.created(f.agents.get(receipt.childId));return receipt}
+ const request={description:'Research',prompt:'Inspect',operationId:'resumable-lane'}
+ async function runLane(){
+  const exec=f.exec(),result=await f.runtime.delegate(caller('root'),request,exec)
+  const old=f.agents.get(result.childId),refs={Agent:new WeakRef(old),Session:new WeakRef(old.session),tool:new WeakRef(exec)}
+  const windows=async()=>{const {windows}=await f.read();return {used:windows.S.used,revision:windows.revision,rows:windows.executions.filter(row=>row.executionId===request.operationId).map(row=>[row.generation,row.state])}}
+  await f.event(old,'subagent-start',{provider:'spawn',runId:'first-run',local:true})
+  await f.event(old,'agent-status',{status:'running'})
+  const active=await windows()
+  await f.event(old,'subagent-end',{provider:'spawn',runId:'first-run',local:true,stopReason:'completed'})
+  f.agents.delete(old.id)
+  await f.event(old)
+  const parked=await windows()
+  const terminal=(await f.read()).nativeExecutions.find(row=>row.sessionId===old.id)
+  await f.event(old)
+  const duplicate=await windows()
+  const revived=actualAgent(old.id,{parent:'root',managed:true})
+  await f.created(revived)
+  const awake=await windows()
+  await f.event(old)
+  const late=await windows()
+  const replay=await f.runtime.delegate(caller('root'),request,f.exec())
+  return {refs,result,replay,active,parked,terminal,duplicate,awake,late}
+ }
+ const {refs,result,replay,active,parked,terminal,duplicate,awake,late}=await runLane()
+ const inspector=new HeapInspector()
+ inspector.connect()
+ try {
+  for(let i=0;i<6;i++){await new Promise(setImmediate);await inspector.post('HeapProfiler.collectGarbage')}
+ }finally{inspector.disconnect()}
+ const retained=Object.entries(refs).filter(([,ref])=>ref.deref()!==undefined).map(([name])=>name)
+ assert.deepEqual(retained,[],'the live Runtime must not retain disposed Agent/Session/tool objects')
+ assert.deepEqual([active.used,active.rows],[1,[[1,'running']]])
+ assert.deepEqual([parked.used,parked.rows],[0,[[1,'released']]])
+ assert.deepEqual([terminal.runId,terminal.outcome],['first-run','completed'])
+ assert.deepEqual(duplicate,parked,'duplicate disposal does not change window evidence')
+ assert.deepEqual([awake.used,awake.rows],[1,[[1,'released'],[2,'running']]])
+ assert.deepEqual(late,awake,'the old disposal cannot affect the new generation')
+ assert.equal(calls.length,1)
+ assert.deepEqual([replay.childId,replay.binding,replay.assignment,replay.replayed],[result.childId,'confirmed','granted',true])
 })
 
 test('RuntimeFacade scopes policy grants to this owner and confirmed children and keeps personal views out of shared history',async t=>{
@@ -514,20 +598,35 @@ test('RuntimeFacade delegates an uninstrumented child with native inherited cwd 
  assert.equal(calls.length,1)
 })
 
-test('a reload re-admits lanes that are still running instead of dropping S to unknown',async t=>{
- const f=await fixture(t,{known:true,initialPolicy:policy()}),calls=installCreation(f)
- const first=await f.runtime.delegate(caller('root'),{description:'Reloaded lane',prompt:'Keep working'},f.exec())
+test('a cold reload re-admits existing managed leases without changing their business assignments',async t=>{
+ const f=await fixture(t,{known:true,initialPolicy:policy()}),calls=installCreation(f),native=f.ports.createContinuable
+ await f.apply('put-workflow',{value:workflow})
+ await f.apply('put-ticket',{localTicketId:'A',value:ticket()})
+ f.ports.createContinuable=async(exec,request)=>{const receipt=await native(exec,request);await f.created(f.agents.get(receipt.childId));return receipt}
+ const first=await f.runtime.delegate(caller('root'),{description:'Reloaded lane',prompt:'Keep working',operationId:'reload-lane',workflowId:'flow',ticketIds:['A']},f.exec())
  assert.equal(first.accepted,true)
  assert.equal(calls.length,1)
  // The native host keeps the session resident across the plugin reload.
- f.nativeLive.add(first.childId)
- f.agents.get(first.childId).status='running'
+ const child=f.agents.get(first.childId)
+ child.status='running'
+ await f.event(child,'agent-status',{status:'running'})
+ const store=f.units.get('runtime_bindings'),before=await store.read()
+ assert.deepEqual(before.assignments.map(row=>[row.sessionId,row.workflowId,row.ticketIds]),[[first.childId,'flow',['A']]])
+ assert.equal(before.bindings[0].sessionId,first.childId,'bind + assignment is the pre-alpha.9 stored shape')
+ // Return parsed-on-read bytes rather than relying on the prior mount’s memoized object.
+ f.ports.openRuntimeStorage=async()=>({read:async()=>JSON.parse(JSON.stringify(await store.read())),compareAndSwap:store.compareAndSwap.bind(store)})
  await f.reopen()
  const after=await f.read()
  assert.equal(after.windows.S.used,1,'the native host count survives a plugin reload')
  assert.equal(after.windows.S.countKnown,true)
- // The reload downgrades the previous runtime's row; the ledger row itself is not dropped.
- assert.equal(after.windows.executions.filter(row=>row.state!=='released').length,1)
+ assert.deepEqual((await store.read()).assignments,before.assignments,'reload does not rewrite known grants')
+ f.agents.delete(child.id)
+ await f.event(child)
+ const parked=await f.read()
+ assert.equal(parked.windows.S.used,0)
+ assert.equal(parked.windows.executions.find(row=>row.executionId==='reload-lane').state,'released')
+ await f.created(actualAgent(child.id,{parent:'root',managed:true}))
+ assert.deepEqual((await f.read()).windows.executions.map(row=>[row.generation,row.state,row.localTicketId]),[[1,'released','A'],[2,'running','A']])
 })
 
 test('an assigned lane may run ticketless research but never work outside its ticket scope',async t=>{

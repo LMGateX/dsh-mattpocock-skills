@@ -48,7 +48,9 @@ export const parseRuntimeDocument = immutableDocumentParser((value): RuntimeDocu
     })
     const assignmentsBySession = new Map(assignments.map(a=>[a.sessionId,a]))
     if(assignmentsBySession.size !== assignments.length || new Set(bindings.map(b=>b.leaseId)).size !== bindings.length) throw new ControlsError('invalid-state','duplicate task/execution binding')
-    for(const b of bindings) { const a = assignmentsBySession.get(b.sessionId); if(!a || a.instrumentInstanceId!==b.instrumentInstanceId || a.parentSessionId!==b.parentSessionId) throw new ControlsError('invalid-state','execution binding has no matching task identity') }
+    // A native execution can be accepted without any business assignment. If an assignment
+    // is present, the two independently recorded identities must still agree.
+    for(const b of bindings) { const a = assignmentsBySession.get(b.sessionId); if(a && (a.instrumentInstanceId!==b.instrumentInstanceId || a.parentSessionId!==b.parentSessionId)) throw new ControlsError('invalid-state','execution binding conflicts with task identity') }
     const notifications=array(r.notifications??[],'notifications').map((value):OwnerNotification=>{
       const n=record(value,'owner notification',['notificationId','instrumentInstanceId','ownerSessionId','businessRevision','authorPrincipalId','state','messageId'])
       if(n.state!=='pending'&&n.state!=='accepted'&&n.state!=='consumed')throw new ControlsError('invalid-state','invalid notification state')
