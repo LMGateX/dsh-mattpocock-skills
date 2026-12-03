@@ -257,7 +257,7 @@ export function createModelTools(runtime: RuntimeFacade) {
     requireWorktreeScope(admitted)
     const q=parseQuery(rawQuery,['binding','observation']),key=q.kind==='observation'?'worktree-observation':'worktree-binding'
     const prepared=preparePageCursor(admitted,q,'mattpocock_worktree',q.kind??'binding')
-    const view=await runtime.readModelCurrent!(admitted.caller,admitted.sessionId,signal,rawQuery===undefined?undefined:key)
+    const view=await runtime.readModelCurrent!(admitted.caller,admitted.sessionId,signal,rawQuery===undefined?'worktree-overview':key)
     requireWorktreeScope(view)
     if(rawQuery!==undefined)return page(view,view.collections[key]!,q,'mattpocock_worktree',q.kind??'binding',prepared)
     return modelEnvelope('current',identityFields(view),{collections:Object.fromEntries(['binding','observation'].map(kind=>{const c=view.collections[kind==='binding'?'worktree-binding':'worktree-observation']!;return [kind,{shown:0,total:c.coverage==='current'?c.rows.length:null,more:c.rows.length>0,coverage:c.coverage,query:{tool:'mattpocock_worktree',action:'read',query:{kind,limit:20}}}]})),note:'Queries include cleaned rows. Program observation, inferred association, strong binding and authored cleanup remain distinct.'})

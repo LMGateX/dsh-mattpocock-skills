@@ -112,7 +112,7 @@ test('standalone worktree rejects its malformed cursor before projecting the reg
   assert.deepEqual(reads, [])
 })
 
-test('mounted standalone worktree pages read only the selected registry and its enrichment', async t => {
+test('mounted standalone worktree reads only needed registries in one authorized cut', async t => {
   const f = await mountedFixture(t)
   await f.saveEnabledFixturePolicy(policy())
   const ports = f.mounted.ports, reads = observeReads(ports)
@@ -134,6 +134,15 @@ test('mounted standalone worktree pages read only the selected registry and its 
     assert.deepEqual(reads, expected)
     reads.length = 0
   }
+
+  const project = f.runtime.readModelCurrent.bind(f.runtime)
+  let cuts = 0
+  f.runtime.readModelCurrent = (...args) => { cuts++; return project(...args) }
+  const overview = value(await f.execute('mattpocock_worktree', { request: { action: 'read' } }))
+  assert.equal(overview.kind, 'current')
+  assert.deepEqual(Object.keys(overview.collections).sort(), ['binding', 'observation'])
+  assert.equal(cuts, 1, 'both registries share one authorized current cut')
+  assert.deepEqual(reads, ['bindings', 'observations'])
 })
 
 test('controls rejects its malformed cursor before requesting the complete saved policy', async t => {
