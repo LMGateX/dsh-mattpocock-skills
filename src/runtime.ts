@@ -986,6 +986,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(liveCut.token(projection.dependencies)!==captureLiveCut(view.instance.ownerSessionId).token(projection.dependencies)){if(attempt===0)continue;throw new ControlsError('revision-conflict','live projection sources changed during validation')}
       return projection.value
     }
+    if(currentOnly)try{ports.reportConsumptionActivity?.('projectionBuilds')}catch{/* Diagnostics never change the result. */}
     const health: {scope:string;status:string;reason:string|null}[]=[]
     const runtimeDocument=await load()
     signal.throwIfAborted()
@@ -1614,6 +1615,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       presentation.pending={scopeKey:baselineKey,message,text}
       baselines.set(identityKey,presentation)
       approve(message)
+      try{ports.reportConsumptionActivity?.('candidates')}catch{/* A prepared message is not proof of append. */}
       return [message]
     }
     const isVerifiedOwner=async()=>{

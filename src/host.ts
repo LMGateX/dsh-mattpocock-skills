@@ -1435,6 +1435,7 @@ export interface HostPorts {
   snapshotVisible?(caller: HostCaller, actualAgent: Agent, message: UserMessage): boolean
   /** Process-local mechanical measurements; no sessions, paths or payloads. */
   reportConsumptionTiming?(sample: ConsumptionTiming): void
+  reportConsumptionActivity?(activity: 'projectionBuilds' | 'candidates'): void
   notifyOwner(input: OwnerNotificationInput, signal: AbortSignal): Promise<OwnerNotificationResult>
   /** Technical scope preflight before runtime records intent; creates no native child or durable facts. */
   authorizeInitialChildCwd?(exec: ToolRunContext, cwd: string): Promise<void>
@@ -2200,6 +2201,21 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // per-session counters, retained identities or caller-provided error text.
     const consumptionLog = new Map<string, number>()
     let cachedConsumptions = 0, degradedCacheHits = 0
+    const emptyConsumptionActivity = () => ({ cacheHits: 0, readAttempts: 0, projectionBuilds: 0, timeouts: 0, candidates: 0, nativeAppends: 0 })
+    let consumptionActivity = emptyConsumptionActivity(), activityDeadline: number | undefined
+    const recordConsumption = (...keys: (keyof typeof consumptionActivity)[]): void => {
+      if (closing) return
+      const now = performance.now()
+      if (activityDeadline === undefined) activityDeadline = now + 30_000
+      else if (now >= activityDeadline) {
+        const previous = consumptionActivity
+        consumptionActivity = emptyConsumptionActivity(); activityDeadline = now + 30_000
+        // Log only a closed interval, on the next actual activity, never from a timer.
+        try { ctx.logger('mattpocock-controls').info('instrument consumption activity: %s', JSON.stringify(previous)) }
+        catch { /* Diagnostics cannot affect admission or native messages. */ }
+      }
+      for (const key of keys) consumptionActivity[key] = Math.min(1_000_000, consumptionActivity[key] + 1)
+    }
     const ports: HostPorts = {
       controlsStorage, instrumentStorage, windowStorage, resourceStorage, ...identity, readSessionPolicy,
       captureWindowStorage: () => windowOpened === undefined ? { opening: openWindows() } : { opened: windowOpened },
@@ -2208,13 +2224,17 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         get nativeInitialChildCwd(): HostCapabilities['nativeInitialChildCwd'] { return hasNativeInitialChildCwd(ctx) ? 'supported' : 'unsupported' },
         get allNativeWakeAdmission(): HostCapabilities['allNativeWakeAdmission'] { return nativeSubagentLister(ctx) === undefined ? 'unsupported' : 'supported' } }),
       makeSnapshotMessage, notificationObserverReady,
+      reportConsumptionActivity: recordConsumption,
       reportConsumptionTiming(sample) {
         if (closing) return
         if (sample.mode === 'prepared-cache') {
+          recordConsumption('cacheHits')
           cachedConsumptions = Math.min(1_000_000, cachedConsumptions + 1)
           if (sample.outcome === 'degraded') degradedCacheHits = Math.min(1_000_000, degradedCacheHits + 1)
           return
         }
+        if (sample.outcome === 'timeout') recordConsumption('readAttempts', 'timeouts')
+        else recordConsumption('readAttempts')
         if (sample.outcome === 'cancelled' || sample.outcome === 'superseded' || (sample.outcome === 'current' && sample.elapsedMs < 250)) return
         const key = sample.outcome === 'current' ? 'slow' : sample.outcome + '/' + sample.stage
         const now = performance.now()
@@ -2700,11 +2720,23 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
       yield* next()
     }, true))
+    // Admission and in-memory append are distinct. Do not count replay, a seed,
+    // a rewritten/discarded proposal or one of our other producer's notices.
+    const admittedSteps = new WeakMap<Agent, string>()
+    const lastCountedAppend = new WeakMap<Session, UserMessage['id']>()
     disposers.push(ctx.on('session/event', (session, event) => {
       // A parent-owned subagent/catalog fact is a membership-change node.
       if (event.type === 'subagent/catalog') nativeCounter.catalog(String(session.id), event.data.childId === undefined ? undefined : String(event.data.childId))
       if (event.type !== 'user/message') return
       const message = event.data, attempt = noticeAttempts.get(message.id)
+      if (isOwnedSnapshot(message)) {
+        const agent = ctx.agents.get(session.id), step = agent && admittedSteps.get(agent)
+        if (agent?.session === session && step !== undefined && lastCountedAppend.get(session) !== message.id
+          && active.snapshotAdmissible?.(agent, step, message) === true) {
+          lastCountedAppend.set(session, message.id)
+          recordConsumption('nativeAppends')
+        }
+      }
       if (!attempt || session !== attempt.actualAgent.session || message.source.kind !== 'mattpocock-controls-notification') return
       const source = message.source
       if (source.form !== 'notice' || source.notificationId !== attempt.input.notificationId || source.ownerSessionId !== session.id || source.instrumentInstanceId !== attempt.input.instrumentInstanceId || source.businessRevision !== attempt.input.businessRevision || source.authorPrincipalId !== attempt.input.authorPrincipalId) return
@@ -2729,7 +2761,6 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     }))
     // The host may assemble one model request several times (and a PTC step may complete several
     // nested dispatches); all of them share the same turn:step identity, which is the delivery step.
-    const admittedSteps = new WeakMap<Agent, string>()
     const warnedReplay = new WeakMap<Session, Set<string>>()
     const reconcileSilentReplay = (agent: Agent, turn: number, step: number): boolean => {
       if (!(agent.session instanceof Session)) return false
