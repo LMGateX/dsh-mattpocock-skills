@@ -13,13 +13,13 @@ import { SessionInstruments } from './controls/instruments.js'
 import { OwnerDecisionPolicyStore, ownerDecisionPolicyTableName, parseOwnerDecisionPolicyDocument } from './controls/owner-decision-policy.js'
 import { evaluateOwnerDecisionPolicy, parseOwnerDecisionPolicySaveRequest } from './controls/recommendation-contract.js'
 import type { OwnerDecisionPolicyState, OwnerDecisionPolicySnapshot, OwnerDecisionPolicyPublic } from './controls/recommendation-contract.js'
-import type { InstrumentAuthority, InstrumentScope, InstrumentCurrentSnapshot } from './controls/instruments.js'
+import type { InstrumentAuthority, InstrumentScope, InstrumentCurrentSnapshot, InstrumentModelCurrent } from './controls/instruments.js'
 import { modelBackendDiagnostic, modelDiagnosticCode, modelObservationDiagnostic, modelSource, sourceKey, sourceVersion } from './model-tools.js'
 import type { ModelIdentity, ModelSource, ModelRow, ModelCollection, ModelCurrent } from './model-tools.js'
 import { isRecordQueryKind, RecordRequestError } from './model-tool-contract.js'
 import type { RecordQueryKind } from './model-tool-contract.js'
 import { SessionWindows, parseWindowDocument } from './controls/windows.js'
-import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest } from './controls/windows.js'
+import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest, WindowModelRows } from './controls/windows.js'
 import { InstrumentConsumption } from './controls/consumption.js'
 import type { ConsumptionIdentity, ConsumptionProgramPort, ConsumptionReadTiming, ConsumptionSnapshot } from './controls/consumption.js'
 import { createResourceModule, ResourceError, parseResourceDocument } from './controls/resources.js'
@@ -671,7 +671,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     catch{return null}
   }
   /** Held T slots whose ticket already sits in a terminal status: the agent releases them, nothing else does. */
-  function pendingReleaseFor(records:ConsumptionSnapshot['records'],windows:RuntimeSnapshot['windows']):readonly {readonly workflowId:string;readonly localTicketId:string;readonly generation:number;readonly label:string|null}[] {
+  function pendingReleaseFor(records:Pick<NonNullable<ConsumptionSnapshot['records']>,'workflows'|'tickets'>|null,windows:Pick<NonNullable<RuntimeSnapshot['windows']>,'tickets'>|null):readonly {readonly workflowId:string;readonly localTicketId:string;readonly generation:number;readonly label:string|null}[] {
     if(records===null||windows===null)return []
     const terminal=new Map<string,Map<string,Map<string,string>>>()
     for(const flow of records.workflows){
@@ -969,13 +969,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(canonical(current)!==canonical(expected))throw new ControlsError('revision-conflict','model identity or authorization changed')
   }
   const recordKinds=['workflow','ticket','task-reference','decision','status-count'] as const
-  const recordSources=(records:InstrumentCurrentSnapshot,ownerDecisionPolicy:OwnerDecisionPolicyPublic|undefined,kind?:typeof recordKinds[number]):ModelRow[]=>{
+  const recordSources=(records:InstrumentCurrentSnapshot|InstrumentModelCurrent,ownerDecisionPolicy:OwnerDecisionPolicyPublic|undefined,kind?:typeof recordKinds[number]):ModelRow[]=>{
     const sources={
-      workflow:()=>records.workflows.map(row=>({...modelSource('records',['workflow',row.workflowId],row.revision,row),recordId:row.workflowId,workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,revision:row.revision,title:row.value.title}})),
-      ticket:()=>records.tickets.map(row=>({...modelSource('records',['ticket',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,title:row.value.title,statuses:row.value.statuses}})),
-      'task-reference':()=>records.taskReferences.map(row=>({...modelSource('records',['task-reference',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{kind:'task-reference',workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,label:row.value.label,source:row.value.source,locator:row.value.locator,sourceObservation:'authored-unverified'}})),
-      decision:()=>records.decisions.map(row=>({...modelSource('records',['decision',row.workflowId,row.decisionId],sourceVersion([row.revision,records.viewerRevision,ownerDecisionPolicy]),row),recordId:JSON.stringify([row.workflowId,row.decisionId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,decisionId:row.decisionId,revision:row.revision,question:row.value.question,status:row.value.status,pending:row.value.pending,awaitingImplementation:row.value.awaitingImplementation,view:row.view,recommendationSupport:row.recommendationSupport,policyBinding:row.policyBinding,policySelection:row.policySelection}})),
-      'status-count':()=>records.summary.statusCounts.map(value=>({...modelSource('records',['status-count',value.workflowId,value.axisKey],records.revision,value),recordId:JSON.stringify([value.workflowId,value.axisKey]),workflowId:value.workflowId,durable:true,preview:{...value}})),
+      workflow:()=>('workflows' in records?records.workflows:[]).map(row=>({...modelSource('records',['workflow',row.workflowId],row.revision,row),recordId:row.workflowId,workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,revision:row.revision,title:row.value.title}})),
+      ticket:()=>('tickets' in records?records.tickets:[]).map(row=>({...modelSource('records',['ticket',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,title:row.value.title,statuses:row.value.statuses}})),
+      'task-reference':()=>('taskReferences' in records?records.taskReferences:[]).map(row=>({...modelSource('records',['task-reference',row.workflowId,row.localTicketId],row.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{kind:'task-reference',workflowId:row.workflowId,localTicketId:row.localTicketId,revision:row.revision,label:row.value.label,source:row.value.source,locator:row.value.locator,sourceObservation:'authored-unverified'}})),
+      decision:()=>('decisions' in records?records.decisions:[]).map(row=>({...modelSource('records',['decision',row.workflowId,row.decisionId],sourceVersion([row.revision,records.viewerRevision,ownerDecisionPolicy]),row),recordId:JSON.stringify([row.workflowId,row.decisionId]),workflowId:row.workflowId,durable:true,preview:{workflowId:row.workflowId,decisionId:row.decisionId,revision:row.revision,question:row.value.question,status:row.value.status,pending:row.value.pending,awaitingImplementation:row.value.awaitingImplementation,view:row.view,recommendationSupport:row.recommendationSupport,policyBinding:row.policyBinding,policySelection:row.policySelection}})),
+      'status-count':()=>('summary' in records?records.summary.statusCounts:'statusCounts' in records?records.statusCounts:[]).map(value=>({...modelSource('records',['status-count',value.workflowId,value.axisKey],records.revision,value),recordId:JSON.stringify([value.workflowId,value.axisKey]),workflowId:value.workflowId,durable:true,preview:{...value}})),
     }
     return kind===undefined?recordKinds.flatMap<ModelRow>(key=>sources[key]()):sources[kind]()
   }
@@ -1010,25 +1010,33 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       signal.throwIfAborted()
       if(error instanceof ControlsError&&['access-denied','unknown-session','unknown-workspace','association-conflict','feature-disabled','revision-conflict'].includes(error.code))throw error
     }
-    let records:InstrumentCurrentSnapshot|null=null,windowView:RuntimeSnapshot['windows']=null
-    if(recordKinds.some(wants)||wants('pending-release')){
-      try{records=await instruments.readCurrent(caller.principalId,sessionId,signal)}catch(error){checkSourceFailure(error);health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
+    let records:InstrumentCurrentSnapshot|InstrumentModelCurrent|null=null,windowView:RuntimeSnapshot['windows']=null,windowRows:WindowModelRows|null=null
+    const recordSelection=selectedKind==='pending-release'?selectedKind:recordKinds.find(kind=>kind===selectedKind)
+    if(withHealth||recordSelection!==undefined){
+      try{
+        records=recordSelection===undefined?await instruments.readCurrent(caller.principalId,sessionId,signal):await instruments.readModelCurrent(caller.principalId,sessionId,recordSelection,signal)
+      }catch(error){checkSourceFailure(error);health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
       for(const kind of recordKinds)if(wants(kind)){
         const version=kind==='status-count'?records?.revision??null:records===null?null:[records.revision,records.viewerRevision,...(kind==='decision'?[ownerDecisionPolicy]:[])]
         add(kind,records===null?[]:recordSources(records,ownerDecisionPolicy,kind),version,records===null?'unknown':'current')
       }
     }
-    if(wants('window-ticket')||wants('window-execution')||wants('pending-release')||(wants('native-stop')&&coordinator)){
-      try{windowView=await windows.read(caller.principalId,sessionId,signal)}catch(error){checkSourceFailure(error);health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
-    }
-    if(wants('window-ticket'))add('window-ticket',windowView?.tickets.map(row=>({...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowView!.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
-    if(wants('window-execution'))add('window-execution',windowView?.executions.map(row=>({...modelSource('windows',['execution',row.executionId],windowView!.revision,row),recordId:row.executionId,durable:true,preview:{...row}}))??[],windowView?.revision??null,windowView===null?'unknown':'current')
-    let stopFacts:readonly NativeSubagentStop[]|undefined
-    if(coordinator&&wants('native-stop')){
+    const readStops=():readonly NativeSubagentStop[]|undefined=>{
+      if(!coordinator||!wants('native-stop'))return undefined
       // The counter's witnessed outcomes are independent of durable window leases,
       // the binding ledger, and created-tree observations. Read the actual source.
-      try{stopFacts=ports.nativeSubagentStops?.(view.instance.ownerSessionId)}catch(error){checkSourceFailure(error)}
+      try{return ports.nativeSubagentStops?.(view.instance.ownerSessionId)}catch(error){checkSourceFailure(error);return undefined}
     }
+    let stopFacts=withHealth?undefined:readStops()
+    const needTickets=wants('window-ticket')||wants('pending-release'),needExecutions=wants('window-execution')||(stopFacts?.length??0)>0
+    if(withHealth||needTickets||needExecutions){
+      try{
+        windowRows=withHealth?(windowView=await windows.read(caller.principalId,sessionId,signal)):await windowsProgram.readModelRows(caller.principalId,sessionId,{tickets:needTickets,executions:needExecutions},signal)
+      }catch(error){checkSourceFailure(error);health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
+    }
+    if(wants('window-ticket'))add('window-ticket',windowRows?.tickets?.map(row=>({...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowRows!.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{...row}}))??[],windowRows?.revision??null,windowRows?.tickets===undefined?'unknown':'current')
+    if(wants('window-execution'))add('window-execution',windowRows?.executions?.map(row=>({...modelSource('windows',['execution',row.executionId],windowRows!.revision,row),recordId:row.executionId,durable:true,preview:{...row}}))??[],windowRows?.revision??null,windowRows?.executions===undefined?'unknown':'current')
+    if(withHealth)stopFacts=readStops()
     const enrichStops=(stopFacts?.length??0)>0
     let runtime:RuntimeDocument|undefined,runtimeMissing:string|undefined
     if(withHealth||(coordinator&&(wants('worktree-observation')||wants('native-execution')||enrichStops))){
@@ -1087,20 +1095,22 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       addEnriched('native-execution',nativeRows,nativeRows.map(row=>[row.key,row.sourceVersion]),bindingMissing)
     }else if(coordinator&&wants('native-execution'))add('native-execution',[],null,'unknown',runtimeMissing)
     if(wants('pending-release')){
-      const releases=records===null||windowView===null?[]:pendingReleaseFor(records as unknown as NonNullable<RuntimeSnapshot['records']>,windowView)
-      add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion([records?.revision,windowView?.revision]),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),[records?.revision,windowView?.revision],records===null||windowView===null?'unknown':'current')
+      const source=records!==null&&'workflows' in records&&'tickets' in records?records:null,tickets=windowRows?.tickets
+      const releases=pendingReleaseFor(source,tickets===undefined?null:{tickets})
+      const cut=[records?.revision,windowRows?.revision]
+      add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion(cut),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),cut,source===null||tickets===undefined?'unknown':'current')
     }
     const stops=(stopFacts??[]).map(stop=>{
       const managed=managedExecutions.get(stop.sessionId)
       const binding=runtime?.bindings.find(row=>row.sessionId===stop.sessionId&&row.instrumentInstanceId===view.instance.instrumentInstanceId&&!row.released)
-      const lease=binding===undefined?undefined:windowView?.executions.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
-      const lane=managed?.token.instrumentInstanceId===view.instance.instrumentInstanceId?{lane:{workflowId:managed.workflowId,localTicketId:managed.localTicketId}}:lease!==undefined?{lane:{workflowId:lease.workflowId,localTicketId:lease.localTicketId}}:runtime===undefined||windowView===null?{}:{lane:null}
+      const lease=binding===undefined?undefined:windowRows?.executions?.find(row=>row.executionId===binding.executionId&&row.instrumentInstanceId===binding.instrumentInstanceId&&row.generation===binding.generation)
+      const lane=managed?.token.instrumentInstanceId===view.instance.instrumentInstanceId?{lane:{workflowId:managed.workflowId,localTicketId:managed.localTicketId}}:lease!==undefined?{lane:{workflowId:lease.workflowId,localTicketId:lease.localTicketId}}:runtime===undefined||windowRows?.executions===undefined?{}:{lane:null}
       const createdWorktrees=observationMissing!==undefined?{}:{createdWorktrees:observationRows.filter(row=>row.value.creatorSessionId===stop.sessionId).map(row=>({path:row.value.path,branch:row.value.branch,businessState:row.value.business.state}))}
       return modelNativeStop({...stop,...lane,...createdWorktrees})
     })
     if(coordinator&&wants('native-stop')){
       const stopRows=stops.map((row,index)=>({...modelSource('native-stop',[row.sessionId,index],sourceVersion(row),row),recordId:row.sessionId,durable:false,preview:{...row}}))
-      const missing=enrichStops ? [windowView===null?'windows-source-unavailable':undefined,runtimeMissing,observationMissing].filter(Boolean).join('; ')||undefined : undefined
+      const missing=enrichStops ? [windowRows?.executions===undefined?'windows-source-unavailable':undefined,runtimeMissing,observationMissing].filter(Boolean).join('; ')||undefined : undefined
       if(stopFacts===undefined)add('native-stop',[],null,'unknown','native-stop-source-unavailable')
       else addEnriched('native-stop',stopRows,stops,missing)
     }
@@ -1125,10 +1135,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     if(withHealth)add('health',health.map((row,index)=>({...modelSource('health',[row.scope,index],sourceVersion(row),row),recordId:String(index),durable:false,preview:row})),health)
     signal.throwIfAborted()
-    assertProjectionScope({records,windows:windowView},who.scope)
+    assertProjectionScope({records,windows:windowRows},who.scope)
+    if([records,windowRows].some(row=>row!==null&&canonical(row.instance)!==canonical(who.instance)))throw new ControlsError('revision-conflict','model source instance changed')
     await validateModelIdentity(caller,sessionId,who,signal)
     if(ownerDecisionPolicy!==undefined&&sourceVersion(ownerDecisionPolicy)!==sourceVersion(await readOwnerPolicy((await modelIdentity(caller,sessionId,signal)).view,signal)))throw new ControlsError('revision-conflict','owner policy source changed during model projection')
-    return {...who,...(overview&&ownerDecisionPolicy!==undefined?{ownerDecisionPolicy}:{}),policy:view.policy,revisions:{configuration:view.policy.configurationRevision,records:records?.revision??null,business:records?.businessRevision??null,viewer:records?.viewerRevision??null,windows:windowView?.revision??null},records:records===null?null:{capabilities:records.capabilities,localCoverage:'local-current',sourceObservation:'authored-unverified',revision:records.revision,businessRevision:records.businessRevision,viewerRevision:records.viewerRevision,summary:{...records.summary,statusCounts:undefined}},windows:windowView===null?null:{revision:windowView.revision,configurationRevision:windowView.configurationRevision,status:windowView.status,reason:windowView.reason,runtimeKnowledge:windowView.runtimeKnowledge,T:windowView.T,S:windowView.S},nativeCount:windowView?.nativeBaseline??null,collections}
+    return {...who,...(overview&&ownerDecisionPolicy!==undefined?{ownerDecisionPolicy}:{}),policy:view.policy,revisions:{configuration:view.policy.configurationRevision,records:records?.revision??null,business:records?.businessRevision??null,viewer:records?.viewerRevision??null,windows:windowRows?.revision??null},records:records===null||!('summary' in records)?null:{capabilities:records.capabilities,localCoverage:'local-current',sourceObservation:'authored-unverified',revision:records.revision,businessRevision:records.businessRevision,viewerRevision:records.viewerRevision,summary:{...records.summary,statusCounts:undefined}},windows:windowView===null?null:{revision:windowView.revision,configurationRevision:windowView.configurationRevision,status:windowView.status,reason:windowView.reason,runtimeKnowledge:windowView.runtimeKnowledge,T:windowView.T,S:windowView.S},nativeCount:windowView?.nativeBaseline??null,collections}
   }).catch(error=>{signal.throwIfAborted();throw error})
   const modelReadSource=async(caller:HostCaller,sessionId:string,selector:{domain:string;key:string},signal:AbortSignal)=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal),domain=selector.domain,key=selector.key
@@ -1177,7 +1188,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     signal.throwIfAborted();return {identity:who,source}
   }).catch(error=>{signal.throwIfAborted();throw error})
   /** Every body must belong to the same authorization cut as its cache/publication key. */
-  const assertProjectionScope=(value:Pick<ConsumptionSnapshot,'records'|'windows'> & {readonly assignment?:RuntimeSnapshot['assignment']},permission:InstrumentScope):void=>{
+  const assertProjectionScope=(value:{readonly records:{readonly scope:InstrumentScope}|null;readonly windows:{readonly scope:InstrumentScope}|null;readonly assignment?:RuntimeSnapshot['assignment']},permission:InstrumentScope):void=>{
     const token=sourceVersion(permission)
     if(value.records!==null&&sourceVersion(value.records.scope)!==token||value.windows!==null&&sourceVersion(value.windows.scope)!==token||permission.kind==='assigned'&&value.assignment!==undefined&&sourceVersion({kind:'assigned',...value.assignment})!==token)throw new ControlsError('revision-conflict','snapshot authorization cut changed')
   }

@@ -102,7 +102,7 @@ test('a native-stop page keeps witnessed outcomes when worktree enrichment is un
   assert.equal(page.rows[0].outcome, 'error')
   assert.equal(page.rows[0].createdWorktrees, undefined, 'unreadable tree enrichment must not claim none')
   assert.doesNotMatch(JSON.stringify(page), /synthetic backend diagnostic/)
-  assert.deepEqual(calls.filter(name => !name.startsWith('runtime_')), ['native-count', 'windows', 'worktree_observations'])
+  assert.deepEqual(calls.filter(name => !name.startsWith('runtime_')), ['windows', 'worktree_observations'])
 })
 
 async function modelRead(f, query, agent = f.root) {
@@ -183,6 +183,51 @@ test('mounted selected pages keep their CAS revisions and separate FIFO, project
   const write = await f.execute('mattpocock_record', { request: { action: 'apply', command: { action: 'put-workflow', operationId: 'from-page-cas', expectedRevision: page.revisions.business, workflowId: 'next-flow', value: workflow } } })
   assert.equal(write.error, undefined)
   assert.equal(write.value.businessRevision, 7)
+})
+
+test('mounted record pages skip unrelated owner decision policy and live occupancy sources', async t => {
+  let decisionPolicyReads = 0, nativeActivityReads = 0
+  const f = await mountedFixture(t, { runtimeCreated(_runtime, ports) {
+    const open = ports.openUnitStorage.bind(ports)
+    ports.openUnitStorage = async (name, parse) => {
+      const store = await open(name, parse)
+      if (name.startsWith('owner_decision_policy_')) {
+        const read = store.read.bind(store)
+        store.read = (...args) => { decisionPolicyReads++; return read(...args) }
+      }
+      return store
+    }
+    const native = ports.nativeSubagentActivity.bind(ports)
+    ports.nativeSubagentActivity = (...args) => { nativeActivityReads++; return native(...args) }
+  } })
+  await f.saveEnabledFixturePolicy(policy())
+  await f.runtime.applyInstrument(caller('root'), 'root', { action: 'put-workflow', operationId: 'no-broadcast', expectedRevision: 0, workflowId: 'flow', value: workflow }, signal())
+  await t.test('record rows', async () => {
+    for (const kind of ['workflow', 'ticket', 'task-reference', 'status-count']) {
+      decisionPolicyReads = 0; nativeActivityReads = 0
+      const page = await modelRead(f, { kind })
+      assert.equal(page.coverage, 'current')
+      assert.equal(decisionPolicyReads, 0, kind + ' must not load owner decision policy')
+      assert.equal(nativeActivityReads, 0, kind + ' must not sample native S occupancy')
+    }
+  })
+  await t.test('window rows and release obligations', async () => {
+    for (const kind of ['window-ticket', 'window-execution', 'pending-release']) {
+      decisionPolicyReads = 0; nativeActivityReads = 0
+      const page = await modelRead(f, { kind })
+      assert.equal(page.coverage, 'current')
+      assert.equal(nativeActivityReads, 0, kind + ' must not sample native S occupancy')
+      assert.equal(decisionPolicyReads, 0, kind + ' must not load owner decision policy')
+      if (kind === 'pending-release') {
+        assert.equal(page.revisions.business, 1)
+        assert.equal(typeof page.revisions.windows, 'number')
+      }
+    }
+  })
+  await modelRead(f, { kind: 'decision' })
+  assert(decisionPolicyReads > 0, 'decision reads must retain their actual policy source')
+  await modelRead(f)
+  assert(nativeActivityReads > 0, 'the full overview still observes live S occupancy')
 })
 
 test('record model read alone recovers current window knowledge without preStep or consumed injection', async t => {
