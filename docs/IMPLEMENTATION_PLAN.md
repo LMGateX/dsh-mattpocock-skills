@@ -4,6 +4,12 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="input-summary-release-gates"></a>
+
+## 输入区摘要首屏与策略核验发版门禁（2026-12-03）
+
+- 原生 slot／挂载 Remote 的隔离回归固定首屏许可、旧内容撤下、输入焦点和草稿、单次策略重核、取消和排队撤权。精确 DSH `0.2.3-alpha.3` 全量源测试、严格 Host／Client、生成字节、vendor、唯一归档和双渠道隔离 Headless 全绿后，非强制原子推送 `main` 与新 annotated tag。GitHub 预发布不替换稳定 latest；下载五资产并重验严格式和双渠道注册表，官方 Plugin Manager 安装下载验证的同一制品，核对应用回执、安装字节与原 Web 进程。登录态页面和真实会话耗时单独报告。
+
 <a id="consumption-read-boundary-gates"></a>
 
 ## 消费只读与补录写前取消门禁（2026-12-03）

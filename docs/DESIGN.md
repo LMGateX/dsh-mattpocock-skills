@@ -12,6 +12,12 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 输入区摘要首屏与策略短暂失读（2026-12-03）
+
+沿用[摘要读取契约](<SUMMARY_READS.md#input-summary-first-paint-and-policy-verification>)：核实当前会话已获显示许可后，完整读取等待期间展示无正文、计数或操作的加载状态。宿主轻量摘要一次暂缺当前策略证明，允许在同一调用预算内按原 FIFO 重新授权重读一次；明确关闭、撤权或工作区不匹配不重试，核验仍缺失不显示，不以旧策略托底。初次屏幕空白和误隐藏的机械复现不证明现场十秒的组成。
+
+所有者明确授权非强制推送、发布 `v0.24.0-alpha.7` GitHub 预发布及下载回验后安装到现有本机 Web Profile，执行[发版门禁](<IMPLEMENTATION_PLAN.md#input-summary-release-gates>)。不重启、不改宿主 SDK、业务数据、Remote wire、模型消费期限或 vendor／channel／provider，不进行 npm publish。
+
 ## 消费等待边界：只读不是提交，准备不是写入（2026-12-03）
 
 在既有 [alpha.5 契约](<ALPHA5_AUDIT_FIXES.md>)上继续完成两处隔离修正：工作树登记 `read` 不登记持久提交或产生虚假提交失败；历史补录中已打开的纯读准备可在取消时释放等待，并在发出 CAS 前重验当前协作许可、检查取消。正常读取仍服从原全局 policy/grant 顺序；身份、工作区、被允许的 coordinator scope 在读取和发布时重验。初次登记、打开持久源的未知副作用、已发出的 CAS 及其不确定结果不得当作纯读取或绕开。按原刷新门槛补捕获，已落盘历史不改写。
