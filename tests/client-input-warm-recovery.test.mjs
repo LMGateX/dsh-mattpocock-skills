@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+
+const hostRoot = process.env.DSH_RECOVERY_HOST_ROOT ?? process.env.DSH_CONTROLS_HOST_ROOT
+if (!hostRoot && process.env.DSH_RECOVERY_NATIVE_REQUIRED === '1') throw new Error('Native input recovery requires an explicit isolated DSH host')
+const native = { skip: !hostRoot ? 'Set DSH_RECOVERY_HOST_ROOT for actual native SlotCore input recovery; no substitute ran' : false }
+const { activation, React, window, snapshot, summary, ok, closeFixture } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
+if (closeFixture) after(closeFixture)
+
+const sectionSelector = '[aria-label="协作进度摘要"]'
+const entrySelector = '[aria-label="查看待你裁决事项"]'
+const draft = 'Unsent composer fixture draft'
+const version = 'a'.repeat(64)
+const turn = () => new Promise(resolve => setImmediate(resolve))
+
+// Native apply/inject supplies the real InputSummary and its app-wide observer.
+// Drive only public time, DOM events, and transport requests/replies.
+async function inputFixture(t, view) {
+  const { createRoot } = await import('react-dom/client')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+  const instance = await activation(view)
+  instance.summaryMode = 'pending'
+  const container = window.document.createElement('div')
+  window.document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    try {
+      await React.act(async () => root.unmount())
+      await instance.dispose()
+      container.remove()
+      assert.deepEqual(instance.openedTabs, [], 'recovery must not navigate')
+    } finally { t.mock.timers.reset() }
+  })
+  const seat = instance.seats[0], sessionId = instance.view.sessionId
+  const advance = async (at, deliver = true) => {
+    await React.act(async () => {
+      t.mock.timers.setTime(at)
+      if (deliver) t.mock.timers.tick(0)
+      await turn()
+    })
+  }
+  async function mount() {
+    await React.act(async () => root.render(React.createElement(React.Fragment, null,
+      React.createElement(seat.component, { sessionId, ...seat.inject(sessionId), key: 'summary' }),
+      React.createElement('textarea', { key: 'composer', 'aria-label': 'composer fixture' }))))
+    const composer = container.querySelector('textarea')
+    composer.value = draft; composer.focus()
+    return () => {
+      assert.strictEqual(container.querySelector('textarea'), composer, 'same composer node')
+      assert.equal(composer.value, draft)
+      assert.strictEqual(window.document.activeElement, composer, 'same focus')
+    }
+  }
+  return { instance, sessionId, advance, mount, section: () => container.querySelector(sectionSelector) }
+}
+
+async function reply(call) {
+  assert.ok(call, 'a real summary request must precede its simulated transport reply')
+  const rows = call.request.sessions.map(({ sessionId, version: known }) => known === version
+    ? { sessionId, status: 'unchanged', version }
+    : { sessionId, status: 'current', version, summary: summary(snapshot(sessionId)) })
+  await React.act(async () => { call.resolve(ok({ rows })); await turn() })
+  return rows
+}
+
+test('native warm input drops an expired confirmation and recovers at the delayed healthy reply', native, async t => {
+  const f = await inputFixture(t), pending = f.instance.pendingSummaries
+  const checkComposer = await f.mount()
+  await f.advance(0)
+  assert.deepEqual(pending.map(call => call.request.sessions), [[{ sessionId: f.sessionId }]])
+  await reply(pending[0])
+  const oldSection = f.section()
+  assert.ok(oldSection?.querySelector(entrySelector), 'authorized content was already shown at 0s')
+  checkComposer()
+
+  // The foreground poll is due at 5s, but the event loop cannot dispatch it until 8s.
+  await f.advance(5_000, false)
+  assert.equal(pending.length, 1)
+  await f.advance(8_000)
+  assert.equal(pending.length, 2)
+  const sent = pending[1]
+  assert.deepEqual(sent.request.sessions.map(row => row.sessionId), [f.sessionId])
+  assert.strictEqual(f.section(), oldSection)
+  checkComposer()
+
+  await f.advance(15_000)
+  assert.equal(f.section(), null, 'no shell, old data or action without the current lightweight proof')
+  assert.equal(oldSection.isConnected, false)
+  assert.equal(sent.signal.aborted, false, 'the physical read is still before its 18s deadline')
+  checkComposer()
+
+  await f.advance(15_200)
+  const [row] = await reply(sent)
+  await f.advance(15_200)
+  checkComposer()
+  assert.ok(f.section()?.querySelector(entrySelector), `healthy ${row.status} at 15.2s must not leave the input blank for five more seconds`)
+  assert.equal(row.status, 'current', 'a late dispatch must omit the version and request fresh bytes')
+  assert.deepEqual(sent.request.sessions, [{ sessionId: f.sessionId }])
+  assert.equal(pending.length, 2, 'fresh bytes need no extra lightweight RPC')
+})
+
+test('native warm input keeps exactly the same DOM on unchanged before confirmation expiry', native, async t => {
+  const f = await inputFixture(t), pending = f.instance.pendingSummaries
+  const checkComposer = await f.mount()
+  await f.advance(0); await reply(pending[0])
+  const section = f.section(), action = section?.querySelector(entrySelector)
+  assert.ok(action, 'warm authorized content is interactive')
+  await f.advance(5_000)
+  assert.deepEqual(pending[1]?.request.sessions, [{ sessionId: f.sessionId, version }])
+  await f.advance(14_900)
+  assert.equal((await reply(pending[1]))[0].status, 'unchanged')
+  await f.advance(15_000)
+  assert.strictEqual(f.section(), section, 'healthy unchanged is not a remount')
+  assert.strictEqual(section.querySelector(entrySelector), action)
+  assert.equal(pending.length, 2, 'matching unchanged needs no extra RPC')
+  checkComposer()
+})
+
+test('the mounted native input goes first when a physical slot opens ahead of overdue background rows', native, async t => {
+  const f = await inputFixture(t), { instance } = f, pending = instance.pendingSummaries
+  const ordinarySeat = instance.seats[3]
+  // Hold rows through normal native injections; no InputSummary is mounted for them.
+  const rows = Array.from({ length: 64 }, (_, i) => ordinarySeat.inject('background-' + i).summary)
+  for (const row of rows) t.after(row.retain())
+  await f.advance(0)
+  assert.equal(pending.length, 2)
+  assert.deepEqual(pending.map(call => call.request.sessions.length), [32, 32])
+  await reply(pending[0]); await reply(pending[1])
+
+  await f.advance(500)
+  const checkComposer = await f.mount()
+  await f.advance(500)
+  assert.deepEqual(pending[2]?.request.sessions, [{ sessionId: f.sessionId }])
+  await reply(pending[2])
+  assert.ok(f.section()?.querySelector(entrySelector))
+
+  await f.advance(5_000)
+  assert.equal(pending.length, 5, 'both physical slots contain already-sent background polls')
+  const first = pending[3], other = pending[4]
+  assert.equal(other.signal.aborted, false)
+  await f.advance(5_250)
+  // An explicit, ordinary refresh makes the first batch obsolete. Its transport is
+  // intentionally noncooperative, leaving its now-overdue members ahead of input by age.
+  const firstIds = new Set(first.request.sessions.map(row => row.sessionId))
+  for (const row of rows) if (firstIds.has(row.sessionId)) row.refresh()
+  await f.advance(5_500)
+  assert.equal(first.signal.aborted, true)
+  assert.equal(pending.length, 5, 'neither a priority claim nor an abort releases a physical slot')
+  await f.advance(8_000)
+  await reply(first); await f.advance(8_000)
+  assert.equal(pending.length, 6, 'one settlement releases just one slot')
+  const selected = pending[5]
+  const selectedIds = selected.request.sessions.map(row => row.sessionId)
+  assert.ok(selectedIds.includes(f.sessionId), 'the real mounted InputSummary must beat older ordinary waiters')
+  assert.deepEqual(selectedIds, [f.sessionId], 'the active input need not wait for a slow unrelated batch member')
+  await reply(selected); await f.advance(8_000)
+  const next = pending[6]
+  assert.ok(next?.request.sessions.some(row => firstIds.has(row.sessionId)), 'ordinary rows receive the slot after input recovery')
+  assert.ok(f.section()?.querySelector(entrySelector))
+  assert.equal(other.signal.aborted, false, 'priority never preempts an already-sent read')
+  checkComposer()
+})
+
+test('native input renewal and a versionless read both honor a policy write queued at the mounted Remote', {
+  skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'Set DSH_CONTROLS_HOST_ROOT to test the mounted SDK Remote FIFO',
+  timeout: 5_000,
+}, async t => {
+  const { mountedFixture, loadSDK, operator, policy, signal, deferred } = await import('./fixtures/runtime-host.mjs')
+  const host = await mountedFixture(t)
+  const enabled = policy(undefined, { display: { inputSummary: true } })
+  const saved = await host.saveEnabledFixturePolicy(enabled)
+  const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
+  const gateway = new TypertGatewayService(host.ctx, {})
+  const remote = (method, args, readSignal = signal()) => gateway.invoke({ namespace: 'mattpocockControls', method, args, peer: host.peer, signal: readSignal })
+  const sessionId = host.root.id
+  await remote('applyInstrument', { sessionId, command: { operationId: 'flow', expectedRevision: 0, workflowId: 'flow',
+    action: 'put-workflow', value: { title: 'Fixture workflow', axes: [] } } })
+  await remote('applyInstrument', { sessionId, command: { operationId: 'matter', expectedRevision: 1, workflowId: 'flow', decisionId: 'D',
+    action: 'put-decision', value: { question: 'Fixture decision', status: 'pending', pending: true, addressee: { kind: 'user' } } } })
+  const f = await inputFixture(t, await remote('readSession', { sessionId }))
+  const checkComposer = await f.mount(), pending = f.instance.pendingSummaries
+  await f.advance(0)
+  const query = (call) => remote('readSummaries', { request: call.request }, call.signal)
+  const initial = await query(pending[0]), [{ version: known }] = initial.rows
+  await React.act(async () => pending[0].resolve(ok(initial)))
+  const section = f.section()
+  assert.ok(section?.querySelector(entrySelector))
+  assert.deepEqual((await remote('readSummaries', { request: { sessions: [{ sessionId, version: known }] } })).rows,
+    [{ sessionId, status: 'unchanged', version: known }], 'a healthy known version would ordinarily be unchanged')
+
+  const admitted = deferred(), permit = deferred(), storage = host.mounted.ports.controlsStorage
+  const swap = storage.compareAndSwap.bind(storage)
+  storage.compareAndSwap = async (...args) => { admitted.resolve(); await permit.promise; return swap(...args) }
+  const write = host.runtime.savePolicy(operator, { ...enabled, extensionEnabled: false }, saved.revision, signal())
+  let conditional, fresh
+  try {
+    await Promise.race([admitted.promise, write.then(() => assert.fail('policy write must enter the CAS'))])
+    await f.advance(5_000)
+    assert.deepEqual(pending[1]?.request.sessions, [{ sessionId, version: known }])
+    const completions = []
+    conditional = query(pending[1]).then(value => { completions.push('known'); return value })
+    fresh = remote('readSummaries', { request: pending[0].request }).then(value => { completions.push('fresh'); return value })
+    await turn()
+    assert.deepEqual(completions, [], 'neither version form can pass a previously admitted policy write')
+    assert.strictEqual(f.section(), section)
+  } finally { permit.resolve(); await Promise.allSettled([write, conditional, fresh]) }
+  await write
+  const [knownResult, freshResult] = await Promise.all([conditional, fresh])
+  assert.deepEqual(knownResult, freshResult, 'both request forms get the same revoked policy, not an unchanged allow')
+  assert.equal(knownResult.rows[0].status, 'current')
+  assert.equal(knownResult.rows[0].summary.policy.collaborationEnabled, false)
+  assert.equal(knownResult.rows[0].summary.records, null)
+  await React.act(async () => pending[1].resolve(ok(knownResult)))
+  assert.equal(f.section(), null, 'no body or loading shell after display authorization is withdrawn')
+  assert.equal(section.isConnected, false)
+  checkComposer()
+})
