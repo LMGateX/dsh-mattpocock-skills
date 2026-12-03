@@ -15,11 +15,11 @@ const unitName = (kind, instance, length) => kind + '_' + createHash('sha256').u
 const ticketWrite = (sessionId, revision, localTicketId) => ({
   operationId: `${sessionId}-${localTicketId}`, expectedRevision: revision, workflowId: 'flow', localTicketId, action: 'put-ticket', value: ticket(),
 })
-const assertTimeout = messages => {
-  assert.equal(messages.length, 1)
-  assert.match(text(messages), /consumption-timeout/)
-  assert.doesNotMatch(text(messages), /Current runtime facts|原样业务报告|fixture private/)
-  assert.ok(Buffer.byteLength(text(messages)) <= 512)
+const assertSilentTimeout = (messages, samples) => {
+  assert.deepEqual(messages, [], 'no unverified facts or timeout diagnostic enters the model')
+  assert.equal(samples.at(-1)?.mode, 'refresh')
+  assert.equal(samples.at(-1)?.outcome, 'timeout')
+  assert.equal(samples.at(-1)?.stage, 'projection')
 }
 
 test('timed-out history catch-up releases other scopes without a late CAS; the next step retries once', { timeout: 8000 }, async t => {
@@ -46,12 +46,14 @@ test('timed-out history catch-up releases other scopes without a late CAS; the n
     try { return await read() } finally { physicalRead.resolve() }
   }
   history.compareAndSwap = (...args) => { writes++; return cas(...args) }
+  const samples = []
+  f.ports.reportConsumptionTiming = sample => samples.push(sample)
   const preparing = f.runtime.preStep(root, signal(), [], '1:1')
   let writing, consuming
   try {
     await entered.promise
     writing = f.runtime.applyInstrument(other, 'other', ticketWrite('other', independent.records.businessRevision, 'OTHER'), signal())
-    assertTimeout(await preparing)
+    assertSilentTimeout(await preparing, samples)
     consuming = f.runtime.preStep(other, signal(), [], '2:1')
     assert.match(text(await consuming), /Current runtime facts/, 'other scope is current while the abandoned read is still gated')
     assert.equal((await writing).snapshot.tickets[0].localTicketId, 'OTHER')
@@ -212,6 +214,8 @@ test('configuration catch-up abandons only its opened history read and leaves th
     try { return await read() } finally { physicalRead.resolve() }
   }
   history.compareAndSwap = (...args) => { writes++; return cas(...args) }
+  const samples = []
+  f.ports.reportConsumptionTiming = sample => samples.push(sample)
   const preparing = f.runtime.preStep(root, signal(), [], '3:1')
   let writing, consuming
   try {
@@ -219,7 +223,7 @@ test('configuration catch-up abandons only its opened history read and leaves th
     writing = f.runtime.applyInstrument(other, 'other', {
       operationId: 'other-policy-stage', expectedRevision: otherView.records.businessRevision, workflowId: 'flow', action: 'put-workflow', value: workflow,
     }, signal())
-    assertTimeout(await preparing)
+    assertSilentTimeout(await preparing, samples)
     consuming = f.runtime.preStep(other, signal(), [], '4:1')
     assert.match(text(await consuming), /Current runtime facts/, 'the permission FIFO is free before the stale read answers')
     await writing
@@ -267,11 +271,13 @@ for (const stage of ['scope', 'observation']) test(`an already-open runtime bind
       throw new Error('fixture private late runtime read fault')
     } finally { finished.resolve() }
   }
+  const samples = []
+  f.ports.reportConsumptionTiming = sample => samples.push(sample)
   const preparing = f.runtime.preStep(root, signal(), [], '1:1')
   let nextRead, write
   try {
     await entered.promise
-    assertTimeout(await preparing)
+    assertSilentTimeout(await preparing, samples)
     write = f.runtime.applyInstrument(other, 'other', ticketWrite('other', independent.records.businessRevision, 'AFTER-PREP'), signal())
     nextRead = f.runtime.preStep(other, signal(), [], '2:1')
     assert.match(text(await nextRead), /Current runtime facts/, 'an independent scope must render while the abandoned read is still gated')
@@ -315,6 +321,8 @@ for (const outcome of ['acknowledged', 'revision conflict', 'unknown acknowledge
         return committed
       } finally { order.push('CAS finished') }
     }
+    const samples = []
+    f.ports.reportConsumptionTiming = sample => samples.push(sample)
     const preparing = f.runtime.preStep(root, signal(), [], '5:1')
     let writing
     try {
@@ -323,7 +331,7 @@ for (const outcome of ['acknowledged', 'revision conflict', 'unknown acknowledge
         order.push('unrelated write finished')
         return result
       })
-      assertTimeout(await preparing)
+      assertSilentTimeout(await preparing, samples)
       await tick()
       assert.deepEqual(order, [], 'a submitted CAS must keep the shared effect permit')
       assert.equal(attempts, 1)

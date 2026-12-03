@@ -49,9 +49,7 @@ test('Host separates preparation, actual projection work and native committed ap
   assert.deepEqual(owned(await step(3)), [])
   await f.runtime.serializePolicyPermission(async () => {})
   stall = true
-  const [timeout] = owned(await step(4))
-  assert.match(timeout.content[0].text, /^Instrument state stale: consumption-timeout/)
-  f.root.session.append('user/message', timeout, { surfaceOp: 'append' })
+  assert.deepEqual(owned(await step(4)), [], 'a real timeout is measured but not proposed')
   stall = false; hold.resolve()
   assert.deepEqual(logs, [], 'no per-step logging or timer')
   shift += 31_000
@@ -63,8 +61,8 @@ test('Host separates preparation, actual projection work and native committed ap
   assert(totals.readAttempts >= 2)
   assert(totals.projectionBuilds >= 2)
   assert.equal(totals.timeouts, 1)
-  assert.equal(totals.candidates, 3)
-  assert.equal(totals.nativeAppends, 2)
+  assert.equal(totals.candidates, 2)
+  assert.equal(totals.nativeAppends, 1)
   await step(6)
   assert.equal(logs.length, 1, 'repeated steps within the window do not flood logs')
 })

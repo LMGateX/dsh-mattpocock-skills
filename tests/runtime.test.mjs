@@ -985,30 +985,29 @@ test('a failing refresh installs the stale notice once while it stays visible', 
   const repeated = await f.runtime.preStep(caller('root'), signal())
   assert.equal(repeated.length, 0, 'an identical stale notice already in context is not repeated')
 })
-test('a visible timeout emits one short warning, then reinstalls unchanged state on confirmed recovery', async t => {
+test('timeout freshness remains observable to programs without superseding visible state', async t => {
   const f = await ready(t, { known: true, consumptionTimeoutMs: 150 })
-  const root = caller('root'), visible = new Set()
+  const root = caller('root'), visible = new Set(), timings = []
   const read = f.ports.readPolicyGrants.bind(f.ports)
+  f.ports.reportConsumptionTiming = sample => timings.push(sample)
   f.ports.snapshotVisible = (_caller, _agent, message) => visible.has(message.id)
   await f.apply('put-ticket', { localTicketId: 'A', value: ticket('partial', 'previous-facts-must-not-be-retransmitted') })
   const [first] = await f.runtime.preStep(root, signal(), [], '10:1')
   assert.match(first.content[0].text, /previous-facts-must-not-be-retransmitted/)
   visible.add(first.id)
-  f.ports.readPolicyGrants = async () => { await new Promise(resolve => setTimeout(resolve, 250)); return read() }
+  const gate = deferred()
+  t.after(() => gate.resolve())
+  f.ports.readPolicyGrants = async () => { await gate.promise; return read() }
   await f.runtime.serializePolicyPermission(async () => {})
-  const [warning] = await f.runtime.preStep(root, signal(), [], '10:2')
-  assert.match(warning.content[0].text, /^Instrument state stale:.*consumption-timeout/)
-  assert.ok(Buffer.byteLength(warning.content[0].text) <= 512)
-  assert.doesNotMatch(warning.content[0].text, /previous-facts-must-not-be-retransmitted|Current runtime facts/)
-  visible.add(warning.id)
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:2'), [])
+  assert.equal(timings.at(-1)?.outcome, 'timeout')
+  assert.equal(timings.at(-1)?.stage, 'projection')
   assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:3'), [])
   f.ports.readPolicyGrants = read
+  gate.resolve()
   await f.runtime.serializePolicyPermission(async () => {})
-  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:4'), [], 'one successful read does not supersede the warning')
-  const [recovered] = await f.runtime.preStep(root, signal(), [], '10:5')
-  assert.equal(recovered.content[0].text, first.content[0].text, 'confirmed recovery reinstalls identical current facts once')
-  visible.add(recovered.id)
-  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:6'), [])
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:4'), [], 'no new action on successful recovery')
+  assert.deepEqual(await f.runtime.preStep(root, signal(), [], '10:5'), [])
 })
 test('cache hits do not perpetually extend a failed refresh', async t => {
   let now = 0
@@ -1031,6 +1030,8 @@ test('cache hits do not perpetually extend a failed refresh', async t => {
 
 test('a timed-out already-open grants read cannot keep unrelated permission work parked', async t => {
   const f = await ready(t, { known: true, consumptionTimeoutMs: 100 })
+  const timings = []
+  f.ports.reportConsumptionTiming = sample => timings.push(sample)
   const entered = deferred(), release = deferred()
   const read = f.ports.readPolicyGrants.bind(f.ports)
   f.ports.readPolicyGrants = async () => { entered.resolve(); await release.promise; return read() }
@@ -1039,18 +1040,20 @@ test('a timed-out already-open grants read cannot keep unrelated permission work
   try {
     await entered.promise
     effect = f.runtime.serializePolicyPermission(async () => 'permission-effect-settled')
-    const [warning] = await consuming
-    assert.match(warning.content[0].text, /consumption-timeout/)
+    assert.deepEqual(await consuming, [])
+    assert.equal(timings.at(-1)?.outcome, 'timeout')
+    assert.equal(timings.at(-1)?.stage, 'projection')
     const result = await Promise.race([effect, new Promise(resolve => { const timer = setTimeout(() => resolve('blocked'), 100); timer.unref() })])
     assert.equal(result, 'permission-effect-settled', 'only the read wait was abandoned; no accepted write was bypassed')
   } finally { release.resolve(); await effect }
 })
 
-test('an existing owner can receive a bounded warning while an unrelated commit holds the write FIFO', async t => {
+test('an admitted owner silently reaches its read deadline while an unrelated commit holds the write FIFO', async t => {
   let now = 0
   t.mock.method(performance, 'now', () => now)
   const f = await ready(t, { known: true, consumptionTimeoutMs: 150 })
-  const other = caller('other'), root = caller('root')
+  const other = caller('other'), root = caller('root'), timings = []
+  f.ports.reportConsumptionTiming = sample => timings.push(sample)
   await f.apply('put-workflow', { value: workflow }, 'other', other)
   assert.equal((await f.runtime.preStep(root, signal(), [], '30:1')).length, 1)
   const cas = f.instrumentStorage.compareAndSwap.bind(f.instrumentStorage)
@@ -1061,9 +1064,9 @@ test('an existing owner can receive a bounded warning while an unrelated commit 
   now = 2500 // Force an actual refresh rather than reuse the formerly verified read.
   const abort = AbortSignal.timeout(3000)
   try {
-    const [warning] = await f.runtime.preStep(root, abort, [], '30:2')
-    assert.match(warning.content[0].text, /consumption-timeout/)
-    assert.ok(Buffer.byteLength(warning.content[0].text) <= 512)
+    assert.deepEqual(await f.runtime.preStep(root, abort, [], '30:2'), [])
+    assert.equal(timings.at(-1)?.outcome, 'timeout')
+    assert.equal(timings.at(-1)?.stage, 'queue')
   } finally { release.resolve(); await write }
 })
 test('a rejected resource read never turns the next snapshot into unknown durability', async t => {

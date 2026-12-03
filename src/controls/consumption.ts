@@ -77,12 +77,14 @@ export interface ConsumptionOptions {
 export interface ConsumptionResult {
   /** null means unchanged successful facts; diagnostics are always explicit text. */
   readonly text: string | null
+  /** Program-only equality for recipient actions, never an authorization or delivery receipt. */
+  readonly actionKey?: string
   readonly snapshot?: ConsumptionSnapshot
   readonly freshness: 'current' | 'stale' | 'unavailable'
   readonly reason?: string
 }
 interface Commit { done: Promise<void>; failed: boolean }
-interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean; reason?: string }
+interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean; reason?: string; actionKey?: string }
 class ConsumptionFailure extends Error {
   constructor(readonly reason: string) { super(reason) }
 }
@@ -302,7 +304,7 @@ function executionHasObligation(snapshot: ConsumptionSnapshot, row: NativeExecut
     || (snapshot.records?.decisions ?? []).some(decision => decision.workflowId === lane.workflowId
       && (decision.value.pending === true || decision.value.awaitingImplementation === true))
 }
-function nativeExecutionFacts(snapshot: ConsumptionSnapshot): unknown {
+function actionableExecutions(snapshot: ConsumptionSnapshot): NativeExecutionView[] {
   const rows = snapshot.nativeExecutions ?? []
   const obligationsKnown = snapshot.records !== null && snapshot.windows !== null
     && snapshot.worktreeBindings !== undefined && snapshot.worktreeObservations !== undefined && snapshot.nativeStops !== undefined
@@ -310,7 +312,10 @@ function nativeExecutionFacts(snapshot: ConsumptionSnapshot): unknown {
   const ordinary = (row: NativeExecutionView): boolean => obligationsKnown
     && row.activity !== 'running' && ['ended', 'disposed'].includes(row.state)
     && row.outcome === 'completed' && !executionHasObligation(snapshot, row)
-  const important = sorted(rows.filter(row => !ordinary(row)), row => canonical([row.activity === 'running' ? 0 : row.outcome === null ? 2 : 1, row.sessionId]))
+  return sorted(rows.filter(row => !ordinary(row)), row => canonical([row.activity === 'running' ? 0 : row.outcome === null ? 2 : 1, row.sessionId]))
+}
+function nativeExecutionFacts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[]): unknown {
+  const rows = snapshot.nativeExecutions ?? []
   const projected = category(important, { kind: 'nativeExecutions' }, undefined, coverage(snapshot, 'native-executions', snapshot.nativeExecutions !== undefined)) as { rows?: unknown[] }
   if (rows.length === 0) return projected
   return { ...projected, rows: projected.rows ?? [], shown: projected.rows?.length ?? 0, total: rows.length,
@@ -320,7 +325,7 @@ function nativeExecutionFacts(snapshot: ConsumptionSnapshot): unknown {
       ? { historyQuery: { tool: 'mattpocock_history', action: 'query', query: { kind: 'native-execution', limit: 20 } } } : {}),
     currentFactsSignature: currentSignature(sorted(rows, row => row.sessionId)) }
 }
-function facts(snapshot: ConsumptionSnapshot): unknown {
+function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[]) {
   const records = snapshot.records
   const windows = snapshot.windows
   const taskReferencesAvailable = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
@@ -371,7 +376,7 @@ function facts(snapshot: ConsumptionSnapshot): unknown {
     nativeStops: category(sorted(snapshot.nativeStops ?? [], row => row.sessionId), { kind: 'native-stops' }, undefined,
       snapshot.sessionId !== snapshot.instance.ownerSessionId || records?.scope.kind === 'assigned' || windows?.scope.kind === 'assigned' ? 'restricted'
         : derivedCoverage(snapshot, 'native-stops', [['windows', windows !== null]], snapshot.nativeStops !== undefined)),
-    nativeExecutions: nativeExecutionFacts(snapshot),
+    nativeExecutions: nativeExecutionFacts(snapshot, important),
     pendingRelease: category(sorted(snapshot.pendingRelease ?? [], row => canonical([row.workflowId, row.localTicketId])), { kind: 'pending-release' }, undefined,
       derivedCoverage(snapshot, 'pending-release', [['records', records !== null], ['windows', windows !== null]], snapshot.pendingRelease !== undefined)),
     capabilities: category(sorted(snapshot.capabilities, row => row.key), { kind: 'capabilities' }),
@@ -379,6 +384,40 @@ function facts(snapshot: ConsumptionSnapshot): unknown {
       unknown: snapshot.health.filter(row => ['stale', 'unknown', 'unavailable', 'error', 'failed'].includes(row.status)).length }),
   }
 }
+/** Compare actionable owner state independently of the full, auditable representation.
+ * These are fresh verified facts, not claims that any historic message is ours or still visible. */
+function ownerActionKey(snapshot: ConsumptionSnapshot, projection: ReturnType<typeof facts>, important: readonly NativeExecutionView[]): string {
+  const { records, windows } = projection
+  const { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions, windows: effectiveLimits } = snapshot.policy
+  const decisionPolicy = snapshot.ownerDecisionPolicy
+  const native = snapshot.windows
+  const health = sorted(snapshot.health.filter(row => row.scope !== 'notifications'
+    || !['current', 'pending', 'accepted'].includes(row.status)), row => row.scope)
+  const obligations = sorted((snapshot.records?.decisions ?? []).filter(row => row.value.pending === true || row.value.awaitingImplementation === true),
+    row => canonical([row.workflowId, row.decisionId])).map(row => [row.workflowId, row.decisionId, row.revision])
+  return canonical({
+    policy: { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions,
+      limits: features.windows.requested ? effectiveLimits : null },
+    decisionPolicy: decisionPolicy?.status === 'active' ? decisionPolicy : decisionPolicy?.status,
+    delegateRegistered: projection.delegateRegistered,
+    records: records === null ? null : { capabilities: records.capabilities, workflows: records.workflows, tickets: records.tickets,
+      taskReferences: records.taskReferences, decisions: records.decisions },
+    obligations,
+    windows: windows === null || native === null ? null : { status: windows.status, reason: windows.reason,
+      runtimeKnowledge: { known: native.runtimeKnowledge.known, reason: native.runtimeKnowledge.reason },
+      T: windows.T, S: { capacity: native.S.capacity, available: native.S.available, used: native.S.used,
+        countKnown: native.S.countKnown, countReason: native.S.countReason },
+      tickets: windows.tickets, executions: windows.executions },
+    resources: projection.resources, contextConclusions: projection.contextConclusions, worktreeRelations: projection.worktreeRelations,
+    worktreeObservations: projection.worktreeObservations,
+    nativeStops: snapshot.nativeStops ?? null, nativeExecutionCoverage: coverage(snapshot, 'native-executions', snapshot.nativeExecutions !== undefined),
+    nativeExecutions: important, pendingRelease: snapshot.pendingRelease ?? null, capabilities: projection.capabilities, health,
+  })
+}
+
+// A snapshot is historical at the next action boundary, even if its text is still visible.
+const observationBoundary = 'Point-in-time only; use authoritative reads when the next action needs current facts.'
+
 /** One common decision protocol; only the presentation/wait fragments differ by preference. */
 function decisionGuidance(snapshot: ConsumptionSnapshot): string {
   const p = snapshot.policy
@@ -412,7 +451,7 @@ function referenceGuidance(snapshot: ConsumptionSnapshot): string {
 function protocol(snapshot: ConsumptionSnapshot): string {
   const p = snapshot.policy
   const managementOn = p.extensionEnabled && p.workspaceEnabled !== false
-  const lines = ['Instrument state: current effective policy supersedes earlier instrument instructions.',
+  const lines = ['Instrument state: current effective policy supersedes earlier instrument instructions.', observationBoundary,
     'Business records are author reports, not program execution/S receipts or physical resource proof. Skills, user agreements and task documents govern completion, delivery, pause, cancellation, reopening and questions.',
     "T and S are this session's configured limits; S is the host's live run status: all running descendants, not idle residents. countKnown false means S.used is a stated lower bound with the total unknown. S.depth structures that count by edge distance: direct=1, deeper>=2, unknown=unmeasurable; their sum=S.used, levels=exact distances, null=unavailable. Host capacity is pooled per continuable lineage; a grandchild consumes the same capacity as a direct child and every depth belongs in S. null means unknown, never zero; host permissions prevail.",
     'mattpocock_record: authored task/decision reports; execution facts: native subagent lifecycle observation. Capability/health describe coverage. Never infer clearance from status/count/hidden/links.',
@@ -487,7 +526,7 @@ function workerPage<T>(rows: readonly T[], budget: number, excerpt: (row: T) => 
 
 function workerText(snapshot: ConsumptionSnapshot): string {
   const scope = workerScope(snapshot)
-  const guidance = 'Assigned worker instrument state: current task scope only. Follow task sources, user agreements and Host permissions. References are authored navigation, not source status; summaries are not approval, task completion or cleanup proof. Hand user questions back to the main agent unless explicitly authorized. Use mattpocock_record read for current authorized detail.\n'
+  const guidance = 'Assigned worker instrument state: current task scope only. Follow task sources, user agreements and Host permissions. References are authored navigation, not source status; summaries are not approval, task completion or cleanup proof. Hand user questions back to the main agent unless explicitly authorized. This snapshot is a point-in-time observation, not a substitute for native validation. Use mattpocock_record read only when your next action needs current authorized detail.\n'
   if (scope === null) return guidance + '{"assignment":null,"records":null}'
   const records = snapshot.records
   const assigned = new Set(scope.ticketIds)
@@ -594,9 +633,10 @@ export class InstrumentConsumption {
   }
   /** Last prepared projection for this identity, including degraded text whose retry is still
    * pending. Fresh is true only for a verified snapshot; degraded text never replays as current. */
-  prepared(identity: ConsumptionIdentity): { readonly text: string; readonly fresh: boolean; readonly failed: boolean; readonly reason?: string } | null {
+  prepared(identity: ConsumptionIdentity): { readonly text: string; readonly fresh: boolean; readonly failed: boolean; readonly reason?: string; readonly actionKey?: string } | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
-    return cached === undefined ? null : { text: cached.text, fresh: cached.valid, failed: cached.failed, ...(cached.reason === undefined ? {} : { reason: cached.reason }) }
+    return cached === undefined ? null : { text: cached.text, fresh: cached.valid, failed: cached.failed, ...(cached.reason === undefined ? {} : { reason: cached.reason }),
+      ...(cached.actionKey === undefined ? {} : { actionKey: cached.actionKey }) }
   }
   /** A stale notice for this exact identity, or null when no snapshot was captured. */
   degraded(identity: ConsumptionIdentity, reason: string): string | null {
@@ -671,18 +711,22 @@ export class InstrumentConsumption {
       // stringify is a stable fingerprint; the previous canonical (recursively sorted) walk cost
       // several milliseconds per assembly pass for the same bytes.
       // Verified non-owner sessions never render coordinator text, even if both ledgers are absent.
-      const text = identity.sessionId !== identity.ownerSessionId ? workerText(snapshot)
+      const owner = identity.sessionId === identity.ownerSessionId
+      const important = owner ? actionableExecutions(snapshot) : []
+      const projection = owner ? facts(snapshot, important) : null
+      const text = projection === null ? workerText(snapshot)
         : protocol(snapshot) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
-          + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + JSON.stringify(facts(snapshot))
+          + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + JSON.stringify(projection)
+      const actionKey = projection === null ? text : ownerActionKey(snapshot, projection, important)
       // Notices such as pending release can change without changing the facts JSON. Compare
       // the complete representation so adding or clearing an obligation is never consumed.
       const changed = !previous?.valid || previous.text !== text
       const unhealthy = snapshot.health.some(row => ['stale', 'unknown', 'unavailable', 'error', 'failed'].includes(row.status))
       // A late older read cannot regress a newer projection/cache. Unknown details are
       // still returned, but a degraded snapshot cannot be replayed as fresh context.
-      this.#store(key, { text, captured: true, valid: !unhealthy, failed: false })
+      this.#store(key, { text, actionKey, captured: true, valid: !unhealthy, failed: false })
       outcome = unhealthy ? 'degraded' : 'current'
-      return { text: changed ? text : null, snapshot, freshness: unhealthy ? 'stale' : 'current', ...(unhealthy ? { reason: 'snapshot-health-degraded' } : {}) }
+      return { text: changed ? text : null, actionKey, snapshot, freshness: unhealthy ? 'stale' : 'current', ...(unhealthy ? { reason: 'snapshot-health-degraded' } : {}) }
     } catch (error) {
       if (signal?.aborted) outcome = 'cancelled'
       signal?.throwIfAborted() // exact caller reason; never convert cancellation into a diagnostic

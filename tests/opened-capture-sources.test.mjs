@@ -64,10 +64,14 @@ test('window capture timeout releases the effects queue and leaves the source op
   const gated = interceptCaptureRead(f.windowStorage)
   // The stable MemoryWindowStorage is already in use and has no backend opening step.
   f.ports.captureWindowStorage = () => ({ opened: f.windowStorage })
+  const timings = []
+  f.ports.reportConsumptionTiming = sample => timings.push(sample)
   const preparing = f.runtime.preStep(root, signal(), [], 'root:1')
   try {
     await Promise.race([gated.entered.promise, preparing.then(() => assert.fail('no preparation read entered'))])
-    assert.match(text(await preparing), /consumption-timeout/)
+    assert.deepEqual(await preparing, [])
+    assert.equal(timings.at(-1)?.outcome, 'timeout')
+    assert.equal(timings.at(-1)?.stage, 'projection')
     await assertOtherProgress(f, independent)
     assert.equal(writes, 0)
   } finally {

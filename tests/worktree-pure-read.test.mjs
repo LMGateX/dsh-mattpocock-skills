@@ -27,12 +27,14 @@ async function mounted(t) {
   return { ...f, source, other, remote }
 }
 
-async function admitted(f, agent, step) {
+async function admitted(f, agent, step, commit = false) {
   const messages = []
   const decision = await f.ctx.waterfall('agent/pre-step', { agent, messages, turn: 1, step, signal: signal() },
     async () => ({ kind: 'enter', messages }))
   assert.equal(decision.kind, 'enter')
-  return decision.messages.filter(message => message.source.kind === 'mattpocock-controls').map(message => message.content[0].text).join('\n')
+  const owned = decision.messages.filter(message => message.source.kind === 'mattpocock-controls')
+  if (commit) for (const message of owned) agent.session.append('user/message', message, { surfaceOp: 'append' })
+  return owned.map(message => message.content[0].text).join('\n')
 }
 
 const readRegistry = (f, sid = 'root', control = signal()) => f.runtime.worktreeAction(caller(sid), sid, { action: 'read' }, control)
@@ -134,6 +136,9 @@ test('a completed worktree query cannot publish when the owner lineage changes d
 
 test('a started worktree mutation still fences other effects and first-use association registration', async t => {
   const f = await mounted(t), ports = f.mounted.ports
+  const timeoutStages = []
+  const reportTiming = ports.reportConsumptionTiming
+  ports.reportConsumptionTiming = sample => { if (sample.outcome === 'timeout') timeoutStages.push(sample.stage); reportTiming(sample) }
   // The controlled native port supplies an accepted child, but Runtime performs the real binding CAS.
   ports.flushSession = async () => true
   ports.createContinuable = async (exec, request) => {
@@ -150,8 +155,8 @@ test('a started worktree mutation still fences other effects and first-use assoc
   assert.deepEqual(await remoteWorktree(f, f.root.id), before)
   assert.deepEqual(await remoteWorktree(f, f.child.id), before, 'authenticated operator keeps the legacy owner-route read')
   await assert.rejects(readRegistry(f, f.child.id), { code: 'access-denied' })
-  assert.match(await admitted(f, f.root, 1), /Current runtime facts/)
-  assert.match(await admitted(f, f.other, 1), /Current runtime facts/)
+  assert.match(await admitted(f, f.root, 1, true), /Current runtime facts/)
+  assert.match(await admitted(f, f.other, 1, true), /Current runtime facts/)
 
   const newOwner = actualAgent('new-owner')
   f.agents.set(newOwner.id, newOwner)
@@ -180,11 +185,9 @@ test('a started worktree mutation still fences other effects and first-use assoc
     queuedRead = readRegistry(f, f.root.id, control.signal).then(value => { queuedOutcome = value }, error => { queuedOutcome = error })
     await tick()
     control.abort(reason)
-    const snapshots = await Promise.all([same, other])
-    for (const value of snapshots) {
-      assert.match(value, /consumption-timeout/)
-      assert.doesNotMatch(value, /Current runtime facts/)
-    }
+    assert.deepEqual(await Promise.all([same, other]), ['', ''])
+    assert.equal(timeoutStages.filter(stage => stage === 'frontier').length, 1, 'the relevant submitted write still consumes the fixed frontier budget')
+    assert.ok(timeoutStages.every(stage => stage === 'frontier' || stage === 'queue'), 'unrelated policy FIFO work cannot be presented as data')
     assert.equal(queuedOutcome, reason)
     assert.deepEqual({ writes, completed, associationWrites }, { writes: 1, completed: 0, associationWrites: 0 })
     assert.equal((await ports.readPolicyGrants()).revision, 0)

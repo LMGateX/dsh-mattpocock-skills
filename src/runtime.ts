@@ -1787,19 +1787,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     await update(old=>old.notifications.some(n=>n.notificationId===notificationId)?old:{...old,notifications:[...old.notifications,{notificationId,instrumentInstanceId:view.instance.instrumentInstanceId,ownerSessionId:view.instance.ownerSessionId,businessRevision:view.documentRevision,authorPrincipalId:'program:native-outcome',state:'pending',messageId:null}]},eligible)
     if(observationStillAdmitted())scheduleNotification(event.ownerSessionId)
   })
-  type SnapshotKind='healthy'|'timeout'|'other'
-  interface SnapshotCandidate { readonly scopeKey:string; readonly message:UserMessage; readonly text:string; readonly kind:SnapshotKind }
+  interface SnapshotCandidate { readonly scopeKey:string; readonly message:UserMessage; readonly text:string; readonly actionKey:string|undefined }
   // Keep one proved baseline and at most one pending candidate per exact identity/scope.
-  // An effective timeout may also refer to the preceding proved healthy body for comparison only.
   // Outer admission can reject, cancel or rewrite the candidate after prepare returns.
-  interface SnapshotPresentation { readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate;
-    beforeTimeout?:SnapshotCandidate; recoveryProbe?:{readonly step:SnapshotStep; readonly signal:AbortSignal} }
+  // Restored events do not attest this bundle's prior publication and authority cut. With
+  // no exact live baseline the next verified action can reconstruct one bounded snapshot;
+  // neither legacy text nor inherited history participates in scope or equality proof.
+  interface SnapshotPresentation { readonly agent:Agent; readonly session:Agent['session']; visible?:SnapshotCandidate; pending?:SnapshotCandidate }
   const baselines=new Map<string,SnapshotPresentation>()
   // A publication slot belongs to an exact Agent/Session and a monotonically admitted position.
   let stepSerial=0
   interface CandidateProof { readonly cut:CurrentProof; readonly instance:InstrumentInstance; readonly permission:InstrumentScope; readonly ownerPolicy:OwnerDecisionPolicyPublic }
   interface SnapshotStep { readonly key:string; readonly session:Agent['session']; published:boolean;
-    confirmed?:{readonly warning:SnapshotCandidate; readonly signal:AbortSignal}; approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number; readonly freshness?:CandidateProof } }
+    pointer?:{readonly instanceId:string; readonly epoch:number; readonly signal:AbortSignal};
+    approved?:{ readonly message:UserMessage; readonly instanceId?:string; readonly epoch:number; readonly freshness?:CandidateProof } }
   const snapshotSteps=new WeakMap<Agent,SnapshotStep>()
   const sameSnapshot=(a:UserMessage,b:UserMessage):boolean=>a===b||a.id===b.id&&canonical({source:a.source,content:a.content})===canonical({source:b.source,content:b.content})
   const discardSessionPresentation=(sessionId:string):void=>{
@@ -1821,7 +1822,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     const step=previousStep?.key===stepKey&&previousStep.session===session?previousStep:{key:stepKey,session,published:false}
     snapshotSteps.set(agent,step)
-    delete step.approved
+    delete step.approved;delete step.pointer
     const stillCurrent=()=>!closing&&snapshotSteps.get(agent)===step&&ports.liveAgent(sessionId)===agent&&agent.session===session
     const eligible=()=>allowsCollaboration(sessionId,undefined,signal)
     const readRegisteredOwner=async():Promise<SessionControlsView|null|undefined>=>{
@@ -1841,11 +1842,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       try{return ports.snapshotVisible?.(caller,agent,candidate.message)===true}catch{return false}
     }
     const sameSessionPresentation=(prior:SnapshotPresentation|undefined)=>prior?.agent===agent&&prior.session===session?prior:undefined
-    const visibleTimeout=(presentation:SnapshotPresentation,scopeKey:string)=>{
-      const warning=presentation.visible, before=presentation.beforeTimeout
-      return warning?.kind==='timeout'&&warning.scopeKey===scopeKey&&before?.scopeKey===scopeKey&&onSurface(warning)&&onSurface(before)?{warning,before}:undefined
-    }
-    const install=(text:string,baselineKey:string,instanceId?:string,kind:SnapshotKind='other',actualRead=false,freshness?:CandidateProof):readonly UserMessage[]=>{
+    const install=(text:string,baselineKey:string,instanceId?:string,freshness?:CandidateProof,actionKey?:string):readonly UserMessage[]=>{
       signal.throwIfAborted()
       if(!stillCurrent())return []
       const approve=(message:UserMessage)=>{step.approved={message,...(instanceId===undefined?{}:{instanceId}),epoch:snapshotAuthority.epoch(instanceId),...(freshness===undefined?{}:{freshness})};step.published=true}
@@ -1854,38 +1851,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(prior!==undefined&&prior!==presentation)baselines.delete(identityKey)
       const pending=presentation.pending
       const promoted=pending!==undefined&&onSurface(pending)
-      if(promoted){
-        const previous=presentation.visible
-        if(pending.kind==='timeout'&&previous?.kind==='healthy'&&previous.scopeKey===pending.scopeKey)presentation.beforeTimeout=previous
-        else if(pending.kind!=='timeout'||previous?.scopeKey!==pending.scopeKey)delete presentation.beforeTimeout
-        delete presentation.recoveryProbe
-        presentation.visible=pending;delete presentation.pending
-      }
-      const timeout=kind==='healthy'?visibleTimeout(presentation,baselineKey):undefined
-      if(timeout?.before.text===text){
-        const probe=presentation.recoveryProbe
-        // A retained proposal in this assembly can reuse its confirmation, but neither an
-        // unchanged cache hit nor another read of the same admitted step is a second sample.
-        if(step.confirmed?.warning!==timeout.warning||step.confirmed.signal.aborted){
-          if(!actualRead)return []
-          if(probe===undefined||probe.signal.aborted||probe.step===step){
-            presentation.recoveryProbe={step,signal}
-            return []
-          }
-          step.confirmed={warning:timeout.warning,signal}
-        }
-      }else{delete presentation.recoveryProbe;delete step.confirmed}
+      if(promoted){presentation.visible=pending;delete presentation.pending}
       // An exact candidate already in this assembly may be retained, but it is not
       // yet proof of delivery. Never resurrect an earlier visible body after a different
       // accepted current body has superseded it.
-      const matches=(candidate:SnapshotCandidate|undefined):candidate is SnapshotCandidate=>candidate?.scopeKey===baselineKey&&candidate.text===text
-      const supplied=matches(pending)?pending:matches(presentation.visible)?presentation.visible:undefined
+      const matches=(candidate:SnapshotCandidate|undefined):candidate is SnapshotCandidate=>candidate?.scopeKey===baselineKey
+        &&candidate.actionKey===actionKey&&(actionKey!==undefined||candidate.text===text)
+      const exact=(candidate:SnapshotCandidate|undefined)=>matches(candidate)&&candidate.text===text?candidate:undefined
+      const supplied=exact(pending)??exact(presentation.visible)
       if(supplied&&acceptedMessages.some(message=>sameSnapshot(message,supplied.message))){approve(supplied.message);return []}
       const visible=presentation.visible
       if(matches(visible)&&(promoted||onSurface(visible)))return []
       if(step.published)return []
       const message=ports.makeSnapshotMessage(text)
-      presentation.pending={scopeKey:baselineKey,message,text,kind}
+      presentation.pending={scopeKey:baselineKey,message,text,actionKey}
       baselines.set(identityKey,presentation)
       approve(message)
       try{ports.reportConsumptionActivity?.('candidates')}catch{/* A prepared message is not proof of append. */}
@@ -1926,31 +1905,27 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const key=consumptionIdentity(caller,view,permission,ownerDecisionPolicy)
     const instanceId=view.instance.instrumentInstanceId
-    const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,key.scopeFingerprint])
-    const presentation=sameSessionPresentation(baselines.get(identityKey))
-    // A second recovery sample uses the original read budget and bypasses both caches.
-    const confirmingTimeout=presentation?.recoveryProbe!==undefined&&presentation.recoveryProbe.step!==step
-      &&(presentation.pending===undefined||!onSurface(presentation.pending))
-      &&visibleTimeout(presentation,baselineKey)!==undefined&&step.confirmed===undefined
+    const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,view.instance.controlWorkspaceId,key.scopeFingerprint])
+    // Source-proof cache policy is independent of whether the previous read was publishable.
     const projectionKey=currentProjectionKey(view,permission,ownerDecisionPolicy)
     const prepareEpoch=modelEpoch.epoch(instanceId)
     const initialLive=captureLiveCut(view.instance.ownerSessionId)
     const priorCut=preparedCuts.get(identityKey)
     const initialSources=sourceProof(view.instance,permission),initialHistory=historyProof(instanceId)
-    const held=!confirmingTimeout&&priorCut!==undefined&&priorCut.key===projectionKey&&priorCut.epoch===prepareEpoch&&!stateWriting(instanceId)&&!historyFailures.has(instanceId)
+    const held=priorCut!==undefined&&priorCut.key===projectionKey&&priorCut.epoch===prepareEpoch&&!stateWriting(instanceId)&&!historyFailures.has(instanceId)
       &&(priorCut.failure===true||!initialSources.includes(null)&&initialHistory!==null)
       &&sameSources(priorCut.sources,initialSources)&&initialHistory===priorCut.history
       &&priorCut.liveToken===initialLive.token(priorCut.dependencies)
       &&(priorCut.eventDriven||performance.now()-priorCut.observedAt<reconciliationMs)?consumption.prepared(key):null
     if(held===null)preparedCuts.delete(identityKey)
     if(held!==null){try{ports.reportConsumptionTiming?.({mode:'prepared-cache',outcome:held.fresh?'current':'degraded'})}catch{/* Reporting cannot fence publication. */}}
-    const result=held===null?await consumption.readForConsumption(key,signal,confirmingTimeout):null
+    const result=held===null?await consumption.readForConsumption(key,signal):null
     if(result?.reason==='superseded-read'||!stillCurrent())return []
     const failed=result===null?held!.failed:result.snapshot===undefined
     const cut=failed?undefined:held!==null?priorCut:result?.snapshot===undefined?undefined:verifiedCurrentCuts.get(result.snapshot)
     const text=result===null?held!.text:result.text??consumption.cachedText(key)
-    const kind:SnapshotKind=(result===null?held!.reason:result.reason)==='consumption-timeout'?'timeout'
-      :(result===null?held!.fresh:result.freshness==='current')?'healthy':'other'
+    const reason=result===null?held!.reason:result.reason
+    const actionKey=result===null?held!.actionKey:result.actionKey
     const publish=async():Promise<readonly UserMessage[]>=>{
       if(!stillCurrent()||authorityWriting(instanceId))return []
       const epoch=snapshotAuthority.epoch(instanceId)
@@ -1966,6 +1941,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         ||current.view.policy.configurationRevision!==view.policy.configurationRevision
         ||canonical(current.view.instance)!==canonical(view.instance)||sourceVersion(current.identity.scope)!==key.scopeFingerprint)return []
       if(!failed&&currentProjectionKey(current.view,current.identity.scope,ownerDecisionPolicy)!==projectionKey)return []
+      if(assigned)step.pointer={instanceId,epoch,signal}
       const latestLive=captureLiveCut(view.instance.ownerSessionId),latestEpoch=modelEpoch.epoch(instanceId)
       const latestSources=sourceProof(view.instance,permission),latestHistory=historyProof(instanceId)
       if(cut!==undefined&&(cut.key!==projectionKey||cut.liveToken!==latestLive.token(cut.dependencies)||stateWriting(instanceId)||cut.eventDriven&&historyFailures.has(instanceId)
@@ -1983,8 +1959,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         }
         while(preparedCuts.size>64)preparedCuts.delete(preparedCuts.keys().next().value as string)
       }
-      if(text===null)return []
-      try{return install(text,baselineKey,instanceId,kind,result!==null,cut===undefined?undefined:{cut,instance:view.instance,permission,ownerPolicy:ownerDecisionPolicy})}catch(error){signal.throwIfAborted()
+      // A pure read timeout establishes no new facts. Keep its retry/health state,
+      // never supersede a visible baseline or publish a cold timeout diagnostic.
+      if(text===null||reason==='consumption-timeout')return []
+      try{return install(text,baselineKey,instanceId,cut===undefined?undefined:{cut,instance:view.instance,permission,ownerPolicy:ownerDecisionPolicy},actionKey)}catch(error){signal.throwIfAborted()
         return install('Instrument snapshot exceeds its representation boundary. Current detail is unknown here, not zero or release proof. Accepted business input is retained; use instrument tools for detail.',baselineKey,instanceId)
       }
     }
@@ -2292,7 +2270,21 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       }catch{return false}
     },
     async postExecute(caller,exec,result,stepKey){await recordWorktreeObservation(caller,exec,result,stepKey)},
-    context(caller){return caller.sessionId!==null&&cachedSessions.has(caller.sessionId)?'Collaboration instruments: use mattpocock_record for current records, mattpocock_history for scoped history, mattpocock_worktree for recorded bindings. Re-read with mattpocock_record when the injected snapshot is missing or stale.':''},
+    context(caller){
+      const id=caller.sessionId
+      if(id===null||caller.kind!=='agent'||caller.principalId!=='agent:'+id)return ''
+      const view=cachedSessions.get(id),agent=ports.liveAgent(id)
+      if(view===undefined||agent===undefined||!isCollaborating(view.policy))return ''
+      const instanceId=view.instance.instrumentInstanceId
+      if(authorityWriting(instanceId))return ''
+      if(view.association.parentSessionId===null&&view.instance.ownerSessionId===id
+        &&agent.session.header.parentSession===undefined&&agent.session.header.origin!=='subagent')
+        return 'Collaboration instruments are point-in-time observations. When an action requires current facts, use mattpocock_record for records, mattpocock_history for scoped history, or mattpocock_worktree for recorded bindings. Native validation still applies.'
+      const step=snapshotSteps.get(agent),proof=step?.pointer
+      return step?.session===agent.session&&proof!==undefined&&proof.instanceId===instanceId
+        &&proof.epoch===snapshotAuthority.epoch(instanceId)&&!proof.signal.aborted
+        ?'Assigned collaboration instruments are point-in-time observations. Use mattpocock_record for authorized task details only when the next action requires current facts. Native validation still applies.':''
+    },
     async historyAction(caller,sessionId,input,signal,projectRead){
       const r=record(input,'history action'),view=await identity(caller,sessionId,signal)
       const reading=r.action==='query'||r.action==='detail'

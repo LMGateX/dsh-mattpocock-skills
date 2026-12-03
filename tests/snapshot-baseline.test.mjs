@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fixture, mountedFixture, loadSDK, caller, signal, policy, workflow, ticket } from './fixtures/runtime-host.mjs'
+import { actualAgent, fixture, mountedFixture, loadSDK, caller, operator, signal, policy, workflow, ticket } from './fixtures/runtime-host.mjs'
 
 const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
@@ -363,10 +363,15 @@ test('only a committed recovery can supersede the latest effective warning', asy
 })
 
 async function timeoutFixture(t) {
-  let online = true, reads = 0
+  let online = true, reads = 0, onBlocked = () => {}
   const f = await ready(t, undefined, (_runtime, ports) => {
     const read = ports.readPolicyGrants.bind(ports)
-    ports.readPolicyGrants = () => { reads++; return online ? read() : new Promise(() => {}) }
+    ports.readPolicyGrants = () => {
+      reads++
+      if (online) return read()
+      onBlocked()
+      return new Promise(() => {})
+    }
   })
   const session = f.root.session
   const peer = createUserMessage({ content: [{ type: 'text', text: 'Keep this native business input.' }], source: { kind: 'user' } })
@@ -377,84 +382,219 @@ async function timeoutFixture(t) {
     return snapshots(decision)
   }
   const append = message => session.append('user/message', message, { surfaceOp: 'append' })
-  return { f, session, step, source, append, readCount: () => reads }
+  return { f, session, step, source, append, readCount: () => reads, entered: () => new Promise(resolve => { onBlocked = resolve }) }
 }
 
-test('visible timeout survives isolated same-body reads until a second independent read succeeds', async t => {
-  const { f, session, step, source, append, readCount } = await timeoutFixture(t)
-  let discarded
-  const cancelled = new AbortController(), reason = new Error('exact outer cancellation of confirmed recovery')
-  outerPreStep(t, f, async ({ step: n, signal: control }, next) => {
-    const decision = await next()
-    if (n !== 6) return decision
-    discarded = snapshots(decision)[0]
-    cancelled.abort(reason)
-    control.throwIfAborted()
-  })
+test('a pure timeout and same-action recovery each append zero native snapshots', async t => {
+  const { session, step, source, append, readCount, entered } = await timeoutFixture(t)
   const [initial] = await step(1)
   assert.match(body(initial), /Current runtime facts/)
   append(initial)
-  await source(false)
-  const [warning] = await step(2)
-  assert.match(body(warning), /^Instrument state stale: consumption-timeout[.]/)
-  assert.doesNotMatch(body(warning), /Current runtime facts/)
-  append(warning)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const beforeTimeout = readCount()
+  for (let n = 2; n < 22; n++) {
+    await source(false) // invalidate the negative cache to exercise a real read each time
+    const blocked = entered(), proposal = step(n)
+    await Promise.race([blocked, proposal.then(() => assert.fail('the source did not reach its gate'))])
+    t.mock.timers.tick(1000)
+    for (const message of await proposal) append(message)
+    assert.equal(session.deriveMessages().length, 1, 'healthy append followed by a real silent timeout')
+  }
+  assert.equal(readCount(), beforeTimeout + 20, 'twenty independent real source reads attempted')
   await source(true)
-  assert.deepEqual(await step(3), [], 'one same-body read must not supersede a visible timeout')
+  for (const message of await step(22)) append(message)
+  assert.deepEqual(session.deriveMessages().map(message => message.id), [initial.id])
   const observed = readCount()
-  assert.deepEqual(await step(3), [], 'the same admitted step cannot confirm its own recovery')
-  assert.equal(readCount(), observed, 'same-step reassembly leaves the bounded cache in place')
-  await source(false)
-  assert.deepEqual(await step(4), [], 'the next timeout must not reissue the still-visible warning')
-  await source(true)
-  assert.deepEqual(await step(5), [], 'the timeout reset unconfirmed recovery')
-  const beforeConfirmation = readCount()
-  await assert.rejects(step(6, cancelled.signal), error => error === reason)
-  assert.ok(readCount() > beforeConfirmation, 'neither cache can certify timeout recovery')
-  assert.equal(body(discarded), body(initial))
-  assert.equal(session.deriveMessages().at(-1).id, warning.id, 'a discarded confirmation did not replace the warning')
-  await source(false)
-  assert.deepEqual(await step(7), [], 'the next timeout still sees the original warning')
-  await source(true)
-  assert.deepEqual(await step(8), [])
-  const [restored] = await step(9)
-  assert.equal(body(restored), body(initial))
-  append(restored)
-  await source(false)
-  const [newWarning] = await step(10)
-  assert.equal(body(newWarning), body(warning))
-  assert.notEqual(newWarning.id, warning.id)
-  assert.deepEqual(session.deriveMessages().map(message => message.id), [initial.id, warning.id, restored.id],
-    'recovery leaves every previously accepted message in the native surface')
+  assert.deepEqual(await step(23), [])
+  assert.equal(readCount(), observed, 'no second read just to confirm silent recovery')
 })
 
-test('loss of timeout visibility and a new obligation each restore a successful read without confirmation', async t => {
+test('cold or compacted visibility does not turn a timeout into a model message', async t => {
   const { f, session, step, source, append } = await timeoutFixture(t)
+  await source(false)
+  assert.deepEqual(await step(1), [], 'cold first read')
+  await source(true)
+  const [initial] = await step(2)
+  const event = append(initial)
+  const summary = createUserMessage({ content: [{ type: 'text', text: 'Compacted.' }], source: { kind: 'user' } })
+  session.append('user/message', summary, { surfaceOp: { op: 'replace', startSeq: event.seq, endSeq: event.seq }, sourceEventSeqs: [event.seq] })
+  await source(false)
+  assert.deepEqual(await step(3), [], 'compacted baseline')
+  f.root.session = Session.create(f.root.id, session.ownEvents(), session.header)
+  await source(false)
+  assert.deepEqual(await step(4), [], 'replacement native session')
+  await source(true)
+  const [restored] = await step(5)
+  assert.equal(body(restored), body(initial), 'reconstruct only from a verified read')
+})
+
+test('a new obligation is sent on the first successful read after timeout', async t => {
+  const { f, step, source, append } = await timeoutFixture(t)
   const [initial] = await step(1)
   append(initial)
-  await source(false)
-  const [warning] = await step(2)
-  const warningEvent = append(warning)
-  await source(true)
-  assert.deepEqual(await step(3), [])
-  const summary = createUserMessage({ content: [{ type: 'text', text: 'A compacted unrelated summary.' }], source: { kind: 'user' } })
-  session.append('user/message', summary, { surfaceOp: { op: 'replace', startSeq: warningEvent.seq, endSeq: warningEvent.seq }, sourceEventSeqs: [warningEvent.seq] })
-  assert.ok(session.ownEvents().some(event => event.type === 'user/message' && event.data.id === warning.id))
-  assert.ok(!session.deriveMessages().some(message => message.id === warning.id))
-  const [restored] = await step(4)
-  assert.equal(body(restored), body(initial), 'raw historical timeout is not a reason to delay the current input')
-  append(restored)
-  await source(false)
-  const [newWarning] = await step(5)
-  append(newWarning)
   const root = caller('root')
   await f.runtime.applyInstrument(root, 'root', { action: 'put-workflow', expectedRevision: 0, operationId: 'timeout-flow', workflowId: 'flow', value: workflow }, signal())
   await f.runtime.applyInstrument(root, 'root', { action: 'put-decision', expectedRevision: 1, operationId: 'timeout-obligation', workflowId: 'flow', decisionId: 'D',
     value: { question: 'NEW-OBLIGATION-AFTER-TIMEOUT', status: 'undecided', pending: true } }, signal())
+  await source(false)
+  assert.deepEqual(await step(2), [], 'a timeout neither asserts unknown obligations nor clears the pending item')
   await source(true)
-  const [changed] = await step(6)
+  const [changed] = await step(3)
   assert.match(body(changed), /NEW-OBLIGATION-AFTER-TIMEOUT/, 'the first successful changed body is delivered immediately')
   assert.doesNotMatch(body(changed), /consumption-timeout/)
+  append(changed)
+  assert.deepEqual(await step(4), [])
+})
+
+test('a transport ACK does not supersede the visible actionable decision snapshot', async t => {
+  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session')
+  const notices = []
+  const f = await ready(t, ({ ctx, root }) => {
+    const sessions = new SessionStore(ctx)
+    root.session = sessions.create(root.id, { meta: { cwd: '/fixture' } })
+    t.mock.method(sessions, 'flush', async session => { assert.equal(session, root.session); return true })
+    root.steer = message => notices.push(message)
+  })
+  const fence = async () => { await new Promise(setImmediate); await f.runtime.serializePolicyPermission(async () => {}) }
+  const append = message => f.root.session.append('user/message', message, { surfaceOp: 'append' })
+  const write = (who, expectedRevision, command) => f.runtime.applyInstrument(who, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  await write(caller('root'), 0, { action: 'put-workflow', operationId: 'ack-flow', value: workflow })
+  await write(operator, 1, { action: 'put-decision', operationId: 'ack-D', decisionId: 'D',
+    value: { question: 'Distinct actionable detail', status: 'undecided', pending: true } })
+  await fence()
+  const [notice] = notices
+  assert.equal(notice.source.kind, 'mattpocock-controls-notification')
+  assert.equal((await f.runtimeStorage.read()).notifications[0].state, 'accepted')
+  const [first] = snapshots(await propose(f, signal(), [notice]))
+  assert.match(body(first), /Distinct actionable detail/, 'a generic notice cannot stand in for verified decision detail')
+  append(first)
+  append(notice)
+  await fence()
+  assert.equal((await f.runtimeStorage.read()).notifications[0].state, 'consumed')
+  const explicit = await f.runtime.readSession(caller('root'), 'root', signal())
+  assert.equal(explicit.records.decisions[0].value.pending, true)
+  assert.deepEqual(explicit.health.find(row => row.scope === 'notifications'), { scope: 'notifications', status: 'current', reason: null })
+  for (const message of snapshots(await propose(f, signal(), [], 2))) append(message)
+  assert.deepEqual(f.root.session.deriveMessages().map(message => message.id), [first.id, notice.id])
+})
+
+test('only an effective policy change in this workspace supersedes its visible snapshot', async t => {
+  const f = await ready(t, ({ ctx, agents }) => {
+    const other = actualAgent('other', { cwd: '/fixture-B' })
+    const registry = ctx.workspaceRegistry
+    const get = registry.get.bind(registry), resolve = registry.resolveByPath.bind(registry)
+    const workspaceB = { id: 'B', path: '/fixture-B', title: 'Fixture B', status: async () => 'ok' }
+    registry.get = id => id === 'B' ? workspaceB : get(id)
+    registry.resolveByPath = path => path === workspaceB.path ? Promise.resolve(workspaceB) : resolve(path)
+    agents.set(other.id, other)
+  })
+  const append = message => f.root.session.append('user/message', message, { surfaceOp: 'append' })
+  const [initial] = snapshots(await propose(f))
+  append(initial)
+  const revisions = async () => (await f.runtime.readPolicy(operator, signal())).revision
+  const save = async workspaceOverrides => f.runtime.savePolicy(operator, { ...policy(), workspaceOverrides }, await revisions(), signal())
+  const unrelated = await save({ B: { windows: { ticketWindowSize: 23 } } })
+  const explicit = await f.runtime.readSession(caller('root'), 'root', signal())
+  assert.equal(explicit.policy.configurationRevision, unrelated.revision, 'explicit reads still expose the exact CAS revision')
+  assert.equal(explicit.policy.windows.ticketWindowSize, 2)
+  const other = f.agents.get('other')
+  await propose({ ...f, root: other })
+  assert.equal((await f.runtime.readSession(caller('other'), 'other', signal())).policy.windows.ticketWindowSize, 23)
+  assert.deepEqual(snapshots(await propose(f, signal(), [], 2)), [])
+  await save({ B: { windows: { ticketWindowSize: 23 } }, W: { windows: { ticketWindowSize: 3 } } })
+  const [updated] = snapshots(await propose(f, signal(), [], 3))
+  assert.match(body(updated), /"ticketWindowSize":3/)
+  append(updated)
+  assert.deepEqual(snapshots(await propose(f, signal(), [], 4)), [])
+})
+
+test('role-specific guidance never asks an unassigned child to recover a missing snapshot', async t => {
+  const f = await ready(t)
+  const child = { ...f, root: f.child }
+  const rootCaller = caller('root'), childCaller = caller('child')
+  assert.deepEqual(snapshots(await propose(child)), [])
+  assert.equal(f.runtime.context(childCaller), '')
+  const write = (expectedRevision, command) => f.runtime.applyInstrument(rootCaller, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'pointer-flow', value: workflow })
+  await write(1, { action: 'put-ticket', operationId: 'pointer-ticket', localTicketId: 'A', value: ticket() })
+  await f.runtime.assign(rootCaller, { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const [assigned] = snapshots(await propose(child, signal(), [], 2))
+  assert.match(body(assigned), /mattpocock_record/)
+  assert.doesNotMatch(body(assigned), /mattpocock_history|mattpocock_worktree/)
+  assert.match(f.runtime.context(childCaller), /mattpocock_record/)
+  assert.doesNotMatch(f.runtime.context(childCaller), /mattpocock_history|mattpocock_worktree|missing or stale/)
+  await propose(f)
+  assert.match(f.runtime.context(rootCaller), /mattpocock_history/)
+  await f.runtime.assign(rootCaller, { sessionId: 'child', workflowId: null, ticketIds: [] }, signal())
+  assert.equal(f.runtime.context(childCaller), '', 'authoritative assignment changes invalidate the pointer')
+  const read = await f.runtime.readSession(childCaller, 'child', signal())
+  assert.equal(read.records.scope.kind, 'assigned', 'normal explicit reads retain their legal scope')
+})
+
+test('a restored assigned child is silent on its first timed-out read', async t => {
+  const { f, source, entered } = await timeoutFixture(t)
+  const root = caller('root')
+  const write = (expectedRevision, command) => f.runtime.applyInstrument(root, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'cold-child-flow', value: workflow })
+  await write(1, { action: 'put-ticket', operationId: 'cold-child-A', localTicketId: 'A', value: ticket('partial', 'COLD-ASSIGNED-DETAIL') })
+  await f.runtime.assign(root, { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const descriptor = f.child.session.ownEvents()[0]
+  const former = Session.create(f.child.id, [], f.child.session.header)
+  former.append(descriptor.type, descriptor.data)
+  f.child.session = Session.create(f.child.id, former.ownEvents(), former.header)
+  const target = { ...f, root: f.child }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await source(false)
+  const blocked = entered(), first = propose(target)
+  await Promise.race([blocked, first.then(() => assert.fail('cold assigned read did not reach its gate'))])
+  t.mock.timers.tick(1000)
+  for (const message of snapshots(await first)) f.child.session.append('user/message', message, { surfaceOp: 'append' })
+  assert.deepEqual(f.child.session.deriveMessages(), [])
+  await source(true)
+  const [recovered] = snapshots(await propose(target, signal(), [], 2))
+  assert.match(body(recovered), /COLD-ASSIGNED-DETAIL/)
+  assert.doesNotMatch(body(recovered), /Current runtime facts/)
+})
+
+test('inherited visible history never replaces a fresh assigned-child baseline', async t => {
+  const f = await ready(t)
+  const root = caller('root')
+  const write = (expectedRevision, command) => f.runtime.applyInstrument(root, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'inherited-flow', value: workflow })
+  await write(1, { action: 'put-ticket', operationId: 'inherited-ticket', localTicketId: 'A', value: ticket('partial', 'Assigned now') })
+  const [parent] = snapshots(await propose(f))
+  const inherited = f.root.session.append('user/message', parent, { surfaceOp: 'append' })
+  const descriptor = f.child.session.ownEvents()[0]
+  const parentEvents = f.root.session.ownEvents()
+  f.child.session = Session.create(f.child.id, parentEvents, { ...f.child.session.header, isSeeded: true }, parentEvents.length)
+  f.child.session.append(descriptor.type, descriptor.data)
+  assert.equal(f.child.session.isOwnSeq(inherited.seq), false)
+  assert.equal(f.child.session.deriveMessages()[0].id, parent.id)
+  await f.runtime.assign(root, { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const child = { ...f, root: f.child }
+  const [assigned] = snapshots(await propose(child))
+  assert.match(body(assigned), /Assigned now/)
+  assert.doesNotMatch(body(assigned), /Current runtime facts/)
+  f.child.session.append('user/message', assigned, { surfaceOp: 'append' })
+  assert.deepEqual(snapshots(await propose(child, signal(), [], 2)), [])
+})
+
+test('a different pending decision is actionable even when the count stays at one', async t => {
+  const f = await ready(t), root = caller('root')
+  const write = (expectedRevision, command) => f.runtime.applyInstrument(root, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'swap-flow', value: workflow })
+  const decision = (id, question, pending) => ({ action: 'put-decision', operationId: `swap-${id}-${pending}`, decisionId: id,
+    value: { question, status: pending ? 'undecided' : 'closed', pending } })
+  await write(1, decision('A', 'OLD-PENDING-ITEM', true))
+  const [first] = snapshots(await propose(f))
+  f.root.session.append('user/message', first, { surfaceOp: 'append' })
+  await write(2, decision('A', 'OLD-PENDING-ITEM', false))
+  await write(3, decision('B', 'NEW-PENDING-ITEM', true))
+  const [second] = snapshots(await propose(f, signal(), [], 2))
+  assert.match(body(first), /"pendingDecisionCount":1/)
+  assert.match(body(second), /"pendingDecisionCount":1/)
+  assert.match(body(second), /NEW-PENDING-ITEM/)
+  assert.doesNotMatch(body(second), /OLD-PENDING-ITEM/)
 })
 
 test('a rejected recovery in another presentation scope retains the admitted fact-free owner warning', async t => {
