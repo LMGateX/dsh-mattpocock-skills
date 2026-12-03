@@ -579,6 +579,50 @@ test('inherited visible history never replaces a fresh assigned-child baseline',
   assert.deepEqual(snapshots(await propose(child, signal(), [], 2)), [])
 })
 
+test('same-author ticket re-observation is silent for both owner and assigned child', async t => {
+  const f = await ready(t)
+  const root = caller('root'), child = { ...f, root: f.child }
+  const descriptor = f.child.session.ownEvents()[0]
+  f.child.session = Session.create(f.child.id, [], f.child.session.header)
+  f.child.session.append(descriptor.type, descriptor.data)
+  const write = (who, expectedRevision, command) => f.runtime.applyInstrument(who, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
+  const report = (who, previous, operationId, value) => write(who, previous, { action: 'put-ticket', localTicketId: 'A', operationId, value })
+  const both = async step => Promise.all([propose(f, signal(), [], step), propose(child, signal(), [], step)].map(async decision => snapshots(await decision)))
+  const append = ([owner, assigned]) => {
+    for (const message of owner) f.root.session.append('user/message', message, { surfaceOp: 'append' })
+    for (const message of assigned) f.child.session.append('user/message', message, { surfaceOp: 'append' })
+  }
+  const sharedPrefix = 'x'.repeat(500)
+  const same = ticket('partial', sharedPrefix + 'visible only through detail A')
+  await write(root, 0, { action: 'put-workflow', operationId: 'semantic-flow', value: workflow })
+  await report(root, 1, 'semantic-original', same)
+  await f.runtime.assign(root, { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const first = await both(1)
+  assert.deepEqual(first.map(messages => messages.length), [1, 1])
+  append(first)
+  const repeated = await report(root, 2, 'semantic-repeat', same)
+  assert.equal(repeated.snapshot.businessRevision, 3, 'audit/CAS revision still advances on a legal new observation')
+  assert.deepEqual((await both(2)).map(messages => messages.length), [0, 0], 'the same authored claim is not a new action')
+  const changed = ticket('partial', sharedPrefix + 'visible only through detail B')
+  await report(root, 3, 'semantic-tail-change', changed)
+  const newValue = await both(3)
+  assert.deepEqual(newValue.map(messages => messages.length), [1, 1], 'preserve a change beyond each display limit')
+  append(newValue)
+  await report(operator, 4, 'semantic-new-author', changed)
+  const newAuthor = await both(4)
+  assert.deepEqual(newAuthor.map(messages => messages.length), [1, 1], 'a different actual source of the claim is meaningful')
+  append(newAuthor)
+  assert.deepEqual((await both(5)).map(messages => messages.length), [0, 0])
+  const decision = operationId => ({ action: 'put-decision', operationId, decisionId: 'D',
+    value: { question: 'Authorized follow-through?', status: 'awaiting', awaitingImplementation: true, ticketIds: ['A'] } })
+  await write(root, 5, decision('semantic-decision-initial'))
+  const obligation = await both(6)
+  assert.deepEqual(obligation.map(messages => messages.length), [1, 1])
+  append(obligation)
+  await write(root, 6, decision('semantic-decision-version'))
+  assert.deepEqual((await both(7)).map(messages => messages.length), [1, 1], 'the exact outstanding decision version changes the action')
+})
+
 test('a different pending decision is actionable even when the count stays at one', async t => {
   const f = await ready(t), root = caller('root')
   const write = (expectedRevision, command) => f.runtime.applyInstrument(root, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())

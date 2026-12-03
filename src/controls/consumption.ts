@@ -137,7 +137,7 @@ function sorted<T>(rows: readonly T[], key: (row: T) => string): T[] {
   return rows.map(row => ({ row, key: key(row) }))
     .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0).map(entry => entry.row)
 }
-function provenance(row: { readonly provenance: InstrumentCurrentProvenance } | { readonly history: readonly { readonly author: unknown; readonly references: readonly string[]; readonly recordedAt?: number }[] }): unknown {
+function provenance(row: { readonly provenance: InstrumentCurrentProvenance } | { readonly history: readonly { readonly author: unknown; readonly references: readonly string[]; readonly recordedAt?: number }[] }) {
   const last = 'provenance' in row ? row.provenance : row.history.at(-1)
   return last ? { author: last.author, references: last.references, ...(last.recordedAt === undefined ? {} : { recordedAt: last.recordedAt }) } : null
 }
@@ -329,7 +329,7 @@ function nativeExecutionFacts(snapshot: ConsumptionSnapshot, important: readonly
       ? { historyQuery: { tool: 'mattpocock_history', action: 'query', query: { kind: 'native-execution', limit: 20 } } } : {}),
     currentFactsSignature: currentSignature(sorted(rows, row => row.sessionId)) }
 }
-function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[]) {
+function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tickets: TicketClaimRows) {
   const records = snapshot.records
   const windows = snapshot.windows
   const taskReferencesAvailable = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
@@ -345,7 +345,7 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
       summary: { ...records.summary, totalTaskReferences: taskReferencesAvailable ? records.summary.totalTaskReferences ?? null : null,
         statusCounts: category(records.summary.statusCounts, { kind: 'status-summary' }) },
       workflows: category(sorted<InstrumentSnapshot['workflows'][number] | InstrumentCurrentSnapshot['workflows'][number]>(records.workflows, row => row.workflowId).map(row => ({ workflowId: row.workflowId, sourceRevision: row.revision, value: row.value, source: provenance(row) })), { kind: 'workflows' }),
-      tickets: category(sorted<InstrumentSnapshot['tickets'][number] | InstrumentCurrentSnapshot['tickets'][number]>(records.tickets, row => canonical([row.workflowId, row.localTicketId])).map(row => ({ workflowId: row.workflowId, localTicketId: row.localTicketId, sourceRevision: row.revision, value: row.value, source: provenance(row) })), { kind: 'tickets' }),
+      tickets: category(tickets, { kind: 'tickets' }),
       taskReferences: taskReferencesAvailable ? category(sorted<InstrumentSnapshot['taskReferences'][number] | InstrumentCurrentSnapshot['taskReferences'][number]>(records.taskReferences, row => canonical([row.workflowId, row.localTicketId]))
         .map(row => ({ workflowId: row.workflowId, localTicketId: row.localTicketId, sourceRevision: row.revision, value: row.value,
           source: provenance(row), sourceEvidence: 'authored', sourceState: 'unknown' })), { kind: 'taskReferences' }) : null,
@@ -388,34 +388,79 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
       unknown: snapshot.health.filter(row => ['stale', 'unknown', 'unavailable', 'error', 'failed'].includes(row.status)).length }),
   }
 }
-/** Compare actionable owner state independently of the full, auditable representation.
- * These are fresh verified facts, not claims that any historic message is ours or still visible. */
-function ownerActionKey(snapshot: ConsumptionSnapshot, projection: ReturnType<typeof facts>, important: readonly NativeExecutionView[]): string {
-  const { records, windows } = projection
+/** Complete current claims, before paging/briefing. Audit chronology is not claim identity. */
+function claim(row: { readonly value: unknown } & Parameters<typeof provenance>[0]): unknown {
+  const source = 'provenance' in row ? row.provenance : row.history.at(-1)
+  return { value: row.value, source: source === undefined ? null : { author: source.author, references: source.references } }
+}
+type ActionRecords = NonNullable<ConsumptionSnapshot['records']>
+const ticketKey = (row: { readonly workflowId: string; readonly localTicketId: string }): string => canonical([row.workflowId, row.localTicketId])
+const decisionKey = (row: { readonly workflowId: string; readonly decisionId: string }): string => canonical([row.workflowId, row.decisionId])
+// Share ordering and captured identities between bounded display and complete claim comparison.
+function ticketClaimRows(rows: readonly ActionRecords['tickets'][number][]) {
+  return sorted(rows.map(row => ({ workflowId: row.workflowId, localTicketId: row.localTicketId, sourceRevision: row.revision,
+    value: row.value, source: provenance(row) })), ticketKey)
+}
+type TicketClaimRows = ReturnType<typeof ticketClaimRows>
+const pendingDecision = ({ value }: ActionRecords['decisions'][number]): boolean => value.pending === true || value.awaitingImplementation === true
+function recordActions(records: ActionRecords, inScope: (row: ActionRecords['tickets'][number] | ActionRecords['taskReferences'][number]) => boolean,
+  relevant: (row: ActionRecords['decisions'][number]) => boolean, tickets = ticketClaimRows(records.tickets.filter(inScope))) {
+  return {
+    tickets: tickets.map(({ workflowId, localTicketId, value, source }) => [workflowId, localTicketId, value,
+      source === null ? null : { author: source.author, references: source.references }]),
+    taskReferences: records.capabilities?.taskReferences !== true || !Array.isArray(records.taskReferences) ? null
+      : sorted<ActionRecords['taskReferences'][number]>(records.taskReferences.filter(inScope), ticketKey).map(row => [row.workflowId, row.localTicketId, claim(row)]),
+    // Pending/awaiting versions are actionable: exact-key adoption and follow-through must
+    // not reuse an out-of-date version. The general ticket/report CAS is not this signal.
+    decisions: sorted(records.decisions.filter(row => pendingDecision(row) && relevant(row)), decisionKey).map(row => ({
+      workflowId: row.workflowId, decisionId: row.decisionId, revision: row.revision, creator: row.creator,
+      claim: claim(row), recommendationSupport: row.recommendationSupport, policySelection: row.policySelection,
+    })),
+  }
+}
+type ContextConclusion = NonNullable<ConsumptionSnapshot['contextConclusions']>[number]
+function conclusionActions(rows: readonly ContextConclusion[] | undefined, relevant: (row: ContextConclusion) => boolean) {
+  return rows === undefined ? null : sorted(rows.filter(relevant), decisionKey).map(row => {
+    const { sourceRevision: _, source, ...conclusion } = row
+    if (source === null || typeof source !== 'object') return { ...conclusion, source }
+    const { recordedAt: _time, ...evidence } = source as Record<string, unknown>
+    return { ...conclusion, source: evidence }
+  })
+}
+
+/** Compare recipient actions, never claims that historic messages are ours or still visible. */
+function ownerActionKey(snapshot: ConsumptionSnapshot, resources: unknown, important: readonly NativeExecutionView[], tickets: TicketClaimRows): string {
+  const { records, windows } = snapshot
   const { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions, windows: effectiveLimits } = snapshot.policy
   const decisionPolicy = snapshot.ownerDecisionPolicy
-  const native = snapshot.windows
   const health = sorted(snapshot.health.filter(row => row.scope !== 'notifications'
     || !['current', 'pending', 'accepted'].includes(row.status)), row => row.scope)
-  const obligations = sorted((snapshot.records?.decisions ?? []).filter(row => row.value.pending === true || row.value.awaitingImplementation === true),
-    row => canonical([row.workflowId, row.decisionId])).map(row => [row.workflowId, row.decisionId, row.revision])
   return canonical({
     policy: { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions,
       limits: features.windows.requested ? effectiveLimits : null },
     decisionPolicy: decisionPolicy?.status === 'active' ? decisionPolicy : decisionPolicy?.status,
-    delegateRegistered: projection.delegateRegistered,
-    records: records === null ? null : { capabilities: records.capabilities, workflows: records.workflows, tickets: records.tickets,
-      taskReferences: records.taskReferences, decisions: records.decisions },
-    obligations,
-    windows: windows === null || native === null ? null : { status: windows.status, reason: windows.reason,
-      runtimeKnowledge: { known: native.runtimeKnowledge.known, reason: native.runtimeKnowledge.reason },
-      T: windows.T, S: { capacity: native.S.capacity, available: native.S.available, used: native.S.used,
-        countKnown: native.S.countKnown, countReason: native.S.countReason },
-      tickets: windows.tickets, executions: windows.executions },
-    resources: projection.resources, contextConclusions: projection.contextConclusions, worktreeRelations: projection.worktreeRelations,
-    worktreeObservations: projection.worktreeObservations,
-    nativeStops: snapshot.nativeStops ?? null, nativeExecutionCoverage: coverage(snapshot, 'native-executions', snapshot.nativeExecutions !== undefined),
-    nativeExecutions: important, pendingRelease: snapshot.pendingRelease ?? null, capabilities: projection.capabilities, health,
+    delegateRegistered: snapshot.delegateRegistered === true,
+    records: records === null ? null : { capabilities: records.capabilities,
+      workflows: sorted<ActionRecords['workflows'][number]>(records.workflows, row => row.workflowId).map(row => [row.workflowId, claim(row)]),
+      ...recordActions(records, () => true, () => true, tickets) },
+    windows: windows === null ? null : { status: windows.status, reason: windows.reason,
+      runtimeKnowledge: { known: windows.runtimeKnowledge.known, reason: windows.runtimeKnowledge.reason },
+      T: windows.T, S: { capacity: windows.S.capacity, available: windows.S.available, used: windows.S.used,
+        countKnown: windows.S.countKnown, countReason: windows.S.countReason },
+      tickets: sorted(windows.tickets.filter(row => row.held), ticketKey),
+      executions: sorted(windows.executions.filter(row => row.state !== 'released'), row => canonical([row.executionId, row.generation])) },
+    resources, contextConclusions: conclusionActions(snapshot.contextConclusions, () => true),
+    worktreeRelations: snapshot.worktreeBindings === undefined ? null
+      : sorted(snapshot.worktreeBindings, row => row.bindingId).map(({ revision: _, recordedAt: _time, ...row }) => row),
+    worktreeObservations: snapshot.worktreeObservations === undefined ? null : sorted(snapshot.worktreeObservations, row => row.observationId).map(row => {
+      const { revision: _, recordedAt: _time, value: { check: { checkedAt: _checkTime, ...check }, ...value }, ...relation } = row
+      return { ...relation, value: { ...value, check } }
+    }),
+    nativeStops: snapshot.nativeStops === undefined ? null : sorted(snapshot.nativeStops, row => row.itemId),
+    nativeExecutionCoverage: coverage(snapshot, 'native-executions', snapshot.nativeExecutions !== undefined),
+    nativeExecutions: important.map(({ recordedAt: _, ...row }) => row),
+    pendingRelease: snapshot.pendingRelease === undefined ? null : sorted(snapshot.pendingRelease, ticketKey),
+    capabilities: sorted(snapshot.capabilities, row => row.key), health,
   })
 }
 
@@ -528,17 +573,32 @@ function workerPage<T>(rows: readonly T[], budget: number, excerpt: (row: T) => 
   return page
 }
 
-function workerText(snapshot: ConsumptionSnapshot): string {
+function workerPartition(snapshot: ConsumptionSnapshot) {
   const scope = workerScope(snapshot)
-  const guidance = 'Assigned worker instrument state: current task scope only. Follow task sources, user agreements and Host permissions. References are authored navigation, not source status; summaries are not approval, task completion or cleanup proof. Hand user questions back to the main agent unless explicitly authorized. This snapshot is a point-in-time observation, not a substitute for native validation. Use mattpocock_record read only when your next action needs current authorized detail.\n'
-  if (scope === null) return guidance + '{"assignment":null,"records":null}'
-  const records = snapshot.records
+  if (scope === null) return null
   const assigned = new Set(scope.ticketIds)
   const inScope = (row: { readonly workflowId: string; readonly localTicketId: string }): boolean =>
     row.workflowId === scope.workflowId && assigned.has(row.localTicketId)
   const relevant = (workflowId: string, tickets?: readonly string[]): boolean =>
     workflowId === scope.workflowId && tickets !== undefined && tickets.length > 0 && tickets.every(ticket => assigned.has(ticket))
-  const ticketIds = [...assigned].sort()
+  return { scope, inScope, relevant, ticketIds: [...assigned].sort() }
+}
+type WorkerPartition = ReturnType<typeof workerPartition>
+function workerActionKey(snapshot: ConsumptionSnapshot, partition: WorkerPartition): string {
+  if (partition === null) return canonical({ assignment: null })
+  const { scope, ticketIds, inScope, relevant } = partition
+  const records = snapshot.records
+  return canonical({ assignment: { workflowId: scope.workflowId, ticketIds },
+    records: records === null ? null : recordActions(records, inScope, row => relevant(row.workflowId, row.value.ticketIds)),
+    contextConclusions: records === null ? null : conclusionActions(snapshot.contextConclusions,
+      row => relevant(row.workflowId, row.ticketIds) && (row.result !== null || row.policySelection !== undefined)),
+  })
+}
+function workerText(snapshot: ConsumptionSnapshot, partition: WorkerPartition): string {
+  const guidance = 'Assigned worker instrument state: current task scope only. Follow task sources, user agreements and Host permissions. References are authored navigation, not source status; summaries are not approval, task completion or cleanup proof. Hand user questions back to the main agent unless explicitly authorized. This snapshot is a point-in-time observation, not a substitute for native validation. Use mattpocock_record read only when your next action needs current authorized detail.\n'
+  if (partition === null) return guidance + '{"assignment":null,"records":null}'
+  const { scope, ticketIds, inScope, relevant } = partition
+  const records = snapshot.records
   // Section limits account for serialized UTF-8, including escaping; the fixed header/keys
   // and all section budgets below together stay below 4 KiB.
   const assignmentBudget = 540
@@ -717,11 +777,13 @@ export class InstrumentConsumption {
       // Verified non-owner sessions never render coordinator text, even if both ledgers are absent.
       const owner = identity.sessionId === identity.ownerSessionId
       const important = owner ? actionableExecutions(snapshot) : []
-      const projection = owner ? facts(snapshot, important) : null
-      const text = projection === null ? workerText(snapshot)
+      const tickets = owner ? ticketClaimRows(snapshot.records?.tickets ?? []) : []
+      const projection = owner ? facts(snapshot, important, tickets) : null
+      const partition = owner ? null : workerPartition(snapshot)
+      const text = projection === null ? workerText(snapshot, partition)
         : protocol(snapshot) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
           + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + JSON.stringify(projection)
-      const actionKey = projection === null ? text : ownerActionKey(snapshot, projection, important)
+      const actionKey = projection === null ? workerActionKey(snapshot, partition) : ownerActionKey(snapshot, projection.resources, important, tickets)
       // Notices such as pending release can change without changing the facts JSON. Compare
       // the complete representation so adding or clearing an obligation is never consumed.
       const changed = !previous?.valid || previous.text !== text
