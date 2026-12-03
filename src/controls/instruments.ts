@@ -79,6 +79,7 @@ type InstrumentCurrentCut = Pick<InstrumentCurrentSnapshot, 'instance' | 'scope'
  * Unselected fields are absent, not empty or calculated from an incomplete view.
  */
 export type InstrumentModelCurrent = InstrumentCurrentCut & (
+  | { readonly selection: 'source-health' }
   | { readonly selection: 'workflow'; readonly workflows: InstrumentCurrentSnapshot['workflows'] }
   | { readonly selection: 'ticket'; readonly tickets: InstrumentCurrentSnapshot['tickets'] }
   | { readonly selection: 'task-reference'; readonly taskReferences: InstrumentCurrentSnapshot['taskReferences'] }
@@ -399,6 +400,7 @@ export class SessionInstruments {
     signal?.throwIfAborted()
     const { cut } = current
     switch (selection) {
+      case 'source-health': return freeze({ ...cut, selection })
       case 'workflow': return freeze({ ...cut, selection, workflows: current.workflows() })
       case 'ticket': return freeze({ ...cut, selection, tickets: current.tickets() })
       case 'task-reference': return freeze({ ...cut, selection, taskReferences: current.taskReferences() })

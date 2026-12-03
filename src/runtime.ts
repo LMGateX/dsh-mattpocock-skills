@@ -991,10 +991,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const modelCurrent=async(caller:HostCaller,sessionId:string,signal:AbortSignal,selectedKind?:RecordQueryKind|'worktree-overview'):Promise<ModelCurrent>=>modelReadOrder(signal,async()=>{
     const {identity:who,view}=await modelIdentity(caller,sessionId,signal)
-    const overview=selectedKind===undefined, withHealth=overview||selectedKind==='health'
+    const overview=selectedKind===undefined, healthOnly=selectedKind==='health', withHealth=overview||healthOnly
     const wants=(kind:RecordQueryKind)=>withHealth||selectedKind===kind||selectedKind==='worktree-overview'&&(kind==='worktree-binding'||kind==='worktree-observation')
     const coordinator=who.scope.kind==='coordinator'
-    const ownerDecisionPolicy=wants('decision')?await readOwnerPolicy(view,signal):undefined
+    const ownerDecisionPolicy=overview||selectedKind==='decision'?await readOwnerPolicy(view,signal):undefined
     const collections:Record<string,ModelCollection>={}
     const health:{scope:string;status:string;reason:string|null}[]=[]
     const add=(kind:RecordQueryKind,rows:readonly ModelRow[],version:unknown,coverage:ModelCollection['coverage']='current',reason?:string)=>{
@@ -1011,12 +1011,12 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(error instanceof ControlsError&&['access-denied','unknown-session','unknown-workspace','association-conflict','feature-disabled','revision-conflict'].includes(error.code))throw error
     }
     let records:InstrumentCurrentSnapshot|InstrumentModelCurrent|null=null,windowView:RuntimeSnapshot['windows']=null,windowRows:WindowModelRows|null=null
-    const recordSelection=selectedKind==='pending-release'?selectedKind:recordKinds.find(kind=>kind===selectedKind)
+    const recordSelection=healthOnly?'source-health':selectedKind==='pending-release'?selectedKind:recordKinds.find(kind=>kind===selectedKind)
     if(withHealth||recordSelection!==undefined){
       try{
         records=recordSelection===undefined?await instruments.readCurrent(caller.principalId,sessionId,signal):await instruments.readModelCurrent(caller.principalId,sessionId,recordSelection,signal)
       }catch(error){checkSourceFailure(error);health.push({scope:'records',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
-      for(const kind of recordKinds)if(wants(kind)){
+      for(const kind of recordKinds)if(wants(kind)&&(!healthOnly||records===null)){
         const version=kind==='status-count'?records?.revision??null:records===null?null:[records.revision,records.viewerRevision,...(kind==='decision'?[ownerDecisionPolicy]:[])]
         add(kind,records===null?[]:recordSources(records,ownerDecisionPolicy,kind),version,records===null?'unknown':'current')
       }
@@ -1040,9 +1040,13 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const enrichStops=(stopFacts?.length??0)>0
     let runtime:RuntimeDocument|undefined,runtimeMissing:string|undefined
     if(withHealth||(coordinator&&(wants('worktree-observation')||wants('native-execution')||enrichStops))){
-      // Initial and final scope proof remain fail-closed. Only this distinct data
-      // read may degrade when, for example, storage briefly becomes unavailable.
-      try{runtime=await load(signal)}catch(error){checkSourceFailure(error);runtimeMissing='runtime-source-unavailable'}
+      // Initial and final scope proof remain fail-closed. The full aggregate requires
+      // its runtime ledger unless we have an independent terminal outcome to preserve.
+      try{runtime=await load(signal)}catch(error){
+        checkSourceFailure(error)
+        if(overview&&!enrichStops)throw error
+        runtimeMissing='runtime-source-unavailable'
+      }
     }
     signal.throwIfAborted()
     for(const kind of ['worktree-binding','worktree-observation','resource','native-execution','native-stop'] as const)if(!coordinator&&wants(kind)){
@@ -1095,10 +1099,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       addEnriched('native-execution',nativeRows,nativeRows.map(row=>[row.key,row.sourceVersion]),bindingMissing)
     }else if(coordinator&&wants('native-execution'))add('native-execution',[],null,'unknown',runtimeMissing)
     if(wants('pending-release')){
-      const source=records!==null&&'workflows' in records&&'tickets' in records?records:null,tickets=windowRows?.tickets
-      const releases=pendingReleaseFor(source,tickets===undefined?null:{tickets})
-      const cut=[records?.revision,windowRows?.revision]
-      add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion(cut),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),cut,source===null||tickets===undefined?'unknown':'current')
+      const tickets=windowRows?.tickets,cut=[records?.revision,windowRows?.revision]
+      if(healthOnly){
+        if(records===null||tickets===undefined)add('pending-release',[],cut,'unknown')
+      }else{
+        const source=records!==null&&'workflows' in records&&'tickets' in records?records:null
+        const releases=pendingReleaseFor(source,tickets===undefined?null:{tickets})
+        add('pending-release',releases.map(row=>({...modelSource('pending-release',[row.workflowId,row.localTicketId],sourceVersion(cut),row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:false,preview:{...row}})),cut,source===null||tickets===undefined?'unknown':'current')
+      }
     }
     const stops=(stopFacts??[]).map(stop=>{
       const managed=managedExecutions.get(stop.sessionId)

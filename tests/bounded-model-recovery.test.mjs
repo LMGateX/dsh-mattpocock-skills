@@ -230,6 +230,46 @@ test('mounted record pages skip unrelated owner decision policy and live occupan
   assert(nativeActivityReads > 0, 'the full overview still observes live S occupancy')
 })
 
+test('mounted health checks source faults and exact revisions without consulting owner decision policy', async t => {
+  let policyReads = 0
+  const watched = new WeakSet()
+  const f = await mountedFixture(t, { runtimeCreated(_runtime, ports) {
+    const open = ports.openUnitStorage.bind(ports)
+    ports.openUnitStorage = async (name, parse) => {
+      const store = await open(name, parse)
+      if (name.startsWith('owner_decision_policy_') && !watched.has(store)) {
+        watched.add(store)
+        const read = store.read.bind(store)
+        store.read = (...args) => { policyReads++; return read(...args) }
+      }
+      return store
+    }
+  } })
+  await f.saveEnabledFixturePolicy(policy())
+  await f.runtime.applyInstrument(caller('root'), 'root', { action: 'put-workflow', operationId: 'health-source', expectedRevision: 0, workflowId: 'flow', value: workflow }, signal())
+  const overview = await modelRead(f)
+  assert(policyReads > 0, 'the normal overview retains real recommendation policy facts')
+  const { resourceStorage, instrumentStorage } = f.mounted.ports
+  resourceStorage.read = async () => { throw new Error('private resource backend fault') }
+  policyReads = 0
+  const query = { kind: 'health', limit: 100 }
+  const degraded = await modelRead(f, query)
+  assert(degraded.rows.some(row => row.scope === 'resource' && row.status === 'unknown' && row.reason === 'source-unavailable'))
+  assert(!degraded.rows.some(row => row.scope === 'pending-release' && row.status === 'unknown'), 'a working records source must not look unavailable because health omits business bodies')
+  assert.deepEqual(degraded.revisions, overview.revisions)
+  assert.equal(policyReads, 0, 'a health page must not authorize or project an unrelated recommendation source')
+
+  instrumentStorage.read = async () => { throw new Error('private records backend fault') }
+  const unavailable = await modelRead(f, query)
+  for (const scope of ['records', 'workflow', 'ticket', 'task-reference', 'decision', 'status-count', 'pending-release']) {
+    assert(unavailable.rows.some(row => row.scope === scope && row.status === 'unknown'), scope)
+  }
+  assert.equal(unavailable.revisions.business, null)
+  assert.equal(unavailable.revisions.windows, overview.revisions.windows)
+  assert.equal(policyReads, 0)
+  assert.doesNotMatch(JSON.stringify({ degraded, unavailable }), /private .* backend fault/)
+})
+
 test('record model read alone recovers current window knowledge without preStep or consumed injection', async t => {
   const f = await mountedFixture(t, { futureNativeActivityKnown: true })
   await f.saveEnabledFixturePolicy(policy())
