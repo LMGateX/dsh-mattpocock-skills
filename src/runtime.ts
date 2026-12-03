@@ -328,6 +328,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const nativeDispatch=new AsyncLocalStorage<Dispatch>()
   const cachedSessions=new Map<string,SessionControlsView>(), nativeWindows=new Map<string,boolean>()
   const observationFailures=new Map<string,string>(), unattributedObservationFailures=new Map<string,string>()
+  // Replay log reads may recover independently, unlike an unconfirmed observation write.
+  const observationReplayReadFailures=new Map<string,Map<string,{readonly reason:string}>>()
   // Trusted launch configuration, not a cwd capability inference: the Host tells the runtime
   // whether the optional delegate tool was actually registered.
   let delegateRegistered=false
@@ -1009,7 +1011,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     if(windowView)health.push({scope:'native-count',status:windowView.S.countKnown?'current':'unknown',reason:windowView.S.countReason},{scope:'execution-admission',status:windowView.S.countKnown?'current':'unsupported',reason:windowView.S.countReason})
     const failure=historyFailures.get(view.instance.instrumentInstanceId);if(failure)health.push({scope:'history',status:'unknown',reason:'history-capture-unavailable'})
     for(const [session,row]of nativeExecutionFailures)if(row.owner===view.instance.instrumentInstanceId||row.owner===null&&cachedSessions.get(session)?.instance.instrumentInstanceId===view.instance.instrumentInstanceId)health.push({scope:'native-executions',status:'unknown',reason:'native-execution-recording-unavailable'})
-    const observationFailure=observationFailures.get(view.instance.instrumentInstanceId);if(observationFailure)health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-recording-unavailable'})
+    const observationFailure=observationFailures.get(view.instance.instrumentInstanceId)
+    if(observationFailure)health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-recording-unavailable'})
+    else if(coordinator&&observationReplayReadFailures.has(view.instance.instrumentInstanceId))health.push({scope:'worktree-observations',status:'unknown',reason:'worktree-observation-source-unavailable'})
     const capabilities=Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null}))
     add('capability',capabilities.map(row=>({...modelSource('capability',[row.key],sourceVersion(row),row),recordId:row.key,durable:false,preview:row})),capabilities)
     add('health',health.map((row,index)=>({...modelSource('health',[row.scope,index],sourceVersion(row),row),recordId:String(index),durable:false,preview:row})),health)
@@ -1179,7 +1183,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         const failure=observationFailures.get(view.instance.instrumentInstanceId)
           ??[...unattributedObservationFailures].find(([sessionId])=>cachedSessions.get(sessionId)?.instance.instrumentInstanceId===view.instance.instrumentInstanceId)?.[1]
           ??unattributedObservationFailures.get(view.association.sessionId)
+        const replayFailure=observationReplayReadFailures.get(view.instance.instrumentInstanceId)?.values().next().value
         if(failure!==undefined)health.push({scope:'worktree-observations',status:'unknown',reason:failure})
+        else if(replayFailure!==undefined)health.push({scope:'worktree-observations',status:'unknown',reason:currentOnly?'worktree-observation-source-unavailable':replayFailure.reason})
       }else health.push({scope:'worktree-observations',status:'restricted',reason:'coordinator registry is not assigned-child task data'})
     }catch(error){signal.throwIfAborted();health.push({scope:'worktree-observations',status:'unknown',reason:String(error)})}
     // Native execution facts are owner-coordinator data. An assigned child gets one restricted
@@ -1657,6 +1663,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(prior?.session===session&&performance.now()<prior.retryAfter)return
       const entry:ReplayCreator={session,retryAfter:Infinity}
       permit.creators.set(agent,entry);permit.retries.delete(creatorSessionId)
+      const previousReadFailure=observationReplayReadFailures.get(key)?.get(creatorSessionId)
       const current=()=>ownerCurrent()&&ports.liveAgent(creatorSessionId)===agent&&agent.session===session&&permit.creators.get(agent)===entry
       const canObserveCreator=async()=>{
         if(!current()||!await allowsView(view,creatorSessionId,signal)||!current())return false
@@ -1665,7 +1672,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       }
       try{
         if(!await eligible()||!await canObserveCreator())return
-        const facts=await ports.sessionFacts(creatorSessionId,signal,agent)
+        let facts:Awaited<ReturnType<HostPorts['sessionFacts']>>
+        try{facts=await ports.sessionFacts(creatorSessionId,signal,agent)}
+        catch(error){
+          if(!current()||!await eligible()||!await canObserveCreator())return
+          const failures=observationReplayReadFailures.get(key)??new Map<string,{readonly reason:string}>()
+          const reason=String(error).slice(0,1024), prior=failures.get(creatorSessionId)
+          failures.set(creatorSessionId,{reason});observationReplayReadFailures.set(key,failures)
+          if(prior?.reason!==reason)touchState(key)
+          deferWorktreeReplay(permit,agent,entry)
+          return
+        }
         if(!facts.live||!await eligible()||!await canObserveCreator())return
         const creations=scanObservedCreations(facts.events,creatorSessionId)
         const uniqueCalls=new Map<string,{readonly input:WorktreeObservationInput;readonly position:number}|null>(),lastPath=new Map<string,number>()
@@ -1673,6 +1690,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           uniqueCalls.set(input.callId,uniqueCalls.has(input.callId)?null:{input,position})
           lastPath.set(input.path,position)
         }
+        let complete=true
         for(const [position,input] of creations.entries()){
           if(signal.aborted)return
           const pendingKey=nativeWorktreeKey(creatorSessionId,input.path)
@@ -1695,11 +1713,22 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
               if(await canObserveCreator()&&!signal.aborted)markObservationFailure({instanceId:key},error)
             }
           })
+          if(observation===undefined)complete=false
           if(observation?.recorded){
             touchState(key)
             // An older creation can be retained unverified, but a probe of today’s
             // checkout cannot prove a pre-replacement generation.
             if(lastPath.get(input.path)===position)void verifyWorktreeObservation(view,observation.row,signal,stillCurrent)
+          }
+        }
+        // Clear only this creator's prior read failure, after proving that this exact
+        // authorized replay processed the whole log without an unconfirmed append.
+        if(complete&&previousReadFailure!==undefined&&await eligible()&&await canObserveCreator()){
+          const failures=observationReplayReadFailures.get(key)
+          if(failures?.get(creatorSessionId)===previousReadFailure){
+            failures.delete(creatorSessionId)
+            if(failures.size===0)observationReplayReadFailures.delete(key)
+            touchState(key)
           }
         }
       }catch(error){

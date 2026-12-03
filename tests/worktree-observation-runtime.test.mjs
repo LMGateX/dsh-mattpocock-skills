@@ -373,6 +373,7 @@ test('a live creator read failure retries only that log on demand after backoff'
   let now = 0, reads = 0
   t.mock.method(performance, 'now', () => now)
   const f = await fixture(t, { initialPolicy: policy() })
+  f.setRunner(() => gitRunner())
   const child = actualAgent('retry-creator', { parent: 'root', managed: true })
   const [descriptor] = child.session.ownEvents()
   child.session.ownEvents = () => [descriptor,
@@ -392,10 +393,53 @@ test('a live creator read failure retries only that log on demand after backoff'
   now = 31_000
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(reads, 1, 'backoff expiration alone does not open any log')
-  await until(async () => (await f.read()).worktreeObservations.some(row => row.value.callId === 'recover-on-demand'))
+  await until(async () => (await f.read()).worktreeObservations.some(row => row.value.callId === 'recover-on-demand' && row.value.check.state === 'verified'))
+  assert.deepEqual((await f.read()).health.filter(row => row.scope === 'worktree-observations'), [], 'a successful replay clears its transient read failure')
   await f.read(); await f.read()
   assert.equal(reads, 2)
   assert.deepEqual(f.notificationCalls, [])
+})
+
+test('a healthy replay preserves another creator read gap and an independent write failure', async t => {
+  let now = 0, recoverB = false
+  t.mock.method(performance, 'now', () => now)
+  const f = await fixture(t, { initialPolicy: policy() })
+  f.setRunner(() => gitRunner())
+  const a = actualAgent('transient-a', { parent: 'root', managed: true })
+  const b = actualAgent('transient-b', { parent: 'root', managed: true })
+  const writer = actualAgent('independent-writer', { parent: 'root', managed: true })
+  const [descriptor] = b.session.ownEvents()
+  b.session.ownEvents = () => [descriptor,
+    { type: 'tool/call', data: { turn: 3, step: 1, callId: 'b-observation', name: 'create_worktree' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'b-observation', content: [{ type: 'text', text: JSON.stringify(success().value) }] } } },
+  ]
+  const read = f.ports.sessionFacts, logReads = []
+  f.ports.sessionFacts = async (id, ...args) => {
+    logReads.push(id)
+    if (id === a.id && now === 0) throw new Error('creator A log unavailable')
+    if (id === b.id && !recoverB) throw new Error('creator B log unavailable')
+    return read(id, ...args)
+  }
+  for (const agent of [a, b, writer]) await f.created(agent)
+  const health = async () => (await f.read()).health.find(row => row.scope === 'worktree-observations')?.reason
+  await f.read()
+  await until(async () => logReads.includes(b.id) && (await health()) === 'Error: creator A log unavailable')
+  now = 31_000
+  await until(async () => (await health()) === 'Error: creator B log unavailable')
+  assert.equal((await f.read()).worktreeObservations.length, 0, 'replaying a healthy empty log still updates coverage')
+  const store = [...f.units].find(([name]) => name.startsWith('worktree_observations_'))[1]
+  const cas = store.compareAndSwap.bind(store)
+  store.compareAndSwap = async (...args) => {
+    if (args[1].rows.some(row => row.value.callId === 'unconfirmed-write')) throw new Error('independent observation write failed')
+    return cas(...args)
+  }
+  await f.runtime.postExecute(caller(writer.id), worktreeExec(writer, 'unconfirmed-write'), success(), '3:1')
+  assert.equal(await health(), 'Error: independent observation write failed')
+  recoverB = true
+  now = 62_000
+  await until(async () => (await f.read()).worktreeObservations.some(row => row.value.callId === 'b-observation' && row.value.check.state === 'verified'))
+  assert.equal(await health(), 'Error: independent observation write failed')
+  assert.deepEqual((await f.read()).worktreeObservations.map(row => row.value.callId), ['b-observation'])
 })
 
 test('a newer live creator Session supersedes an in-flight replay of its previous log', async t => {
