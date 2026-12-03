@@ -112,6 +112,30 @@ test('standalone worktree rejects its malformed cursor before projecting the reg
   assert.deepEqual(reads, [])
 })
 
+test('mounted standalone worktree pages read only the selected registry and its enrichment', async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  const ports = f.mounted.ports, reads = observeReads(ports)
+  const open = ports.openUnitStorage.bind(ports), watched = new WeakSet()
+  ports.openUnitStorage = async (name, parse) => {
+    const store = await open(name, parse)
+    const domain = name.startsWith('worktrees_') ? 'bindings' : name.startsWith('worktree_observations_') ? 'observations' : null
+    if (domain !== null && !watched.has(store)) {
+      watched.add(store)
+      const read = store.read.bind(store)
+      store.read = (...args) => { reads.push(domain); return read(...args) }
+    }
+    return store
+  }
+  for (const [kind, expected] of [['binding', ['bindings']], ['observation', ['bindings', 'observations']]]) {
+    const page = value(await f.execute('mattpocock_worktree', { request: { action: 'read', query: { kind } } }))
+    assert.equal(page.coverage, 'current')
+    assert.equal(page.query.kind, kind)
+    assert.deepEqual(reads, expected)
+    reads.length = 0
+  }
+})
+
 test('controls rejects its malformed cursor before requesting the complete saved policy', async t => {
   const f = await mountedFixture(t)
   await f.saveEnabledFixturePolicy(policy())
