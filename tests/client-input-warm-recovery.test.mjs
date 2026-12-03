@@ -193,10 +193,12 @@ test('the mounted native input goes first when a physical slot opens ahead of ov
   checkComposer()
 })
 
-test('native input renewal and a versionless read both honor a policy write queued at the mounted Remote', {
+const withMountedHost = {
   skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'Set DSH_CONTROLS_HOST_ROOT to test the mounted SDK Remote FIFO',
   timeout: 5_000,
-}, async t => {
+}
+
+async function mountedInputFixture(t) {
   const { mountedFixture, loadSDK, operator, policy, signal, deferred } = await import('./fixtures/runtime-host.mjs')
   const host = await mountedFixture(t)
   const enabled = policy(undefined, { display: { inputSummary: true } })
@@ -210,9 +212,22 @@ test('native input renewal and a versionless read both honor a policy write queu
   await remote('applyInstrument', { sessionId, command: { operationId: 'matter', expectedRevision: 1, workflowId: 'flow', decisionId: 'D',
     action: 'put-decision', value: { question: 'Fixture decision', status: 'pending', pending: true, addressee: { kind: 'user' } } } })
   const f = await inputFixture(t, await remote('readSession', { sessionId }))
-  const checkComposer = await f.mount(), pending = f.instance.pendingSummaries
+  const query = call => remote('readSummaries', { request: call.request }, call.signal)
+  function queueOff() {
+    const admitted = deferred(), permit = deferred(), storage = host.mounted.ports.controlsStorage
+    const swap = storage.compareAndSwap.bind(storage)
+    storage.compareAndSwap = async (...args) => { admitted.resolve(); await permit.promise; return swap(...args) }
+    const write = host.runtime.savePolicy(operator, { ...enabled, extensionEnabled: false }, saved.revision, signal())
+    const entered = Promise.race([admitted.promise, write.then(() => assert.fail('policy write must enter the CAS'))])
+    return { entered, write, release: permit.resolve }
+  }
+  return { ...f, pending: f.instance.pendingSummaries, query, remote, queueOff }
+}
+
+test('native input renewal and a versionless read both honor a policy write queued at the mounted Remote', withMountedHost, async t => {
+  const f = await mountedInputFixture(t), { sessionId, pending, query, remote } = f
+  const checkComposer = await f.mount()
   await f.advance(0)
-  const query = (call) => remote('readSummaries', { request: call.request }, call.signal)
   const initial = await query(pending[0]), [{ version: known }] = initial.rows
   await React.act(async () => pending[0].resolve(ok(initial)))
   const section = f.section()
@@ -220,13 +235,10 @@ test('native input renewal and a versionless read both honor a policy write queu
   assert.deepEqual((await remote('readSummaries', { request: { sessions: [{ sessionId, version: known }] } })).rows,
     [{ sessionId, status: 'unchanged', version: known }], 'a healthy known version would ordinarily be unchanged')
 
-  const admitted = deferred(), permit = deferred(), storage = host.mounted.ports.controlsStorage
-  const swap = storage.compareAndSwap.bind(storage)
-  storage.compareAndSwap = async (...args) => { admitted.resolve(); await permit.promise; return swap(...args) }
-  const write = host.runtime.savePolicy(operator, { ...enabled, extensionEnabled: false }, saved.revision, signal())
+  const off = f.queueOff()
   let conditional, fresh
   try {
-    await Promise.race([admitted.promise, write.then(() => assert.fail('policy write must enter the CAS'))])
+    await off.entered
     await f.advance(5_000)
     assert.deepEqual(pending[1]?.request.sessions, [{ sessionId, version: known }])
     const completions = []
@@ -235,8 +247,8 @@ test('native input renewal and a versionless read both honor a policy write queu
     await turn()
     assert.deepEqual(completions, [], 'neither version form can pass a previously admitted policy write')
     assert.strictEqual(f.section(), section)
-  } finally { permit.resolve(); await Promise.allSettled([write, conditional, fresh]) }
-  await write
+  } finally { off.release(); await Promise.allSettled([off.write, conditional, fresh]) }
+  await off.write
   const [knownResult, freshResult] = await Promise.all([conditional, fresh])
   assert.deepEqual(knownResult, freshResult, 'both request forms get the same revoked policy, not an unchanged allow')
   assert.equal(knownResult.rows[0].status, 'current')
@@ -245,5 +257,55 @@ test('native input renewal and a versionless read both honor a policy write queu
   await React.act(async () => pending[1].resolve(ok(knownResult)))
   assert.equal(f.section(), null, 'no body or loading shell after display authorization is withdrawn')
   assert.equal(section.isConnected, false)
+  checkComposer()
+})
+
+test('the mounted input’s actual no-version recovery waits behind a policy CAS and cannot restore old actions', withMountedHost, async t => {
+  const f = await mountedInputFixture(t), { sessionId, pending, query } = f
+  t.after(f.instance.seats[3].inject(sessionId).summary.retain())
+  await f.advance(0)
+  const initial = await query(pending[0]), [{ version: known }] = initial.rows
+  await React.act(async () => pending[0].resolve(ok(initial)))
+  await f.advance(5_000, false); await f.advance(8_000)
+  const conditional = pending[1]
+  assert.deepEqual(conditional?.request.sessions, [{ sessionId, version: known }])
+  // The mounted Host completed this read under the old policy, but delivery is delayed.
+  const unchanged = await query(conditional)
+  assert.deepEqual(unchanged.rows, [{ sessionId, status: 'unchanged', version: known }])
+  const checkComposer = await f.mount()
+  const section = f.section(), action = section?.querySelector(entrySelector)
+  assert.ok(action, 'the mounted input shared the verified lightweight result')
+  await React.act(async () => action.click())
+  assert.match(section.textContent, /Fixture decision/, 'the old action opened an authorized decision')
+  await f.advance(15_000)
+  assert.equal(f.section(), null, 'expired confirmation withdraws both old body and actions')
+  assert.equal(action.isConnected, false)
+
+  const off = f.queueOff()
+  let recovery, request, completed = false
+  try {
+    await off.entered
+    await f.advance(15_200)
+    assert.equal(conditional.signal.aborted, false, 'only confirmation expired, not the conditional transport deadline')
+    await React.act(async () => conditional.resolve(ok(unchanged)))
+    await f.advance(15_200)
+    assert.equal(pending.length, 3, 'the native scheduler sent exactly one immediate recovery')
+    request = pending[2]
+    assert.deepEqual(request.request.sessions, [{ sessionId }], 'do not synthesize or copy a gateway request for this assertion')
+    recovery = query(request).then(value => { completed = true; return value })
+    await turn()
+    assert.equal(completed, false, 'the actual recovery cannot bypass the earlier policy write')
+    assert.equal(f.section(), null, 'no shell while fresh permission is unknown')
+  } finally { off.release(); await Promise.allSettled([off.write, recovery]) }
+  await off.write
+  const revoked = await recovery, [row] = revoked.rows
+  assert.equal(row.status, 'current')
+  assert.equal(row.summary.policy.collaborationEnabled, false)
+  assert.equal(row.summary.records, null)
+  await React.act(async () => request.resolve(ok(revoked)))
+  assert.equal(f.section(), null, 'delivery of verified OFF cannot open a neutral shell or old content')
+  assert.equal(section.isConnected, false)
+  assert.equal(action.isConnected, false)
+  assert.equal(pending.length, 3)
   checkComposer()
 })
