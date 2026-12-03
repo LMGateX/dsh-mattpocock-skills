@@ -11,6 +11,8 @@ const regionSelector = '[role="region"][aria-label="待你裁决详情"]'
 const entrySelector = '[aria-label="查看待你裁决事项"]'
 const sectionSelector = '[aria-label="协作进度摘要"]'
 const headerSelector = '[aria-label^="实例 "]'
+const notificationSelector = '[aria-label="待用户裁决提醒"]'
+const notificationReader = '[aria-label="通知裁决阅读"]'
 async function open(f) {
   const entry = f.container.querySelector(entrySelector)
   assert.ok(entry, f.container.textContent + JSON.stringify(f.props()[0].summary.getSnapshot()))
@@ -190,6 +192,70 @@ nativeTest('native last unmount immediately aborts pending read and cold remount
   assert.doesNotMatch(container.textContent, /Native fixture decision/)
   held.resolve(ok(snapshot())); await React.act(settle)
   assert.doesNotMatch(container.textContent, /Native fixture decision/, 'late old flight cannot populate cold lease')
+})
+
+function notificationView() {
+  const view = snapshot()
+  view.policy.display = Object.fromEntries(Object.keys(view.policy.display).map(key => [key, false]))
+  view.records.decisions = []
+  view.records.summary.pendingDecisionCount = view.records.summary.pendingUserDecisionCount = view.records.summary.pendingForPrincipalCount = 0
+  return view
+}
+function addNotice(previous, decisionId, question) {
+  const next = structuredClone(previous), records = next.records, revision = ++records.revision
+  const value = { question, pending: true, status: 'open', addressee: { kind: 'user' }, options: [{ key: 'continue', label: 'Continue' }] }
+  records.decisions.push({ decisionId, workflowId: 'fixture', value, revision, creator: next.caller, history: [{ value, revision, author: next.caller, references: [] }] })
+  records.summary.pendingDecisionCount = records.summary.pendingUserDecisionCount = records.summary.pendingForPrincipalCount = records.decisions.length
+  records.businessRevision++; next.policy.configurationRevision++
+  return next
+}
+
+for (const opened of [false, true]) nativeTest('native notification identity replacement fences ' + (opened ? 'the reading and draft' : 'the reminder and open action'), async t => {
+  let composer, captures = 0
+  const inputActions = {
+    captureInsertion() { captures++; return { start: composer.value.length, end: composer.value.length, draftRev: captures } },
+    insertText(text) { composer.value += text; return true },
+  }
+  const baseline = notificationView()
+  baseline.caller.principalId += opened ? '-draft' : '-toast'
+  const f = await mount(t, { components: [1, 2], view: baseline, inputActions })
+  const toast = () => [...f.container.querySelectorAll('[aria-label="新待用户裁决"] button')].find(button => button.textContent === '打开裁决详情')
+  assert.ok(f.container.querySelector(notificationSelector), 'reminders are independent of the ordinary display flags')
+  f.initial.view = addNotice(baseline, 'shared-notice-key', 'Old identity decision'); await f.refresh()
+  const staleOpen = toast(); assert.ok(staleOpen, f.container.textContent)
+  composer = f.container.querySelector('textarea'); composer.value = 'unsent native draft '; composer.focus()
+  if (opened) { await React.act(async () => staleOpen.click()); assert.match(f.container.querySelector(notificationReader)?.textContent ?? '', /Old identity decision/) }
+  const staleInsert = f.container.querySelector('[aria-label="插入选项：Continue"]')
+  if (opened) assert.ok(staleInsert && !staleInsert.disabled)
+
+  const replacement = addNotice(baseline, 'shared-notice-key', 'Replacement backlog')
+  replacement.caller.principalId += '-replacement'
+  replacement.instance.instrumentInstanceId = 'replacement-instance'
+  replacement.policy.configurationRevision++
+  f.initial.view = replacement
+  await React.act(async () => {
+    f.props()[1].summary.refresh(); await settle()
+    assert.equal(f.props()[1].summary.getSnapshot().value.instance.instrumentInstanceId, 'replacement-instance')
+    assert.equal(f.props()[1].observer.getSnapshot().value.instance.instrumentInstanceId, 'native-instance')
+    if (opened) { staleInsert.click(); assert.equal(captures, 0, 'draft action must recheck the new summary before touching the composer') }
+    else { staleOpen.click(); assert.equal(f.props()[1].reading.getSnapshot().key, null, 'old toast callback must not select an old notice under a new summary') }
+  })
+  assert.equal(f.container.querySelector(notificationReader), null)
+  assert.equal(f.props()[1].reading.getSnapshot().key, null, 'identity replacement clears the selection, not just its rendered section')
+  assert.equal(f.container.querySelector(notificationSelector), null, 'withdraw the mismatched full reminder before the replacement full read')
+  assert.doesNotMatch(f.container.textContent, /Old identity decision/)
+  assert.equal(composer.value, 'unsent native draft '); assert.strictEqual(window.document.activeElement, composer)
+
+  await f.refresh()
+  assert.ok(f.container.querySelector(notificationSelector), 'matching replacement restores reminder observation')
+  assert.equal(f.container.querySelector(notificationReader), null, 'even the same decision key cannot inherit the old reading')
+  assert.equal(toast(), undefined, 'the replacement backlog is not a new episode')
+  f.initial.view = addNotice(replacement, 'new-notice', 'Current identity decision'); await f.refresh()
+  await React.act(async () => { const open = toast(); assert.ok(open); open.click() })
+  assert.match(f.container.querySelector(notificationReader)?.textContent ?? '', /Current identity decision/)
+  await React.act(async () => f.container.querySelector('[aria-label="插入选项：Continue"]').click())
+  assert.match(composer.value, /^unsent native draft .*Current identity decision/s)
+  assert.equal(captures, 1); assert.strictEqual(window.document.activeElement, composer)
 })
 
 nativeTest('a warm different native registry with identical wire identity still resets reading lifetime', async t => {

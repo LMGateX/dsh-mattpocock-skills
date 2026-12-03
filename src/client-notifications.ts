@@ -329,11 +329,12 @@ export function BrowserNotificationPreferencesPanel(props: { readonly center?: B
 }
 
 /** Mount in an independent strict Session utility seat; never under display-policy gates. */
-export function DecisionNotifications(props: { readonly sessionId: string; readonly observer: SessionObservation; readonly onOpenDecision: (workflowId: string, decisionId: string) => void; readonly center?: BrowserNotificationCenter; readonly isEligible?: () => boolean }): ReactElement | null {
+interface DecisionNotificationsProps { readonly sessionId: string; readonly observer: SessionObservation; readonly onOpenDecision: (workflowId: string, decisionId: string) => void; readonly center?: BrowserNotificationCenter; readonly isEligible?: (view: ClientSessionSnapshot) => boolean }
+export function DecisionNotifications(props: DecisionNotificationsProps): ReactElement | null {
   // A keyed child makes a Session/observer replacement a hard lifetime boundary.
   return h(MountedDecisionNotifications, { ...props, key: props.sessionId })
 }
-function MountedDecisionNotifications(props: { readonly sessionId: string; readonly observer: SessionObservation; readonly onOpenDecision: (workflowId: string, decisionId: string) => void; readonly center?: BrowserNotificationCenter; readonly isEligible?: () => boolean }): ReactElement | null {
+function MountedDecisionNotifications(props: DecisionNotificationsProps): ReactElement | null {
   const center = useMemo(() => props.center ?? defaultCenter(), [props.center])
   const observation = useSyncExternalStore(props.observer.subscribe, props.observer.getSnapshot, props.observer.getSnapshot)
   const settings = useSyncExternalStore(center.subscribe, center.getSnapshot, center.getSnapshot)
@@ -345,11 +346,12 @@ function MountedDecisionNotifications(props: { readonly sessionId: string; reado
   useEffect(() => props.observer.retain(), [props.observer])
   useEffect(() => { delivery.mount(); return () => { delivery.dispose(); for (const timer of timers.values()) center.ports.cancel(timer.handle); timers.clear() } }, [delivery, timers, center])
   useEffect(() => { delivery.applyPreferences() }, [delivery, settings.preferences])
-  const ready = observation.status === 'ready' && props.observer.sessionId === props.sessionId && observation.value.sessionId === props.sessionId ? observation.value : null
+  const candidate = observation.status === 'ready' && props.observer.sessionId === props.sessionId && observation.value.sessionId === props.sessionId ? observation.value : null
+  const ready = candidate !== null && props.isEligible?.(candidate) !== false ? candidate : null
   const scope = ready && notificationScope(ready)
   const current = (episode: DecisionNotificationEpisode): boolean => {
     const latest = props.observer.getSnapshot()
-    return props.isEligible?.() !== false && latest.status === 'ready' && latest.value.sessionId === props.sessionId && notificationScope(latest.value) === episode.scope && tracker.isCurrent(episode) && latest.value.records?.decisions.some(row => row && row.value && rowKey(row) === rowKey(episode) && pendingUser(row.value)) === true
+    return latest.status === 'ready' && latest.value.sessionId === props.sessionId && props.isEligible?.(latest.value) !== false && notificationScope(latest.value) === episode.scope && tracker.isCurrent(episode) && latest.value.records?.decisions.some(row => row && row.value && rowKey(row) === rowKey(episode) && pendingUser(row.value)) === true
   }
   const dismiss = (id: string): void => { const timer = timers.get(id); if (timer !== undefined) center.ports.cancel(timer.handle); timers.delete(id); setToasts(rows => rows.filter(row => row.id !== id)) }
   useEffect(() => {
@@ -367,9 +369,9 @@ function MountedDecisionNotifications(props: { readonly sessionId: string; reado
         while (timers.size > 3) { const oldest = timers.keys().next().value!; center.ports.cancel(timers.get(oldest)!.handle); timers.delete(oldest) }
       }
     })
-  }, [observation, props.observer, tracker, delivery])
+  }, [observation, ready, props.observer, tracker, delivery])
   useEffect(() => { if (!settings.preferences.toast) { setToasts([]); for (const timer of timers.values()) center.ports.cancel(timer.handle); timers.clear() } }, [settings.preferences.toast, center, timers])
-  if (ready !== null && ready.policy.collaborationEnabled !== true) return null
+  if (candidate !== null && (ready === null || ready.policy.collaborationEnabled !== true)) return null
   return h('div', { 'aria-label': '待用户裁决提醒', style: { minWidth: 0 } },
     h('details', null, h('summary', null, '提醒状态'), h('p', { role: 'status' }, diagnostic), h('p', null, settings.delivery), h('p', null, settings.coordination)),
     scope && settings.preferences.toast ? toasts.filter(row => row.scope === scope && current(row)).map(episode => h('div', { key: episode.id, role: 'status', 'aria-label': '新待用户裁决', style: { overflowWrap: 'anywhere', maxWidth: '28rem' } },

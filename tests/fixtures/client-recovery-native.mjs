@@ -105,7 +105,7 @@ export async function mount(t, options = {}) {
   let active = initial, sessionId = initial.view.sessionId, mounted = true, latestProps
   async function render(next = active, id = sessionId, selected = options.components ?? [0, 1, 2, 3]) {
     active = next; sessionId = id
-    latestProps = active.seats.map(entry => ({ sessionId, ...entry.inject(sessionId) }))
+    latestProps = active.seats.map(entry => ({ sessionId, ...entry.inject(sessionId), inputActions: options.inputActions }))
     await React.act(async () => { root.render(React.createElement(React.Fragment, null, ...selected.map(index => React.createElement(active.seats[index].component, { ...latestProps[index], key: index })), React.createElement('textarea', { key: 'composer', 'aria-label': 'composer fixture' }))); await settle() })
     await React.act(settle) // Effects commit at the end of the first act; flush the real batch timer too.
   }

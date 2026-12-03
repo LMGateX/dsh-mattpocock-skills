@@ -578,7 +578,7 @@ function useSummaryObservation(incoming: SummaryObserver, active = true): Observ
   useEffect(() => active ? observer.retain() : undefined, [observer, active])
   return useSyncExternalStore(observer.subscribe, observer.getSnapshot, observer.getSnapshot)
 }
-function permitsCollaboration(observation: Observation<SessionSummary>, sessionId: string): boolean {
+function permitsCollaboration(observation: Observation<SessionSummary>, sessionId: string): observation is Extract<Observation<SessionSummary>, { status: 'ready' }> {
   return observation.status === 'ready' && observation.value.sessionId === sessionId && observation.value.policy.collaborationEnabled === true
 }
 function permitsSummaryDisplay(observation: Observation<SessionSummary>, sessionId: string, display: keyof EffectivePolicy['display'], identity?: string): observation is Extract<Observation<SessionSummary>, { status: 'ready' }> {
@@ -1018,37 +1018,43 @@ function inputDecisionDetails(view: ClientSessionSnapshot, category: 'pending' |
       updated: category === 'pending' ? !isPendingUserDecision(decision) : !(isAwaitingImplementation(decision) || isNonUserPending(decision)) })))
 }
 // One explicit navigation selection per plugin activation; no business content, polling or Session retention.
-interface NotificationReadingValue { readonly sessionId: string | null; readonly scope: string | null; readonly key: string | null; readonly identity: string | null }
+interface NotificationReadingValue { readonly sessionId: string | null; readonly scope: string | null; readonly key: string | null; readonly identity: string | null; readonly summaryIdentity: string | null }
 interface NotificationReading { readonly getSnapshot: () => NotificationReadingValue; readonly subscribe: (listener: () => void) => () => void; readonly select: (view: ClientSessionSnapshot | null, key: string | null) => void }
 function summaryReadingIdentity(view: Pick<ClientSessionSnapshot, 'sessionId' | 'instance' | 'caller'>): string {
   const i = view.instance, c = view.caller
   return JSON.stringify([view.sessionId, i.instrumentInstanceId, i.ownerSessionId, i.controlWorkspaceId, c.kind, c.principalId, c.sessionId])
 }
 function notificationReadingIdentity(view: ClientSessionSnapshot): string {
-  const c = view.caller, i = view.instance
-  return JSON.stringify([view.sessionId, c.kind, c.principalId, c.sessionId, i?.instrumentInstanceId, i?.ownerSessionId, i?.controlWorkspaceId, view.policyGrants?.revision])
+  return JSON.stringify([summaryReadingIdentity(view), view.policyGrants.revision])
 }
 function createNotificationReading(): NotificationReading {
-  let value: NotificationReadingValue = { sessionId: null, scope: null, key: null, identity: null }
+  const empty = { sessionId: null, scope: null, key: null, identity: null, summaryIdentity: null }
+  let value: NotificationReadingValue = empty
   const listeners = new Set<() => void>()
   return { getSnapshot: () => value, subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
     select: (view, key) => {
       const scope = view !== null && key !== null ? notificationScope(view) : null
-      const next = view !== null && scope !== null ? { sessionId: view.sessionId, scope, key, identity: notificationReadingIdentity(view) } : { sessionId: null, scope: null, key: null, identity: null }
+      const next = view !== null && scope !== null ? { sessionId: view.sessionId, scope, key, identity: notificationReadingIdentity(view), summaryIdentity: summaryReadingIdentity(view) } : empty
       if (value.sessionId === next.sessionId && value.scope === next.scope && value.key === next.key && value.identity === next.identity) return
       value = next; for (const listener of listeners) listener()
     } }
 }
 /** Independent native header lifetime; no policy display gate or automatic navigation. */
 interface NotificationFace { readonly summary: SummaryObserver; readonly observer: SessionObservation; readonly reading: NotificationReading }
+function notificationSummaryIdentity(summary: SummaryObserver, sessionId: string, observation = summary.getSnapshot()): string | null {
+  return summary.sessionId === sessionId && permitsCollaboration(observation, sessionId) ? summaryReadingIdentity(observation.value) : null
+}
 export function DecisionNotificationSeat(props: PropsRuntime<'conversation.session.header.utilities'> & NotificationFace): ReactElement | null {
-  const observation = useSummaryObservation(props.summary)
+  const { observer: summary } = useStableObservation(props.summary)
+  const observation = useSummaryObservation(summary)
   const { observer, key } = useStableObservation(props.observer)
-  if (!permitsCollaboration(observation, props.sessionId)) return null
-  const isEligible = () => permitsCollaboration(props.summary.getSnapshot(), props.sessionId)
+  const identity = notificationSummaryIdentity(summary, props.sessionId, observation)
+  if (identity === null) return null
+  const isEligible = (view: ClientSessionSnapshot): boolean => view.policy.collaborationEnabled === true && summaryReadingIdentity(view) === identity
+    && notificationSummaryIdentity(summary, props.sessionId) === identity
   return h(DecisionNotifications, { key, sessionId: props.sessionId, observer, isEligible, onOpenDecision: (workflowId, decisionId) => {
     const latest = observer.getSnapshot()
-    if (!isEligible() || latest.status !== 'ready' || observer.sessionId !== props.sessionId || latest.value.sessionId !== props.sessionId || inputRecords(latest.value) === null) return
+    if (latest.status !== 'ready' || observer.sessionId !== props.sessionId || !isEligible(latest.value) || inputRecords(latest.value) === null) return
     const scope = notificationScope(latest.value), row = latest.value.records?.decisions.find(row => row.workflowId === workflowId && row.decisionId === decisionId)
     if (scope !== null && row !== undefined && isPendingUserDecision(row)) props.reading.select(latest.value, decisionRecordKey(row))
   } })
@@ -1056,10 +1062,12 @@ export function DecisionNotificationSeat(props: PropsRuntime<'conversation.sessi
 /** Reuse the native input dock, not a custom overlay or a second composer. */
 type NotificationReaderProps = PropsRuntime<'conversation.input.dock'> & NotificationFace
 export function DecisionNotificationReader(props: NotificationReaderProps): ReactElement | null {
-  const observation = useSummaryObservation(props.summary)
-  return permitsCollaboration(observation, props.sessionId) ? h(ObservedDecisionNotificationReader, props) : null
+  const { observer: summary, key } = useStableObservation(props.summary)
+  const observation = useSummaryObservation(summary)
+  const summaryIdentity = notificationSummaryIdentity(summary, props.sessionId, observation)
+  return summaryIdentity === null ? null : h(ObservedDecisionNotificationReader, { ...props, summary, summaryIdentity, key })
 }
-function ObservedDecisionNotificationReader(props: NotificationReaderProps): ReactElement | null {
+function ObservedDecisionNotificationReader(props: NotificationReaderProps & { readonly summaryIdentity: string }): ReactElement | null {
   const observation = useObservation(props.observer), store = props.reading
   const selection = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const view = observation.status === 'ready' ? observation.value : null
@@ -1067,13 +1075,20 @@ function ObservedDecisionNotificationReader(props: NotificationReaderProps): Rea
   const identityMatches = props.observer.sessionId === props.sessionId && (view === null || (view.sessionId === props.sessionId && notificationReadingIdentity(view) === selection.identity))
   const unknown = view === null || scope === null || inputRecords(view) === null
   const present = view?.records?.decisions.some(row => decisionRecordKey(row) === selection.key) === true
+  const summaryMatches = (): boolean => selection.summaryIdentity === props.summaryIdentity && notificationSummaryIdentity(props.summary, props.sessionId) === props.summaryIdentity
   const valid = selection.sessionId === props.sessionId && selection.key !== null && identityMatches && (view === null || view.policy.collaborationEnabled === true)
-    && (scope === null || scope === selection.scope) && (unknown || present)
-  useEffect(() => { if (selection.sessionId === props.sessionId && !valid && selection.key !== null) store.select(null, null) }, [store, valid, selection, props.sessionId])
+    && summaryMatches() && (scope === null || scope === selection.scope) && (unknown || present)
+  const close = (): void => { if (store.getSnapshot() === selection) store.select(null, null) }
+  useEffect(() => { if (selection.sessionId === props.sessionId && !valid && selection.key !== null && store.getSnapshot() === selection) store.select(null, null) }, [store, valid, selection, props.sessionId])
   useEffect(() => () => { if (store.getSnapshot().sessionId === props.sessionId) store.select(null, null) }, [store, props.sessionId])
   if (!valid) return null
+  const draftIsCurrent = (): boolean => {
+    const latest = props.observer.getSnapshot()
+    return store.getSnapshot() === selection && summaryMatches() && latest.status === 'ready'
+      && notificationReadingIdentity(latest.value) === selection.identity && notificationScope(latest.value) === selection.scope
+  }
   return h('section', { 'aria-label': '通知裁决阅读', style: { boxSizing: 'border-box', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance, 16px))', maxWidth: 'var(--dsh-composer-card-max-width, 952px)', marginInline: 'auto', padding: '8px 12px', maxHeight: '50vh', overflow: 'auto', overflowWrap: 'anywhere' } },
-    h(Button, { type: 'button', onClick: () => store.select(null, null) }, '关闭通知阅读'), unknown || view === null ? diagnostic('裁决读取未知；暂停显示正文，待相同授权范围恢复后继续阅读。') : inputDecisionDetails(view, 'pending', [selection.key!], decisionTemplateAccess(props, view, null, () => store.getSnapshot() === selection && permitsCollaboration(props.summary.getSnapshot(), props.sessionId) && notificationScope(view) === selection.scope)))
+    h(Button, { type: 'button', onClick: close }, '关闭通知阅读'), unknown || view === null ? diagnostic('裁决读取未知；暂停显示正文，待相同授权范围恢复后继续阅读。') : inputDecisionDetails(view, 'pending', [selection.key!], decisionTemplateAccess(props, view, null, draftIsCurrent)))
 }
 
 function inputRunningDetails(view: ClientSessionSnapshot, props: PropsRuntime<'conversation.input.dock'> & SessionFace): ReactElement {
