@@ -2342,6 +2342,30 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
       for (const key of keys) consumptionActivity[key] = Math.min(1_000_000, consumptionActivity[key] + 1)
     }
+    // In-memory mechanical distributions only. Native downstream time and delayed
+    // synchronous visibility/iterator checks are separate, so neither extends the
+    // plugin pre-step sample or gets confused with provider latency.
+    const timingBucket = () => ({ samples: 0, totalMs: 0, maxMs: 0, over250Ms: 0, over1000Ms: 0 })
+    const emptyStepTiming = () => ({ plugin: timingBucket(), nativeExcluded: timingBucket(), readAuthorization: timingBucket(),
+      runtime: timingBucket(), publication: timingBucket(), visibility: timingBucket(), handoff: timingBucket() })
+    let stepTiming = emptyStepTiming(), stepTimingDeadline: number | undefined
+    const recordStepTiming = (kind: keyof typeof stepTiming, elapsedMs: number): void => {
+      if (closing || !Number.isFinite(elapsedMs) || elapsedMs < 0) return
+      const now = performance.now()
+      if (stepTimingDeadline === undefined) stepTimingDeadline = now + 30_000
+      else if (now >= stepTimingDeadline) {
+        const previous = stepTiming
+        stepTiming = emptyStepTiming(); stepTimingDeadline = now + 30_000
+        try { ctx.logger('mattpocock-controls').info('instrument step timing: %s', JSON.stringify(previous)) }
+        catch { /* Program diagnostics never affect model input. */ }
+      }
+      const bucket = stepTiming[kind]
+      if (bucket.samples >= 1_000_000) return
+      const sample = Math.min(60_000, Math.round(elapsedMs))
+      bucket.samples++; bucket.totalMs += sample; bucket.maxMs = Math.max(bucket.maxMs, sample)
+      if (elapsedMs >= 250) bucket.over250Ms++
+      if (elapsedMs >= 1000) bucket.over1000Ms++
+    }
     const ports: HostPorts = {
       controlsStorage, instrumentStorage, windowStorage, resourceStorage, ...identity, readSessionPolicy,
       async readPreparedOwnerCut(agent, signal) {
@@ -2389,9 +2413,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           const proof = surface === undefined ? undefined : snapshotProofs.get(message)
           if (proof?.agent === actualAgent && proof.session === session && proof.generation === generation
             && (proof.visible || proof.size === size)) return proof.visible
+          const began = performance.now()
           const expected = snapshotContent({ source: message.source, content: message.content })
           const visible = session.deriveMessages().some(candidate => candidate.role === 'user' && candidate.id === message.id
             && snapshotContent({ source: candidate.source, content: candidate.content }) === expected)
+          recordStepTiming('visibility', performance.now() - began)
           if (generation !== undefined && size !== undefined) snapshotProofs.set(message, { agent: actualAgent, session, generation, size, visible })
           return visible
         } catch { return false }
@@ -2913,6 +2939,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
     }
     disposers.push(ctx.on('agent/pre-step', async ({ agent, signal, turn, step }, next): Promise<PreStepDecision> => {
+      const began = performance.now()
       const session = agent.session
       const observed = assembledAdmission.get(agent)
       assembledAdmission.delete(agent)
@@ -2923,7 +2950,9 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // Only silent assemblies rebase: an already assembled ON step may complete
       // normally even if the policy changes before these downstream listeners run.
       const startsSeries = !allowedAtAssembly && reconcileSilentReplay(agent, turn, step)
+      const handedToNative = performance.now()
       const decision = await next()
+      const returned = performance.now()
       if (decision.kind === 'reject') return decision
       const admittedStep = turn + ':' + step
       admittedSteps.set(agent, admittedStep)
@@ -2937,52 +2966,68 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           : { ...decision, messages, ...(rebased ? { startsRequestSeries: true as const } : {}) }
       }
       if (!allowedAtAssembly) return silentDecision()
-      const withoutOwned = () => {
-        const messages = decision.messages.filter(message => !isOwnedSnapshot(message))
-        return messages.length === decision.messages.length ? decision : { ...decision, messages }
-      }
-      if (assembled?.pointer === true) pointerAdmission.set(agent, signal)
-      else pointerAdmission.delete(agent)
-      // Admission is pinned, but generating a new plugin observation or snapshot
-      // remains an effect and requires current permission both before and after it.
-      const noNewEffects = () => assembled === undefined ? silentDecision() : withoutOwned()
-      if ((await readPreStepPolicy(agent, signal))?.policy.collaborationEnabled !== true || agent.session !== session) return noNewEffects()
-      const messages = await track(() => active.preStep(agentCaller(ctx, agent), signal, decision.messages, admittedStep))
-      signal.throwIfAborted()
-      const publication = await readPreStepPolicy(agent, signal)
-      if (publication?.policy.collaborationEnabled !== true || agent.session !== session || !publication.proofCurrent()) return noNewEffects()
-      signal.throwIfAborted()
-      // Drop only unproved plugin candidates still queued by an old version. Preserve a
-      // freshly revalidated exact candidate, its identity and order relative to peer input.
-      let retained = false
-      const accepted = decision.messages.filter(message => {
-        if (!isOwnedSnapshot(message)) return true
-        if (retained || active.snapshotAdmissible?.(agent, admittedStep, message) !== true) return false
-        return retained = true
-      })
-      const additions = retained ? [] : messages.filter(message => active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
-      if (!retained && additions.length === 0) return accepted.length === decision.messages.length ? decision : { ...decision, messages: accepted }
-      const entries = [...accepted, ...additions]
-      const owned = new Set(retained ? accepted.filter(isOwnedSnapshot) : additions)
-      const visible = (message: UserMessage) => !owned.has(message) || (!closing && !signal.aborted && agent.session === session
-        && publication.proofCurrent() && active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
-      // A surrounding listener and the native request preparation may both await
-      // after our return. Snapshot candidates in the intact proposal are fenced again
-      // when native copies the decision, and when it iterates to append messages.
-      return { ...decision, get messages() {
-        const prepared = entries.filter(visible)
-        Object.defineProperty(prepared, Symbol.iterator, { value: function* () {
-          for (let index = 0; index < prepared.length; index++) {
-            const message = prepared[index]!
-            if (!visible(message)) continue
-            if (owned.has(message) && immutableSnapshots.has(message) && !countedSnapshots.has(message)) {
-              pendingSnapshotAppends.set(session, message)
+      try {
+        const withoutOwned = () => {
+          const messages = decision.messages.filter(message => !isOwnedSnapshot(message))
+          return messages.length === decision.messages.length ? decision : { ...decision, messages }
+        }
+        if (assembled?.pointer === true) pointerAdmission.set(agent, signal)
+        else pointerAdmission.delete(agent)
+        // Admission is pinned, but generating a new plugin observation or snapshot
+        // remains an effect and requires current permission both before and after it.
+        const noNewEffects = () => assembled === undefined ? silentDecision() : withoutOwned()
+        const preReadPolicy = await readPreStepPolicy(agent, signal)
+        const readBegan = performance.now()
+        recordStepTiming('readAuthorization', readBegan - returned + handedToNative - began)
+        if (preReadPolicy?.policy.collaborationEnabled !== true || agent.session !== session) return noNewEffects()
+        const messages = await track(() => active.preStep(agentCaller(ctx, agent), signal, decision.messages, admittedStep))
+        const publishBegan = performance.now()
+        recordStepTiming('runtime', publishBegan - readBegan)
+        signal.throwIfAborted()
+        const publication = await readPreStepPolicy(agent, signal)
+        recordStepTiming('publication', performance.now() - publishBegan)
+        if (publication?.policy.collaborationEnabled !== true || agent.session !== session || !publication.proofCurrent()) return noNewEffects()
+        signal.throwIfAborted()
+        // Drop only unproved plugin candidates still queued by an old version. Preserve a
+        // freshly revalidated exact candidate, its identity and order relative to peer input.
+        let retained = false
+        const accepted = decision.messages.filter(message => {
+          if (!isOwnedSnapshot(message)) return true
+          if (retained || active.snapshotAdmissible?.(agent, admittedStep, message) !== true) return false
+          return retained = true
+        })
+        const additions = retained ? [] : messages.filter(message => active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
+        if (!retained && additions.length === 0) return accepted.length === decision.messages.length ? decision : { ...decision, messages: accepted }
+        const entries = [...accepted, ...additions]
+        const owned = new Set(retained ? accepted.filter(isOwnedSnapshot) : additions)
+        const visible = (message: UserMessage) => {
+          if (!owned.has(message)) return true
+          const began = performance.now()
+          try { return !closing && !signal.aborted && agent.session === session
+            && publication.proofCurrent() && active.snapshotAdmissible?.(agent, admittedStep, message) !== false }
+          finally { recordStepTiming('handoff', performance.now() - began) }
+        }
+        // A surrounding listener and the native request preparation may both await
+        // after our return. Snapshot candidates in the intact proposal are fenced again
+        // when native copies the decision, and when it iterates to append messages.
+        return { ...decision, get messages() {
+          const prepared = entries.filter(visible)
+          Object.defineProperty(prepared, Symbol.iterator, { value: function* () {
+            for (let index = 0; index < prepared.length; index++) {
+              const message = prepared[index]!
+              if (!visible(message)) continue
+              if (owned.has(message) && immutableSnapshots.has(message) && !countedSnapshots.has(message)) {
+                pendingSnapshotAppends.set(session, message)
+              }
+              yield message
             }
-            yield message
-          }
-        } })
-        return prepared
-      } }
+          } })
+          return prepared
+        } }
+      } finally {
+        recordStepTiming('plugin', handedToNative - began + performance.now() - returned)
+        recordStepTiming('nativeExcluded', returned - handedToNative)
+      }
     }, { prepend: true }))
     if (active.postExecute) disposers.push(ctx.on('tools/post-execute', async (exec, result, next) => {
       const decision = await next()
