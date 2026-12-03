@@ -223,7 +223,7 @@ const contracts: Readonly<Record<string, ToolContract>> = {
     shared: 'CommandFields = {' + command + '}. Apply<A> = {action:"apply", command: CommandFields & A}; each Apply below supplies only action-specific fields.',
     actions: [
       { shape: '{action:"read", query?: {kind: string, workflowId?: string, recordId?: string, target?: {workflowId: string, localTicketId?: string, decisionId?: string, axisKey?: string}, limit?: number | null, cursor?: string}}',
-         rules: 'Omit query for the overview, including the windows summary. For rows use window-ticket or window-execution; policy.detail is a response field, not a query kind. Use the returned current-query entry for available kinds. target selects workflow by workflowId; ticket/task-reference/window-ticket/pending-release add localTicketId; decision adds decisionId; status-count adds axisKey. Do not combine target with legacy workflowId/recordId selectors. Legacy composite recordId remains accepted. Current cursors are opaque strings; pass them unchanged with the same filters. Page revisions cover only consulted sources: if a needed revision is null, read the overview or the relevant domain; never substitute another revision.', example: { action: 'read' } },
+         rules: 'Omit query for the overview/windows summary. window-ticket/window-execution are detail rows; policy.detail supplies the locator, not a kind. Use returned current-query entries. target needs workflowId plus localTicketId (ticket/task-reference/window-ticket/pending-release), decisionId (decision), or axisKey (status-count), except workflow needs only workflowId. Use target or legacy workflowId/recordId, not both. Reuse opaque cursors with the same filters. For a null revision, read its domain or the overview; never substitute.', example: { action: 'read' } },
       { shape: '{action:"detail", locator: string, offset?: number | null}', rules: 'Use only the returned authorized locator; offset defaults to 0. It is not an arbitrary file/key/JSONPath selector.' },
       { shape: 'Apply<{action:"put-workflow", value:{title: string, axes: {axisKey: string, label: string, counting:"exclusive"|"overlapping", statuses: {statusKey: string, label: string, meaning?: string|null, summaryPriority?: number, terminal?: boolean}[]}[]}}>',
         rules: 'terminal is a boolean, not a status name or completion receipt. A workflow value replaces its title and axes; [] is allowed for a workflow used only as a reference group.' },
@@ -308,7 +308,7 @@ export function modelToolDescription(name: string, purpose: string): string {
   if (!contract) throw new Error('Unknown model tool contract: ' + name)
   const actions = contract.actions.map(action => [action.shape, action.rules, action.example === undefined ? undefined : 'Example request: ' + JSON.stringify(action.example)].filter(Boolean).join(' '))
   const parameterNote = name === 'mattpocock_record'
-    ? 'The request schema describes action shapes; limits, selector pairing, source revisions and current permissions are checked by the plugin.'
+    ? 'The plugin also checks ranges, selector pairing, and current permissions.'
     : 'request:json; action types guide the strict parser, not nested schema. Unknown keys rejected.'
   return [purpose, parameterNote, 'Action contract:', contract.shared, ...actions, ...contract.rules ?? [], outputGuidance(name)].filter(Boolean).join(' ')
 }
