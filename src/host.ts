@@ -1505,7 +1505,7 @@ export interface HostPorts {
   openRuntimeStorage<T extends { readonly revision: number }>(parse: (value: unknown) => T): Promise<VersionedStorage<T>>
   openUnitStorage<T extends { readonly revision: number }>(suffix: string, parse: (value: unknown) => T): Promise<VersionedStorage<T>>
   readPolicyGrants(): Promise<PolicyGrants>
-  sessionFacts(sessionId: string, signal?: AbortSignal): Promise<SessionFacts>
+  sessionFacts(sessionId: string, signal?: AbortSignal, liveOnly?: Agent): Promise<SessionFacts>
   /** Native acceptance/live facts are not durability; false never certifies persistence. */
   flushSession?(sessionId: string, signal: AbortSignal): Promise<boolean>
   /** Authority checks are repeated at effect boundaries; never wire-supplied principals. */
@@ -1649,8 +1649,14 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
       return Object.freeze({ header: checkedHeader(sessionId, observation.header), events: EMPTY_EVENTS, live: observation.source === 'live' })
     } finally { observation[Symbol.dispose]() }
   }
-  const sessionFacts = async (raw: string, signal?: AbortSignal): Promise<SessionFacts> => {
+  const sessionFacts = async (raw: string, signal?: AbortSignal, liveOnly?: Agent): Promise<SessionFacts> => {
     const sessionId = SessionId(id(raw, 'sessionId'))
+    if (liveOnly !== undefined) {
+      signal?.throwIfAborted()
+      const live = liveSource(sessionId)
+      if (live !== liveOnly.session || ctx.agents.get(sessionId) !== liveOnly) deny('worktree replay creator is no longer live')
+      return Object.freeze({ header: checkedHeader(sessionId, live.header), events: Object.freeze(live.ownEvents()), live: true })
+    }
     const facts = await sessionHeaderFacts(raw, signal)
     signal?.throwIfAborted()
     if (facts.header.origin !== 'subagent') return facts

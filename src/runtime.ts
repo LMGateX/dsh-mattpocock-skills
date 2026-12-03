@@ -1083,6 +1083,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     // the FIFO. Rebuilding under this permit cannot let that queued write settle.
     if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
     const permission=await scope(caller.principalId,sessionId,view,signal)
+    // Demand arms live-only replay; a hot projection never waits for or rescans a log.
+    if(permission.kind==='coordinator')void replayWorktreeObservations(view).catch(()=>undefined)
     const projectionBase=caller.principalId+'|'+sessionId+'|'+(currentOnly?'current':'full')
     const ownerDecisionPolicy=await readOwnerPolicy(view,signal)
     const liveCut=captureLiveCut(view.instance.ownerSessionId)
@@ -1119,10 +1121,6 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     let observationRows:readonly WorktreeObservationRow[]=[]
     try{
       if(permission.kind==='coordinator'){
-        // Replay scans every live descendant's own session facts; it is enrichment, not part of
-        // this read. Run it once per instance off the read path, and invalidate the projection
-        // only when it recovers facts so completed or empty replay cannot dirty a hot read.
-        void replayWorktreeObservations(view).catch(()=>undefined)
         signal.throwIfAborted()
         const registryModule=await openObservations(view);signal.throwIfAborted()
         const registry=await registryModule.query(view.instance);signal.throwIfAborted()
@@ -1329,9 +1327,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const observationLifetime=new AbortController()
   const nativeWorktreeKey=(creator:string,path:string)=>JSON.stringify([creator,path])
   const pendingNativeWorktrees=new Map<string,number>()
+  const replayRetryMs=30_000
   // A replay permit is retained for deduplication and revoked on collaboration loss. A
   // later enable may start a fresh replay, but cannot revive this permit or its Git check.
-  const observationReplays=new Map<string,{workspaceId:string;controller:AbortController}>()
+  interface ReplayCreator {readonly session:Agent['session']; retryAfter:number}
+  interface WorktreeReplayPermit {
+    readonly workspaceId:string; readonly controller:AbortController
+    readonly owner:{readonly agent:WeakRef<Agent>;readonly session:WeakRef<Agent['session']>}|undefined
+    readonly creators:WeakMap<Agent,ReplayCreator>; readonly retries:Map<string,WeakRef<Agent>>
+  }
+  const observationReplays=new Map<string,WorktreeReplayPermit>()
+  const deferWorktreeReplay=(permit:WorktreeReplayPermit,agent:Agent,entry:ReplayCreator)=>{
+    entry.retryAfter=performance.now()+replayRetryMs
+    permit.retries.set(String(agent.id),new WeakRef(agent))
+  }
   const revokeObservationReplay=(key:string)=>{
     const permit=observationReplays.get(key)
     observationReplays.delete(key)
@@ -1563,40 +1572,60 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(!observationLifetime.signal.aborted&&await allowsCollaboration(creator)){
         const known=cachedSessions.get(creator)?.instance.instrumentInstanceId
         markObservationFailure(known===undefined?{sessionId:creator}:{instanceId:known},error)
+        // A failed live append is new relevant evidence, unlike ordinary log growth. A
+        // later owner demand may recover the native result once it is in this live log.
+        const permit=known===undefined?undefined:observationReplays.get(known),agent=exec.agent
+        if(permit!==undefined&&agent!==undefined&&ports.liveAgent(creator)===agent){
+          const entry=permit.creators.get(agent)
+          if(entry?.session===agent.session)deferWorktreeReplay(permit,agent,entry)
+        }
       }
     }finally{
       const remaining=pendingNativeWorktrees.get(pendingKey)!-1
       if(remaining===0)pendingNativeWorktrees.delete(pendingKey);else pendingNativeWorktrees.set(pendingKey,remaining)
     }
   }
-  /** E4: reconstruct missing rows from durable session events of live descendant sessions. The
-   * rendered result payload is lower evidence than the tool value, so those versions say 'replay'. */
-  const replayWorktreeObservations=async(view:SessionControlsView):Promise<void>=>{
-    const key=view.instance.instrumentInstanceId
-    if(closing||observationReplays.has(key))return
-    const controller=new AbortController()
-    const permit={workspaceId:view.instance.controlWorkspaceId,controller}
-    observationReplays.set(key,permit)
-    const signal=AbortSignal.any([observationLifetime.signal,controller.signal])
-    const allowed=(sessionId:string)=>!signal.aborted&&allowsView(view,sessionId,signal)
+  /** E4: recover lower-evidence creations from a live descendant's own log. First demand
+   * considers live creators; thereafter only exact newly live sources and eligible retries run. */
+  const replayWorktreeObservations=async(view:SessionControlsView,target?:Agent):Promise<void>=>{
+    if(closing||!isCollaborating(view.policy))return
+    const {instrumentInstanceId:key,ownerSessionId,controlWorkspaceId}=view.instance
+    const owner=ports.liveAgent(ownerSessionId)
+    const sameOwner=(permit:WorktreeReplayPermit,current:Agent|undefined)=>permit.owner===undefined?current===undefined
+      :current!==undefined&&permit.owner.agent.deref()===current&&permit.owner.session.deref()===current.session
+    let held=observationReplays.get(key)
+    if(held!==undefined&&(held.workspaceId!==controlWorkspaceId||!sameOwner(held,owner))){revokeObservationReplay(key);held=undefined}
+    if(target!==undefined&&held===undefined)return
+    if(target===undefined&&held!==undefined&&held.retries.size===0)return
+    const permit:WorktreeReplayPermit=held??{workspaceId:controlWorkspaceId,
+      owner:owner===undefined?undefined:{agent:new WeakRef(owner),session:new WeakRef(owner.session)},
+      controller:new AbortController(),creators:new WeakMap(),retries:new Map()}
+    if(held===undefined)observationReplays.set(key,permit)
+    const signal=AbortSignal.any([observationLifetime.signal,permit.controller.signal])
+    const ownerCurrent=()=>!signal.aborted&&sameOwner(permit,ports.liveAgent(ownerSessionId))
     const eligible=async()=>{
-      if(await allowed(view.instance.ownerSessionId))return true
+      if(ownerCurrent()&&await allowsView(view,ownerSessionId,signal)&&ownerCurrent())return true
       // A stale flight cannot evict a fresh permit started after re-enable.
       if(observationReplays.get(key)===permit)revokeObservationReplay(key)
       return false
     }
-    try{
-      if(!await eligible())return
-      for(const agent of ports.liveAgents()){
-        if(!await eligible())return
-        const creatorSessionId=String(agent.id)
-        if(creatorSessionId===view.instance.ownerSessionId||agent.session.header.origin!=='subagent')continue
-        const canObserveCreator=()=>allowed(creatorSessionId)
-        if(!await canObserveCreator())continue
+    const scan=async(agent:Agent)=>{
+      const creatorSessionId=String(agent.id)
+      if(creatorSessionId===ownerSessionId||agent.session.header.origin!=='subagent'||ports.liveAgent(creatorSessionId)!==agent)return
+      const prior=permit.creators.get(agent),session=agent.session
+      if(prior?.session===session&&performance.now()<prior.retryAfter)return
+      const entry:ReplayCreator={session,retryAfter:Infinity}
+      permit.creators.set(agent,entry);permit.retries.delete(creatorSessionId)
+      const current=()=>ownerCurrent()&&ports.liveAgent(creatorSessionId)===agent&&agent.session===session&&permit.creators.get(agent)===entry
+      const canObserveCreator=async()=>{
+        if(!current()||!await allowsView(view,creatorSessionId,signal)||!current())return false
         const child=await controls.readSession(ports.operatorPrincipal,creatorSessionId,signal).catch(()=>undefined)
-        if(child===undefined||child.instance.instrumentInstanceId!==key||!await canObserveCreator()||signal.aborted)continue
-        const facts=await ports.sessionFacts(creatorSessionId,signal)
-        if(!await eligible()||!await canObserveCreator())continue
+        return child?.instance.instrumentInstanceId===key&&current()
+      }
+      try{
+        if(!await eligible()||!await canObserveCreator())return
+        const facts=await ports.sessionFacts(creatorSessionId,signal,agent)
+        if(!facts.live||!await eligible()||!await canObserveCreator())return
         const creations=scanObservedCreations(facts.events,creatorSessionId)
         const uniqueCalls=new Map<string,{readonly input:WorktreeObservationInput;readonly position:number}|null>(),lastPath=new Map<string,number>()
         for(const [position,input] of creations.entries()){
@@ -1606,7 +1635,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         for(const [position,input] of creations.entries()){
           if(signal.aborted)return
           const pendingKey=nativeWorktreeKey(creatorSessionId,input.path)
-          const stillCurrent=()=>!signal.aborted&&ports.liveAgent(creatorSessionId)===agent&&!pendingNativeWorktrees.has(pendingKey)
+          const stillCurrent=()=>current()&&!pendingNativeWorktrees.has(pendingKey)
           const earlier=(callId:string)=>{
             const prior=uniqueCalls.get(callId)
             return prior&&uniqueCalls.get(input.callId)&&prior.position<position?prior.input:undefined
@@ -1622,7 +1651,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
               // A conflicting entry cannot be replayed, but it does not invalidate
               // an independent creation later in the same authorized event suffix.
               if(!(error instanceof ControlsError)||!['operation-conflict','revision-conflict'].includes(error.code))throw error
-               if(await canObserveCreator()&&!signal.aborted)markObservationFailure({instanceId:view.instance.instrumentInstanceId},error)
+              if(await canObserveCreator()&&!signal.aborted)markObservationFailure({instanceId:key},error)
             }
           })
           if(observation?.recorded){
@@ -1632,9 +1661,25 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
             if(lastPath.get(input.path)===position)void verifyWorktreeObservation(view,observation.row,signal,stillCurrent)
           }
         }
+      }catch(error){
+        if(current()&&await eligible()&&await canObserveCreator()){
+          markObservationFailure({instanceId:key},error)
+          deferWorktreeReplay(permit,agent,entry)
+        }
       }
-    }catch(error){
-      if(!signal.aborted&&await eligible()&&!signal.aborted)markObservationFailure({instanceId:view.instance.instrumentInstanceId},error)
+    }
+    if(target!==undefined){await scan(target);return}
+    if(held===undefined){
+      for(const agent of ports.liveAgents()){
+        if(signal.aborted)return
+        await scan(agent)
+      }
+      return
+    }
+    for(const [sessionId,ref]of [...permit.retries]){
+      const agent=ref.deref()
+      if(agent===undefined||ports.liveAgent(sessionId)!==agent){permit.retries.delete(sessionId);continue}
+      await scan(agent)
     }
   }
   const directParentMessage=(exec:ToolExecution):boolean=>{
@@ -2107,7 +2152,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           if(view&&!knowledgeIsCurrent(view,false,'unmanaged-or-late-native-creation'))await track(view.instance.instrumentInstanceId,async()=>{if(await eligible(view))await markKnowledge(view,false,'unmanaged-or-late-native-creation')})
         }
       }
-      try{const view=await identity(caller,caller.sessionId!,signal);const createdEvent=nativeExecutionEvent(actualAgent,view,'created');if(createdEvent!==null)await recordNativeExecution(view,createdEvent);await track(view.instance.instrumentInstanceId,()=>initialize(view));if(view.instance.ownerSessionId===caller.sessionId)scheduleNotification(caller.sessionId,true)}
+      try{const view=await identity(caller,caller.sessionId!,signal);const createdEvent=nativeExecutionEvent(actualAgent,view,'created');if(createdEvent!==null){void replayWorktreeObservations(view,actualAgent).catch(()=>undefined);await recordNativeExecution(view,createdEvent)}await track(view.instance.instrumentInstanceId,()=>initialize(view));if(view.instance.ownerSessionId===caller.sessionId)scheduleNotification(caller.sessionId,true)}
       catch(error){signal.throwIfAborted();if(!(error instanceof ControlsError)||!['unknown-session','unknown-workspace'].includes(error.code))throw error}
       }catch(error){
         signal.throwIfAborted()

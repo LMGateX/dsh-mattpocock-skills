@@ -332,6 +332,104 @@ test('durable session events backfill a missing row once and mark it as lower-ev
   assert.equal((await f.read()).worktreeObservations.length, 2, 'replay is idempotent')
 })
 
+test('an established owner catches up a late live creator once without scanning again on warm demand', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const factsReads = [], facts = f.ports.sessionFacts
+  f.ports.sessionFacts = async (id, ...args) => { factsReads.push(id); return facts(id, ...args) }
+  f.setRunner(() => gitRunner())
+  const withHistory = (id, root) => {
+    const agent = actualAgent(id, { parent: root, managed: true })
+    const [descriptor] = agent.session.ownEvents()
+    agent.session.ownEvents = () => [descriptor,
+      { type: 'tool/call', data: { turn: 3, step: 1, callId: id, name: 'create_worktree', arguments: '{}' } },
+      { type: 'tool/result', data: { message: { toolCallId: id, content: [{ type: 'text', text: JSON.stringify(success().value) }] } } },
+    ]
+    return agent
+  }
+  f.cold.set('cold-log', withHistory('cold-log', 'root'))
+  await f.created(withHistory('other-live', 'other'))
+  assert.deepEqual((await f.read()).worktreeObservations, [])
+  await new Promise(resolve => setImmediate(resolve))
+  const initialReads = factsReads.slice()
+  const child = withHistory('late-live', 'root')
+  await f.created(child)
+  let view
+  for (let i = 0; i < 5; i++) {
+    await new Promise(resolve => setImmediate(resolve))
+    view = await f.read()
+  }
+  assert.deepEqual(view.worktreeObservations.map(row => [row.value.creatorSessionId, row.value.callId, row.source]), [['late-live', 'late-live', 'replay']])
+  assert.deepEqual(factsReads.slice(initialReads.length), ['late-live'], 'only this creator log was read once')
+  assert.equal(factsReads.includes('cold-log'), false, 'the replay never looks for cold children')
+  assert.equal(factsReads.includes('other-live'), false, 'the replay never opens another owner log')
+  await f.created(child)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal((await f.read()).worktreeObservations.length, 1)
+  assert.deepEqual(factsReads.slice(initialReads.length), ['late-live'])
+  assert.deepEqual(f.notificationCalls, [])
+})
+
+test('a live creator read failure retries only that log on demand after backoff', async t => {
+  let now = 0, reads = 0
+  t.mock.method(performance, 'now', () => now)
+  const f = await fixture(t, { initialPolicy: policy() })
+  const child = actualAgent('retry-creator', { parent: 'root', managed: true })
+  const [descriptor] = child.session.ownEvents()
+  child.session.ownEvents = () => [descriptor,
+    { type: 'tool/call', data: { turn: 3, step: 1, callId: 'recover-on-demand', name: 'create_worktree' } },
+    { type: 'tool/result', data: { message: { toolCallId: 'recover-on-demand', content: [{ type: 'text', text: JSON.stringify(success().value) }] } } },
+  ]
+  const read = f.ports.sessionFacts
+  f.ports.sessionFacts = async (id, ...args) => {
+    if (id === child.id && ++reads === 1) throw new Error('temporary creator read failure')
+    return read(id, ...args)
+  }
+  await f.created(child)
+  await until(async () => (await f.read()).health.some(row => row.reason?.includes('temporary creator read failure')))
+  assert.equal(reads, 1)
+  await f.read()
+  assert.equal(reads, 1, 'unexpired demand is not a retry')
+  now = 31_000
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reads, 1, 'backoff expiration alone does not open any log')
+  await until(async () => (await f.read()).worktreeObservations.some(row => row.value.callId === 'recover-on-demand'))
+  await f.read(); await f.read()
+  assert.equal(reads, 2)
+  assert.deepEqual(f.notificationCalls, [])
+})
+
+test('a newer live creator Session supersedes an in-flight replay of its previous log', async t => {
+  const f = await fixture(t, { initialPolicy: policy() })
+  const started = deferred(), release = deferred()
+  t.after(() => release.resolve())
+  const child = actualAgent('changing-creator', { parent: 'root', managed: true })
+  const suffix = (descriptor, callId) => [descriptor,
+    { type: 'tool/call', data: { turn: 3, step: 1, callId, name: 'create_worktree' } },
+    { type: 'tool/result', data: { message: { toolCallId: callId, content: [{ type: 'text', text: JSON.stringify(success().value) }] } } },
+  ]
+  const [descriptor] = child.session.ownEvents()
+  child.session.ownEvents = () => suffix(descriptor, 'superseded-creation')
+  const read = f.ports.sessionFacts
+  let reads = 0
+  f.ports.sessionFacts = async (id, ...args) => {
+    const facts = await read(id, ...args)
+    if (id === child.id && ++reads === 1) { started.resolve(); await release.promise }
+    return facts
+  }
+  await f.created(child)
+  await f.read()
+  await started.promise
+  const replacement = actualAgent(child.id, { parent: 'root', managed: true })
+  replacement.session.ownEvents = () => suffix(descriptor, 'current-creation')
+  await f.created(replacement)
+  await until(async () => (await f.read()).worktreeObservations.some(row => row.value.callId === 'current-creation'))
+  release.resolve()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual((await f.read()).worktreeObservations.map(row => row.value.callId), ['current-creation'])
+  assert.equal(reads, 2)
+  assert.deepEqual(f.notificationCalls, [])
+})
+
 test('native enter_worktree replay uses the recorded tool and creation discriminator for direct and PTC calls', async t => {
   const f = await fixture(t, { initialPolicy: policy() })
   const child = actualAgent('enter-replay-child', { parent: 'root', managed: true })
