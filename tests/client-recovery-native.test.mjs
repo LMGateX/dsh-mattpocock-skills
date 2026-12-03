@@ -246,6 +246,56 @@ nativeTest('native full-first identity and same-reader revisions do not request 
   assert.strictEqual(f.container.querySelector(regionSelector), region)
 })
 
+nativeTest('native light input enablement retains the current Header while full same-reader policy catches up', async t => {
+  const hidden = nativeReader('same reader'); hidden.policy.display.inputSummary = false
+  const f = await mount(t, { components: [0, 3], view: hidden })
+  const previousHeader = f.container.querySelector(headerSelector)
+  assert.ok(previousHeader); assert.equal(f.container.querySelector(sectionSelector), null)
+  const composer = f.container.querySelector('textarea')
+  composer.value = 'draft through input-only enablement'; composer.focus()
+  const enabled = structuredClone(hidden); enabled.policy.display.inputSummary = true; enabled.policy.configurationRevision++
+  f.initial.view = enabled; f.initial.mode = 'pending'; await f.refreshSummary()
+  assert.equal(f.initial.fullCalls.length, 2)
+  assert.equal(f.container.querySelector(headerSelector) === previousHeader, true, 'do not withdraw a still eligible same-reader Header')
+  const shared = f.props()[3].observe().getSnapshot()
+  assert.equal(shared.status, 'ready', 'an independently subscribed detail reader still holds authorized full data')
+  assert.equal(shared.value.policy.display.inputSummary, false)
+  const neutral = f.container.querySelector(sectionSelector)
+  assert.match(neutral?.textContent ?? '', /正在加载/)
+  assert.equal(neutral.querySelector('button,a'), null)
+  assert.doesNotMatch(neutral.textContent, /待你裁决 1|Question for same reader/)
+  await React.act(async () => { f.initial.pending[0].resolve(ok(enabled)); await settle() })
+  assert.strictEqual(f.container.querySelector(headerSelector), previousHeader)
+  assert.strictEqual(f.container.querySelector(sectionSelector), neutral)
+  assert.ok(neutral.querySelector(entrySelector))
+  assert.strictEqual(f.container.querySelector('textarea'), composer)
+  assert.equal(composer.value, 'draft through input-only enablement'); assert.strictEqual(window.document.activeElement, composer)
+})
+
+nativeTest('native light B protects an existing matching full B against a still pending ordinary A read', async t => {
+  const initial = nativeReader('reader A'), next = nativeReader('reader B'); next.policy.configurationRevision++
+  const f = await mount(t, { components: [0, 3], view: initial })
+  f.initial.view = next; await f.refresh()
+  assert.equal(f.props()[3].observe().getSnapshot().value.caller.principalId, 'reader B', 'ordinary full can independently observe B first')
+  assert.equal(f.container.querySelector(sectionSelector), null, 'light A cannot display B')
+  f.initial.mode = 'pending'
+  await React.act(async () => { void f.props()[3].observe().refresh(); await settle() })
+  const [pendingA] = f.initial.pending
+  assert.ok(pendingA && !pendingA.signal.aborted)
+  await f.refreshSummary()
+  assert.equal(pendingA.signal.aborted, true, 'the older A flight cannot overwrite the already available verified B')
+  assert.equal(f.initial.fullCalls.length, 3, 'B is current; no supplemental transport is needed')
+  const section = f.container.querySelector(sectionSelector)
+  assert.ok(section?.querySelector(entrySelector))
+  const { region } = await open(f)
+  await React.act(async () => { pendingA.resolve(ok(initial)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), section)
+  assert.strictEqual(f.container.querySelector(regionSelector), region)
+  assert.match(region.textContent, /Question for reader B/)
+  assert.doesNotMatch(f.container.textContent, /Question for reader A/)
+  assert.equal(f.initial.fullCalls.length, 3)
+})
+
 nativeTest('native first Header read for A is not a matching B flight when input becomes enabled', async t => {
   const initial = nativeReader('reader A')
   initial.policy.display.inputSummary = false
