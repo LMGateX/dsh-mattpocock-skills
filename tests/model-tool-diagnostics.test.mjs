@@ -29,7 +29,8 @@ test('admitted record action and query shapes are discoverable through the publi
   assert.ok(variants, 'request must not be opaque JSON')
   const actions = Object.fromEntries(variants.map(variant => [variant.properties.action.const, variant]))
   assert.deepEqual(Object.keys(actions).sort(), ['apply', 'detail', 'read'])
-  const query = actions.read.properties.query
+  const query = actions.read.properties.query.oneOf.find(variant => !Object.hasOwn(variant.properties, 'target'))
+  assert.ok(query, 'the schema retains the legacy/unfiltered selector branch')
   assert.deepEqual(query.required, ['kind'])
   assert.ok(query.properties.kind.enum.includes('window-ticket'))
   assert.ok(query.properties.kind.enum.includes('window-execution'))
