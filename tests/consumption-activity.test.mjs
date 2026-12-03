@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { deferred, loadSDK, mountedFixture, policy, signal } from './fixtures/runtime-host.mjs'
 
-const owned = decision => decision.messages.filter(message => message.source.kind === 'mattpocock-controls')
+const owned = decision => [...decision.messages].filter(message => message.source.kind === 'mattpocock-controls')
 
 test('Host separates preparation, actual projection work and native committed append in bounded anonymous logs', {
   skip: !process.env.DSH_CONTROLS_HOST_ROOT, timeout: 8000,
@@ -33,11 +33,19 @@ test('Host separates preparation, actual projection work and native committed ap
   assert.equal((await step(1)).kind, 'reject')
   await stopRejecting()
   assert.equal(f.root.session.deriveMessages().length, 0)
-  const [current] = owned(await step(2))
+  const accepted = await step(2)
+  const [current] = owned(accepted)
   assert(current)
   const rewritten = ports.makeSnapshotMessage('fixture rewritten, not approved')
   f.root.session.append('user/message', { ...rewritten, id: current.id }, { surfaceOp: 'append' })
+  const originalStatus = f.root.status
+  const beforeCounters = f.ctx.on('session/event', (session, event) => {
+    if (session === f.root.session && event.type === 'user/message' && event.data.id === current.id) f.root.status = 'running'
+  }, { prepend: true })
   f.root.session.append('user/message', current, { surfaceOp: 'append' })
+  await beforeCounters(); f.root.status = originalStatus
+  assert.equal(owned(accepted)[0], current)
+  f.root.session.append('user/message', current, { surfaceOp: 'append' }) // same admitted id is never counted twice
   assert.deepEqual(owned(await step(3)), [])
   await f.runtime.serializePolicyPermission(async () => {})
   stall = true

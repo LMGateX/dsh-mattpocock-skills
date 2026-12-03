@@ -2153,28 +2153,35 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       return agent === scope ? agent : undefined
     }
     const stepWorkspaceHints = new WeakMap<Agent, { readonly session: WeakRef<Session>; readonly workspaceId: string }>()
-    const checkPreparedOwnerCut = async (agent: Agent, signal?: AbortSignal): Promise<{ readonly view: SessionControlsView; workspaceCurrent(): boolean } | null | undefined> => {
+    const sessionStillRegistered = (agent: Agent, session: Session) => {
+      const registered = () => ctx.get('sessions')?.get(agent.id)
+      const hadRegistryProof = registered() === session
+      return () => {
+        const current = registered()
+        return liveScope(agent) === agent && agent.session === session && session.header.id === agent.id
+          && (current === session || !hadRegistryProof && current === undefined)
+      }
+    }
+    const checkPreparedOwnerCut = async (agent: Agent, signal?: AbortSignal): Promise<{ readonly view: SessionControlsView; proofCurrent(): boolean } | null | undefined> => {
       const session = agent.session, sessionId = agent.id
       const hint = stepWorkspaceHints.get(agent)
       // This is a workspace *locator*, not a remembered workspace check or permission.
       // Only a registered live owner can use it to do the workspace IO before the
       // one fresh state read that proves both retained ownership and current policy.
       if (hint?.session.deref() !== session || !(session instanceof Session) || session.header.origin === 'subagent') return undefined
-      const nativeIdentity = () => {
-        const sessions = ctx.get('sessions')
-        const registered = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
-        return liveScope(agent) === agent && agent.session === session && (registered === undefined || registered === session)
-          && session.header.id === sessionId && session.header.origin !== 'subagent'
-      }
+      const nativeIdentity = sessionStillRegistered(agent, session)
       const control = signal === undefined ? lifetime.signal : AbortSignal.any([signal, lifetime.signal])
       try {
         control.throwIfAborted()
         if (!nativeIdentity()) return null
         const registry = ctx.workspaceRegistry, workspaceId = WorkspaceId(hint.workspaceId)
+        const provider = Reflect.get(registry, symbols.original) ?? registry
         const workspace = registry.get(workspaceId), path = workspace?.path
         const verified = workspace !== undefined && await workspace.status() === 'ok'
         control.throwIfAborted()
         if (!nativeIdentity()) return null
+        const sourceProof = versionedStorageProof(storedControls)
+        if (typeof sourceProof !== 'number') return null
         const raw = await controlsStorage.read()
         control.throwIfAborted()
         if (!nativeIdentity()) return null
@@ -2186,28 +2193,38 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         const instance = saved.instances.find(row => row.instrumentInstanceId === association.instrumentInstanceId)
         if (instance?.ownerSessionId !== sessionId) return null
         if (instance.controlWorkspaceId !== workspaceId) return undefined
-        const workspaceCurrent = () => {
-          try { return verified && ctx.workspaceRegistry === registry && registry.get(workspaceId) === workspace && workspace.path === path }
+        const proofCurrent = () => {
+          try {
+            const current = ctx.workspaceRegistry
+            return nativeIdentity() && versionedStorageProof(storedControls) === sourceProof && verified
+              && (Reflect.get(current, symbols.original) ?? current) === provider && current.get(workspaceId) === workspace && workspace.path === path
+          }
           catch { return false }
         }
-        if (!workspaceCurrent()) return null
+        if (!proofCurrent()) return null
         const view = freeze({ documentRevision: saved.revision, association, instance, policy: resolvePolicy(saved.policy, workspaceId, true) })
-        return { view, workspaceCurrent }
+        return { view, proofCurrent }
       } catch { return null }
     }
-    const readPreStepPolicy = async (agent: Agent, signal?: AbortSignal): Promise<{ readonly policy: EffectivePolicy; workspaceCurrent?(): boolean } | undefined> => {
+    const readPreStepPolicy = async (agent: Agent, signal?: AbortSignal): Promise<{ readonly policy: EffectivePolicy; proofCurrent(): boolean } | undefined> => {
       const session = agent.session
-      const current = () => liveScope(agent) === agent && agent.session === session && !signal?.aborted
+      const nativeIdentity = sessionStillRegistered(agent, session)
+      const current = () => nativeIdentity() && !signal?.aborted
       if (!current()) return undefined
       const cut = await checkPreparedOwnerCut(agent, signal)
       if (!current()) return undefined
-      if (cut !== undefined) return cut !== null && cut.workspaceCurrent() ? { policy: cut.view.policy, workspaceCurrent: cut.workspaceCurrent } : undefined
+      if (cut !== undefined) return cut !== null && cut.proofCurrent() ? { policy: cut.view.policy, proofCurrent: cut.proofCurrent } : undefined
       // Cold/unregistered, delegated, or relocated facts still take the existing
       // authoritative path; a denied or unreadable source never retries as cached ON.
+      const sourceProof = versionedStorageProof(storedControls)
+      if (typeof sourceProof !== 'number') return undefined
       const policy = await readSessionPolicy(agent.id, signal)
-      if (policy === undefined || !current()) return undefined
+      const proofCurrent = () => {
+        try { return current() && versionedStorageProof(storedControls) === sourceProof } catch { return false }
+      }
+      if (policy === undefined || !proofCurrent()) return undefined
       if (session instanceof Session && session.header.origin !== 'subagent') stepWorkspaceHints.set(agent, { session: new WeakRef(session), workspaceId: policy.controlWorkspaceId })
-      return { policy }
+      return { policy, proofCurrent }
     }
     const collaborationForAgent = async (agent: Agent | undefined, signal?: AbortSignal): Promise<boolean> => {
       if (liveScope(agent) === undefined || agent === undefined) return false
@@ -2294,7 +2311,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       controlsStorage, instrumentStorage, windowStorage, resourceStorage, ...identity, readSessionPolicy,
       async readPreparedOwnerCut(agent, signal) {
         const cut = await checkPreparedOwnerCut(agent, signal)
-        return cut == null ? cut : cut.workspaceCurrent() ? cut.view : null
+        return cut == null ? cut : cut.proofCurrent() ? cut.view : null
       },
       captureWindowStorage: () => windowOpened === undefined ? { opening: openWindows() } : { opened: windowOpened },
       captureResourceStorage: () => resourceOpened === undefined ? { opening: openResources() } : { opened: resourceOpened },
@@ -2803,19 +2820,21 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // Admission and in-memory append are distinct. Do not count replay, a seed,
     // a rewritten/discarded proposal or one of our other producer's notices.
     const admittedSteps = new WeakMap<Agent, string>()
-    const lastCountedAppend = new WeakMap<Session, UserMessage['id']>()
+    const pendingSnapshotAppends = new WeakMap<Session, UserMessage>()
+    const countedSnapshots = new WeakSet<UserMessage>()
     disposers.push(ctx.on('session/event', (session, event) => {
       // A parent-owned subagent/catalog fact is a membership-change node.
       if (event.type === 'subagent/catalog') nativeCounter.catalog(String(session.id), event.data.childId === undefined ? undefined : String(event.data.childId))
       if (event.type !== 'user/message') return
       const message = event.data, attempt = noticeAttempts.get(message.id)
-      if (isOwnedSnapshot(message)) {
-        const agent = ctx.agents.get(session.id), step = agent && admittedSteps.get(agent)
-        if (agent?.session === session && step !== undefined && lastCountedAppend.get(session) !== message.id
-          && active.snapshotAdmissible?.(agent, step, message) === true) {
-          lastCountedAppend.set(session, message.id)
-          recordConsumption('nativeAppends')
-        }
+      const expected = pendingSnapshotAppends.get(session)
+      if (expected?.id === message.id && isOwnedSnapshot(message) && (expected === message
+        || snapshotContent({ source: expected.source, content: expected.content }) === snapshotContent({ source: message.source, content: message.content }))) {
+        // The event is already committed; an earlier observer may have changed
+        // a source, so rechecking present authorization here would miscount it.
+        pendingSnapshotAppends.delete(session)
+        countedSnapshots.add(expected)
+        recordConsumption('nativeAppends')
       }
       if (!attempt || session !== attempt.actualAgent.session || message.source.kind !== 'mattpocock-controls-notification') return
       const source = message.source
@@ -2873,6 +2892,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       if (decision.kind === 'reject') return decision
       const admittedStep = turn + ':' + step
       admittedSteps.set(agent, admittedStep)
+      pendingSnapshotAppends.delete(session)
       const silentDecision = (): PreStepDecision => {
         signal.throwIfAborted()
         pointerAdmission.delete(agent)
@@ -2895,7 +2915,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const messages = await track(() => active.preStep(agentCaller(ctx, agent), signal, decision.messages, admittedStep))
       signal.throwIfAborted()
       const publication = await readPreStepPolicy(agent, signal)
-      if (publication?.policy.collaborationEnabled !== true || agent.session !== session || publication.workspaceCurrent?.() === false) return noNewEffects()
+      if (publication?.policy.collaborationEnabled !== true || agent.session !== session || !publication.proofCurrent()) return noNewEffects()
       signal.throwIfAborted()
       // Drop only unproved plugin candidates still queued by an old version. Preserve a
       // freshly revalidated exact candidate, its identity and order relative to peer input.
@@ -2910,7 +2930,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const entries = [...accepted, ...additions]
       const owned = new Set(retained ? accepted.filter(isOwnedSnapshot) : additions)
       const visible = (message: UserMessage) => !owned.has(message) || (!closing && !signal.aborted && agent.session === session
-        && publication.workspaceCurrent?.() !== false && active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
+        && publication.proofCurrent() && active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
       // A surrounding listener and the native request preparation may both await
       // after our return. Snapshot candidates in the intact proposal are fenced again
       // when native copies the decision, and when it iterates to append messages.
@@ -2919,7 +2939,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         Object.defineProperty(prepared, Symbol.iterator, { value: function* () {
           for (let index = 0; index < prepared.length; index++) {
             const message = prepared[index]!
-            if (visible(message)) yield message
+            if (!visible(message)) continue
+            if (owned.has(message) && immutableSnapshots.has(message) && !countedSnapshots.has(message)) {
+              pendingSnapshotAppends.set(session, message)
+            }
+            yield message
           }
         } })
         return prepared

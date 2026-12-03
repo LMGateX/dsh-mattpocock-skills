@@ -1,22 +1,35 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { core, deferred, loadSDK, mountedFixture, operator, policy, signal } from './fixtures/runtime-host.mjs'
+import { core, deferred, loadSDK, mountedFixture, operator, policy, sdk, signal } from './fixtures/runtime-host.mjs'
 
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
+const { Session, SessionStore } = await loadSDK('@deepseek-ai/dsh-session')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
+const { WorkspaceRegistry } = await loadSDK('@deepseek-ai/dsh-workspace')
 
 // Real Cordis waterfall, installed native Session and mounted Host + Runtime; only the
 // workspace/storage timing and peer message are controlled, never the authorization outcome.
-async function ready(t) {
+async function ready(t, { nativeRegistration = false, scopedWorkspaceService = false } = {}) {
   let checkWorkspace = async () => 'ok'
   let runtimePorts
   const fixture = await mountedFixture(t, {
     futureNativeActivityKnown: true,
     runtimeCreated(_runtime, ports) { runtimePorts = ports },
     configureBeforeMount({ ctx, root }) {
-      root.session = Session.create(root.id, [], root.session.header)
+      root.session = nativeRegistration ? new SessionStore(ctx).create(root.id, { meta: { cwd: '/fixture' } })
+        : Session.create(root.id, [], root.session.header)
       const row = ctx.workspaceRegistry.get('W')
       row.status = () => checkWorkspace()
+      if (scopedWorkspaceService) {
+        // The installed Service produces a new Cordis proxy per access. Use
+        // controlled read-only entries so the fixture never opens a real workspace.
+        const workspaceCtx = new sdk.Context(), plain = ctx.workspaceRegistry
+        const registry = new WorkspaceRegistry(workspaceCtx)
+        registry.get = plain.get; registry.resolveByPath = plain.resolveByPath; registry.list = plain.list
+        ctx.workspaceRegistry = registry
+        t.after(() => workspaceCtx.fiber.dispose())
+        assert.notEqual(ctx.workspaceRegistry, ctx.workspaceRegistry)
+        assert.equal(ctx.workspaceRegistry.get('W'), row)
+      }
     },
   })
   const { ctx, root } = fixture
@@ -32,6 +45,13 @@ async function ready(t) {
   await new Promise(setImmediate)
   return { ...fixture, first, peer, step, runtimePorts, checkWorkspaceWith(fn) { checkWorkspace = fn } }
 }
+
+test('a real scoped WorkspaceRegistry service does not make a verified owner appear replaced', async t => {
+  const f = await ready(t, { scopedWorkspaceService: true })
+  assert.equal(f.first.messages[1]?.source.kind, 'mattpocock-controls')
+  f.root.session.append('user/message', f.first.messages[1], { surfaceOp: 'append' })
+  assert.deepEqual((await f.step(2)).messages, [f.peer])
+})
 
 test('an unchanged admitted step independently rechecks each Host cut with one control state read', async t => {
   const f = await ready(t)
@@ -135,3 +155,25 @@ test('native iteration drops a prepared owner snapshot after the verified worksp
   const result = await f.step(2)
   assert.deepEqual(result.messages, [f.peer])
 })
+
+for (const lost of ['the native registration', 'the exact registered Session', 'the mounted controls source']) {
+  test(`native iteration rejects an already-copied owner proposal after losing ${lost}`, async t => {
+    const f = await ready(t, { nativeRegistration: true })
+    t.after(f.ctx.on('agent/pre-step', async (_payload, next) => {
+      const decision = await next()
+      const before = decision.messages
+      assert.equal(before[1]?.source.kind, 'mattpocock-controls')
+      if (lost === 'the mounted controls source') await f.ctx.storageDomain.get('mattpocock_controls').close()
+      else {
+        const get = f.ctx.sessions.get.bind(f.ctx.sessions)
+        const nextSession = lost === 'the native registration' ? undefined : Session.create(f.root.id, [], f.root.session.header)
+        t.mock.method(f.ctx.sessions, 'get', id => id === f.root.id ? nextSession : get(id))
+      }
+      assert.deepEqual([...before], [f.peer], 'retaining the copied proposal must not authorize stale facts')
+      return decision
+    }, { prepend: true }))
+    const result = await f.step(2)
+    assert.deepEqual(result.messages, [f.peer])
+    assert.equal(result.startsRequestSeries, true)
+  })
+}
