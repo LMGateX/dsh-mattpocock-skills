@@ -67,6 +67,96 @@ test('cancelling an ordinary decision while its opened record read is held does 
   assert.equal(notices.length, 1)
 })
 
+async function cancelDuringPolicyPreparation(f, command, entering, permit) {
+  const store = f.mounted.ports.instrumentStorage, cas = store.compareAndSwap
+  let calls = 0
+  store.compareAndSwap = (...args) => { calls++; return cas.call(store, ...args) }
+  const stop = new AbortController(), reason = new Error('cancel while preparing decision policy')
+  let result, laterEffectPassed = false, whileHeld
+  const operation = f.runtime.applyInstrument(operator, 'root', command, stop.signal).then(
+    value => { result = value }, error => { result = error })
+  try {
+    await entering.promise
+    stop.abort(reason)
+    const next = f.runtime.serializePolicyPermission(async () => { laterEffectPassed = true })
+    await nextImmediate()
+    whileHeld = [result, laterEffectPassed, calls]
+    permit.resolve()
+    await next
+  } finally {
+    permit.resolve(); await operation
+    store.compareAndSwap = cas
+  }
+  assert.equal(result, reason)
+  assert.equal(calls, 0)
+  return { whileHeld, reason }
+}
+
+for (const mode of ['new write', 'event replay', 'checkpoint replay']) {
+  test(`ordinary record preparation releases an opened owner-policy read on cancellation: ${mode}`, async t => {
+    let policyStore
+    const f = await mountedRecords(t, workflow, { runtimeCreated(_runtime, ports) {
+      const open = ports.openUnitStorage.bind(ports)
+      t.mock.method(ports, 'openUnitStorage', async (suffix, parse) => {
+        const store = await open(suffix, parse)
+        if (suffix.startsWith('owner_decision_policy_')) policyStore = store
+        return store
+      })
+    } })
+    if (mode !== 'new write') {
+      await f.runtime.applyInstrument(operator, 'root', decision, signal())
+      await flushEffects(f)
+    }
+    if (mode === 'checkpoint replay') {
+      await f.runtime.historyAction(caller('root'), 'root', { action: 'compact-source', domain: 'records',
+        request: { operationId: 'checkpoint-decisions', expectedRevision: 2 } }, signal())
+      const records = (await f.runtime.readSession(operator, 'root', signal())).records
+      assert.equal(records.revision, 3)
+      assert.deepEqual(records.changes, [], 'the original operation now replays through its checkpoint receipt')
+    }
+    assert.ok(policyStore, 'the successful workflow has already opened the policy domain')
+    const read = policyStore.read.bind(policyStore), entering = deferred(), permit = deferred()
+    let held = false
+    t.mock.method(policyStore, 'read', async () => {
+      if (!held) { held = true; entering.resolve(); await permit.promise }
+      return read()
+    })
+    const notices = []
+    f.root.steer = message => { notices.push(message) }
+    const { whileHeld, reason } = await cancelDuringPolicyPreparation(f, decision, entering, permit)
+    assert.deepEqual(whileHeld, [reason, true, 0], 'cancel before the leaf read completes, preserving the policy FIFO')
+    await flushEffects(f)
+    assert.equal(notices.length, 0)
+    const retry = await f.runtime.applyInstrument(operator, 'root', decision, signal())
+    assert.equal(retry.replayed, mode !== 'new write')
+    assert.equal(retry.appliedRevision, 2)
+  })
+}
+
+test('ordinary record preparation waits on a cold policy open without starting a read or CAS after cancellation', async t => {
+  const opening = deferred(), permit = deferred()
+  let held = false, reads = 0
+  const f = await mountedFixture(t, { futureNativeActivityKnown: true, runtimeCreated(_runtime, ports) {
+    const open = ports.openUnitStorage.bind(ports)
+    t.mock.method(ports, 'openUnitStorage', async (suffix, parse) => {
+      if (held || !suffix.startsWith('owner_decision_policy_')) return open(suffix, parse)
+      held = true; opening.resolve(); await permit.promise
+      const store = await open(suffix, parse), read = store.read.bind(store)
+      t.mock.method(store, 'read', () => { reads++; return read() })
+      return store
+    })
+  } })
+  await f.saveEnabledFixturePolicy(policy())
+  const command = { action: 'put-workflow', operationId: 'define-flow', expectedRevision: 0, workflowId: 'flow', value: workflow }
+  const { whileHeld } = await cancelDuringPolicyPreparation(f, command, opening, permit)
+  assert.deepEqual(whileHeld, [undefined, false, 0], 'the unfinished open still owns the FIFO')
+  assert.equal(reads, 0, 'no leaf read starts after the open acknowledges a cancelled request')
+  const retry = await f.runtime.applyInstrument(operator, 'root', command, signal())
+  assert.equal(retry.replayed, false)
+  assert.equal(retry.appliedRevision, 1)
+  assert.equal(reads, 1)
+})
+
 for (const outcome of ['committed', 'receipt lost', 'conflict']) {
   test(`cancelling with a decision CAS in flight waits for its actual ${outcome} outcome`, async t => {
     const f = await mountedRecords(t)

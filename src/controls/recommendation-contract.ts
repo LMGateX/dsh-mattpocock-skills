@@ -12,7 +12,7 @@ export type OwnerDecisionPolicyStatus='active'|'disabled'|'expired'|'feature-dis
 export type OwnerDecisionPolicySaveRequest={readonly operationId:string;readonly expectedRevision:number;readonly expectedScope:InstrumentInstance}&(
  {readonly action:'enable';readonly durationMs:number|null}|{readonly action:'disable'})
 export interface OwnerDecisionPolicyState { readonly revision:number;readonly enabled:boolean;readonly epoch:OwnerDecisionPolicyEpoch|null }
-export interface DecisionPolicyReader { read(instance:InstrumentInstance):Promise<OwnerDecisionPolicyState> }
+export interface DecisionPolicyReader { read(instance:InstrumentInstance,signal?:AbortSignal):Promise<OwnerDecisionPolicyState> }
 export interface OwnerDecisionPolicySnapshot {
  readonly schemaVersion:1;readonly instance:InstrumentInstance;readonly revision:number
  readonly saved:{readonly enabled:boolean;readonly epoch:OwnerDecisionPolicyEpoch|null}

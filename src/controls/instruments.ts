@@ -311,8 +311,14 @@ export class SessionInstruments {
   constructor(private readonly controls: WorkspaceControls, private readonly storage: InstrumentStorage,
     private readonly authority: InstrumentAuthority, private readonly now: () => number = Date.now, private readonly decisionPolicy?:DecisionPolicyReader) {}
 
-  private async policyState(instance:InstrumentInstance):Promise<OwnerDecisionPolicyState|undefined> {
-    try {return this.decisionPolicy ? parseOwnerDecisionPolicyState(await this.decisionPolicy.read(instance)) : undefined}catch {return undefined}
+  private async policyState(instance:InstrumentInstance,signal?:AbortSignal):Promise<OwnerDecisionPolicyState|undefined> {
+    signal?.throwIfAborted()
+    if(this.decisionPolicy===undefined)return undefined
+    try {
+      const raw=await this.decisionPolicy.read(instance,signal)
+      signal?.throwIfAborted()
+      return parseOwnerDecisionPolicyState(raw)
+    }catch{signal?.throwIfAborted();return undefined}
   }
   private supportSnapshot<T extends InstrumentSnapshot|InstrumentCurrentSnapshot>(snapshot:T,controls:SessionControlsView,policy:OwnerDecisionPolicyState|undefined):T {
     const now=this.now(),feature=controls.policy.features.pendingDecisions.status==='configured'
@@ -406,7 +412,7 @@ export class SessionInstruments {
       const receipt=current.schemaVersion!==1 ? current.dedup.find(d=>d.operationId===command.operationId) : undefined
       if(receipt) {
         if(receipt.kind!=='command' || receipt.digest!==digest(command,context.access.author)) throw new ControlsError('operation-conflict','operationId already belongs to another author or payload')
-        const policy=await this.policyState(context.controls.instance)
+        const policy=await this.policyState(context.controls.instance,signal)
         signal?.throwIfAborted()
         if(this.decisionPolicy) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
         const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{}),context.controls,policy)
@@ -415,7 +421,7 @@ export class SessionInstruments {
       const prior = current.events.find(event => event.command.operationId === command.operationId)
       if (prior) {
         if (JSON.stringify(prior.command) !== JSON.stringify(command) || JSON.stringify(prior.author) !== JSON.stringify(context.access.author)) throw new ControlsError('operation-conflict', 'operationId already belongs to another author or payload')
-        const policy=await this.policyState(context.controls.instance)
+        const policy=await this.policyState(context.controls.instance,signal)
         signal?.throwIfAborted()
         if(this.decisionPolicy) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
         const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{}),context.controls,policy)
@@ -425,7 +431,7 @@ export class SessionInstruments {
       if (targetRevision !== command.expectedRevision) throw new ControlsError('revision-conflict', 'instrument business/viewer revision changed; reload before updating')
       this.checkFeature(context.controls, state, command)
       if(command.action==='adopt-decision-recommendation' && (!this.decisionPolicy||context.access.author.kind!=='agent')) throw new ControlsError('access-denied','recommendation adoption requires supported agent context')
-      const policy=await this.policyState(context.controls.instance)
+      const policy=await this.policyState(context.controls.instance,signal)
       signal?.throwIfAborted()
       if(this.decisionPolicy && (command.action==='put-decision'||command.action==='adopt-decision-recommendation')) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
       this.checkFeature(context.controls,state,command)

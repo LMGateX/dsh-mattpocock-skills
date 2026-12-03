@@ -4,6 +4,7 @@ import type { VersionedStorage } from './versioned-storage.js'
 import type { DecisionPolicyReader, OperatorAuthor, OwnerDecisionPolicyEpoch, OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySaveResult, OwnerDecisionPolicyState } from './recommendation-contract.js'
 import { parseRecommendationInstance, parseOperatorAuthor, parseOwnerDecisionPolicyEpoch, parseOwnerDecisionPolicyOperation, parseOwnerDecisionPolicySaveRequest, parseOwnerDecisionPolicyState } from './recommendation-contract.js'
 import { array, boolean, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
+import { waitForAbort } from './read-wait.js'
 
 interface PolicyReceipt {
  readonly operationId:string;readonly author:OperatorAuthor;readonly digest:string;readonly appliedRevision:number
@@ -54,16 +55,20 @@ export class OwnerDecisionPolicyStore implements DecisionPolicyReader {
  constructor(private readonly options:OwnerDecisionPolicyStoreOptions) {
   if(typeof options.authorizeOperator!=='function'||typeof options.authorizeEnable!=='function') invalid('operator and enable authorization callbacks are mandatory')
  }
- private async load(storage:VersionedStorage<OwnerDecisionPolicyDocument>,instance:InstrumentInstance):Promise<OwnerDecisionPolicyDocument|undefined> {
+ private async load(storage:VersionedStorage<OwnerDecisionPolicyDocument>,instance:InstrumentInstance,signal?:AbortSignal):Promise<OwnerDecisionPolicyDocument|undefined> {
   if(uncertainPolicyStorages.has(storage)) throw new ControlsError('storage-uncertain','policy storage must be reopened with a fresh handle')
-  const raw=await storage.read();if(raw===undefined) return undefined
+  const raw=await (signal===undefined?storage.read():waitForAbort(signal,()=>storage.read()))
+  if(raw===undefined) return undefined
   const document=parseOwnerDecisionPolicyDocument(raw)
   if(!sameInstance(document,instance)) throw new ControlsError('association-conflict','policy document conflicts with trusted instance')
   return document
  }
- async read(input:InstrumentInstance):Promise<OwnerDecisionPolicyState> {
+ async read(input:InstrumentInstance,signal?:AbortSignal):Promise<OwnerDecisionPolicyState> {
+  signal?.throwIfAborted()
+  // Handle creation or hydration may do durable work. Leave only the established leaf read.
   const instance=parseRecommendationInstance(input),storage=await this.options.storageFor(instance)
-  return stateOf(await this.load(storage,instance))
+  signal?.throwIfAborted()
+  return stateOf(await this.load(storage,instance,signal))
  }
  async save(input:InstrumentInstance,request:OwnerDecisionPolicySaveRequest,inputAuthor:OperatorAuthor):Promise<OwnerDecisionPolicyStoreResult> {
   const instance=parseRecommendationInstance(input),command=parseOwnerDecisionPolicySaveRequest(request),author=parseOperatorAuthor(inputAuthor)
