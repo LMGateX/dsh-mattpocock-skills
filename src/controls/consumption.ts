@@ -4,12 +4,16 @@ import type { OwnerDecisionPolicyPublic, DecisionPolicySelection, Recommendation
 import type { EffectivePolicy } from './policy.js'
 import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentCurrentProvenance, InstrumentScope } from './instruments.js'
 import type { WindowSnapshot } from './windows.js'
-import { resourceContributesToConsumption } from './resources.js'
-import type { ResourceView } from './resources.js'
+import type { ResourceRecord, ResourceView } from './resources.js'
 import type { WorktreeBindingCurrent } from './worktree-bindings.js'
 import type { WorktreeObservationView } from './worktree-observations.js'
 import type { NativeStopRow } from './remote-contract.js'
 import type { NativeExecutionView } from './native-executions.js'
+
+/** @internal Model display policy: retired borrowed claims still carry actionable lease facts. */
+export function resourceContributesToConsumption(row: ResourceRecord): boolean {
+  return row.status !== 'retired' || row.identity.ownership !== 'owned'
+}
 
 /** Supplied by authenticated host associations, never parsed from a model/wire command. */
 export interface ConsumptionIdentity {

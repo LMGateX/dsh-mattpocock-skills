@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, normalize } from 'node:path'
+import { resourceContributesToConsumption } from './consumption.js'
 import { array, boolean, freeze, id, increment, memoized, record, revision } from './validation.js'
 import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage, versionedTableProof } from './versioned-storage.js'
 import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
@@ -185,10 +186,6 @@ export const parseResourceDocument = immutableDocumentParser((value): ResourceDo
 })
 export class MemoryResourceStorage extends MemoryVersionedStorage<ResourceDocument> {
   constructor(seed?: unknown) { super(parseResourceDocument, seed) }
-}
-/** @internal Retired borrowed claims still appear in the automatic model view. */
-export function resourceContributesToConsumption(row: ResourceRecord): boolean {
-  return row.status !== 'retired' || row.identity.ownership !== 'owned'
 }
 const resourceScope = (workspace: string, instance: string): string => JSON.stringify([workspace, instance])
 const consumptionProofs = new WeakMap<ResourceStorage, (scope: string) => number | null | undefined>()

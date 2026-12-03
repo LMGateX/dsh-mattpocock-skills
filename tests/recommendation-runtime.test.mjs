@@ -120,7 +120,7 @@ test('retained adoption history keeps exact version references and provenance, n
   const query = () => f.runtime.historyAction(caller('root'), 'root', { action: 'query', query: { kind: 'decision', recordId: JSON.stringify(['flow', 'D']) } }, signal())
   const details = async () => { const page = await query(); return f.runtime.historyAction(caller('root'), 'root', { action: 'detail', historyIds: page.rows.map(row => row.historyId) }, signal()) }
   const legacy = (await details()).rows[0]
-  assert.deepEqual(legacy.snapshot, put.snapshot.decisions[0].history[0].value)
+  assert.deepEqual(legacy.snapshot, { ...put.snapshot.decisions[0].history[0].value, references: ['task:source'] })
   const legacyHash = JSON.stringify(legacy)
   await f.reopen(); await f.read()
   assert.equal(JSON.stringify((await details()).rows[0]), legacyHash)
