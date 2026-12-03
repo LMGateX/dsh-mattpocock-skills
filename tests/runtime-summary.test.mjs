@@ -35,6 +35,13 @@ test('summary reads count authorized pending-user matters without building full 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
 const request = (sessionId, version) => ({ sessions: [{ sessionId, ...(version === undefined ? {} : { version }) }] })
 const read = (f, sessionId = 'root', version) => f.runtime.readSummaries(caller(sessionId), request(sessionId, version), signal())
+async function mountedSummary(t) {
+  const f = await mountedFixture(t, { enabledNativeCounter: true })
+  const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
+  const gateway = new TypertGatewayService(f.ctx, {}), ports = f.mounted.ports
+  const readRemote = async version => (await gateway.invoke({ namespace: 'mattpocockControls', method: 'readSummaries', args: { request: request('root', version) }, peer: f.peer, signal: signal() })).rows[0]
+  return { ...f, ports, readRemote }
+}
 async function pendingMatter(f, ticketIds = []) {
   await f.apply('put-workflow', { value: { title: 'Task', axes: [] } })
   for (const localTicketId of ticketIds) await f.apply('put-ticket', { localTicketId, value: { title: localTicketId, statuses: {} } })
@@ -77,6 +84,109 @@ test('known versions never mask records failure, leak error bodies, or guess a s
   const recovered = (await read(f, 'root', failed.rows[0].version)).rows[0]
   assert.equal(recovered.status, 'current'); assert.equal(recovered.version, healthy.version)
   assert.equal(recovered.summary.records.summary.pendingUserDecisionCount, 1)
+})
+
+for (const missingAt of ['initial', 'final']) test(`mounted Remote summary starts a fresh read after missing ${missingAt} policy proof`, async t => {
+  const { ports, readRemote } = await mountedSummary(t)
+  const source = ports.readSessionPolicy.bind(ports), records = ports.instrumentStorage.read.bind(ports.instrumentStorage)
+  let proofs = 0, recordReads = 0
+  const missing = missingAt === 'initial' ? 1 : 2
+  ports.readSessionPolicy = (id, control) => ++proofs === missing ? Promise.resolve(undefined) : source(id, control)
+  ports.instrumentStorage.read = (...args) => { recordReads++; return records(...args) }
+  const row = await readRemote()
+  assert.equal(row.status, 'current')
+  assert.equal(row.summary.policy.collaborationEnabled, true, 'missing proof is not verified OFF')
+  assert.equal(row.summary.records.summary.pendingUserDecisionCount, 0)
+  assert.equal(proofs, missing + 2, 'the retry must verify initial and final policy')
+  assert.equal(recordReads, missing, 'the retry must read the records, not reuse the first source cut')
+})
+
+test('persistent missing summary policy proof has a bounded retry and cannot stamp a known view', async t => {
+  const { ports, readRemote } = await mountedSummary(t)
+  const known = await readRemote(), source = ports.readSessionPolicy.bind(ports)
+  assert.equal(known.status, 'current')
+  const unavailable = { sessionId: 'root', status: 'unavailable', reason: 'summary-policy-unavailable' }
+  let proofs = 0
+  ports.readSessionPolicy = async () => { proofs++ }
+  assert.deepEqual(await readRemote(known.version), unavailable)
+  assert.equal(proofs, 2, 'persistent initial failure allows only one retry')
+  proofs = 0
+  ports.readSessionPolicy = async (id, control) => ++proofs % 2 === 1 ? source(id, control) : undefined
+  assert.deepEqual(await readRemote(known.version), unavailable)
+  assert.equal(proofs, 4, 'persistent final failure allows only one retry')
+})
+
+test('matching verified OFF and a policy from a different workspace never retry', async t => {
+  const { ports, readRemote } = await mountedSummary(t)
+  const verified = await ports.readSessionPolicy('root', signal())
+  assert.equal(verified.collaborationEnabled, true)
+  const off = { ...verified, extensionEnabled: false, collaborationEnabled: false }
+  const unrelated = { ...verified, controlWorkspaceId: 'other-workspace' }
+  const conflict = { sessionId: 'root', status: 'unavailable', reason: 'association-conflict' }
+  for (const at of [1, 2]) {
+    let proofs = 0
+    ports.readSessionPolicy = async () => ++proofs < at ? verified : off
+    const silent = await readRemote()
+    assert.equal(silent.status, 'current')
+    assert.equal(silent.summary.policy.collaborationEnabled, false)
+    assert.equal(silent.summary.policy.extensionEnabled, false)
+    assert.equal(silent.summary.records, null)
+    assert.deepEqual(silent.summary.health, [])
+    assert.equal(proofs, at, 'a matching OFF policy is conclusive')
+    proofs = 0
+    ports.readSessionPolicy = async () => ++proofs < at ? verified : unrelated
+    assert.deepEqual(await readRemote(), conflict)
+    assert.equal(proofs, at, 'a mismatched workspace is conclusive')
+  }
+})
+
+test('missing final summary proof yields to a queued permission effect before reauthorizing', { timeout: 3500 }, async t => {
+  const { runtime, ports } = await mountedSummary(t)
+  const authorize = ports.authorizeCaller.bind(ports), source = ports.readSessionPolicy.bind(ports)
+  const entered = deferred(), permit = deferred(), control = signal()
+  let revoked = false, proofs = 0
+  ports.authorizeCaller = async (who, id, ...args) => {
+    await authorize(who, id, ...args)
+    if (id === 'root' && revoked) throw new core.ControlsError('access-denied', 'private permission effect')
+  }
+  ports.readSessionPolicy = async (id, readSignal) => {
+    assert.equal(readSignal, control)
+    if (++proofs !== 2) return source(id, readSignal)
+    entered.resolve(); await permit.promise
+    return undefined
+  }
+  const pending = runtime.readSummaries(operator, request('root'), control)
+  await Promise.race([entered.promise, pending.then(() => assert.fail('summary must enter its final proof'))])
+  const writer = runtime.serializePolicyPermission(async () => { revoked = true })
+  permit.resolve()
+  try {
+    assert.deepEqual((await pending).rows, [{ sessionId: 'root', status: 'unavailable', reason: 'access-denied' }])
+    assert.equal(proofs, 2, 'revoked reads cannot start a new policy lookup')
+  } finally { await writer }
+})
+
+test('abort while a summary retry is queued preserves the original reason and skips its lookup', { timeout: 3500 }, async t => {
+  const { runtime, ports } = await mountedSummary(t)
+  const proof = deferred(), releaseProof = deferred(), writerEntered = deferred(), releaseWriter = deferred()
+  const control = new AbortController(), reason = new Error('cancel queued summary retry')
+  let proofs = 0, completed = false
+  ports.readSessionPolicy = async (id, readSignal) => {
+    assert.equal(readSignal, control.signal)
+    proofs++; proof.resolve(); await releaseProof.promise
+    return undefined
+  }
+  const pending = runtime.readSummaries(operator, request('root'), control.signal)
+  void pending.then(() => { completed = true }, () => { completed = true })
+  await Promise.race([proof.promise, pending.then(() => assert.fail('summary must enter its initial proof'))])
+  const writer = runtime.serializePolicyPermission(async () => { writerEntered.resolve(); await releaseWriter.promise })
+  try {
+    releaseProof.resolve(); await writerEntered.promise; await settle()
+    assert.equal(completed, false, 'retry waits for the permission effect')
+    control.abort(reason)
+    await assert.rejects(pending, error => error === reason)
+  } finally { releaseWriter.resolve(); await Promise.allSettled([writer, pending]) }
+  await runtime.serializePolicyPermission(async () => {})
+  assert.equal(proofs, 1, 'the cancelled retry cannot look up policy after the writer settles')
 })
 
 test('summary known-version lookup waits for queued assignment revocation and hashes scope even when counts match', async t => {

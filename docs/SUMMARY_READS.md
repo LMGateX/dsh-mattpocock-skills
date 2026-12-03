@@ -30,6 +30,13 @@ Hidden documents back off to at least 30 seconds; repeated errors back off expon
 
 Badge and SourceCard annotation use the small read model. Header/input use it as an outer display gate, and mount a full-observation child only while that presentation is enabled. Visible header/input retain their existing complete content and accessible text. Details and explicitly selected settings inspection continue to use full snapshots. Full-observer cache entries are protected by holders/subscriptions and reclaimed by bounded idle LRU/TTL without invalidating live references or introducing multiple active observers for one session. This TTL applies to transient UI memory only, never business records or historical retention.
 
+### Input summary first-paint and policy verification
+
+- Once the lightweight result positively verifies the current Session’s collaboration and input-display permission, the input seat shows a noninteractive loading state while the first full read is pending. It renders no counts, business text, or actions before the matching full result. An unverified lightweight read, explicit OFF/hidden, mismatched identity, or a first full failure does not acquire display permission. Existing handling for a recovered/failed full read after a prior authorized render is unchanged.
+- If the mounted Host cannot obtain its current policy proof for a summary member, that is unavailable, not a verified OFF state. Retry this member once from the beginning through the same authorization and FIFO, after releasing the first attempt’s turn, with the same call signal and no change to the client deadline. Never retry a verified OFF, identity/workspace mismatch or access denial on this path. After the bounded retry, missing proof still suppresses presentation. No old allow, body, count, or neutral UI is replayed after the lightweight gate fails.
+
+The isolated repair does not change the [workspace silence and authority rules](<WORKSPACE_SILENT_MODE.md>), scheduler cadence, Remote wire shape, model consumption, artifacts already installed in the live Profile, or the running Web service. First-paint improvement is not proof of a specific cold-source or network latency in the live Session.
+
 ## Verification seams and matrix
 
 Tests cross SessionInstruments.readSummary, RuntimeFacade.readSummaries, actual mounted Remote codecs/transport, and the actual closed Client bundle/React mount. Storage/RPC/clock gates synchronize fault and ordering cases; private implementation calls are not replacement test surfaces.

@@ -97,6 +97,8 @@ export async function activation(initial = snapshot()) {
 }
 export async function mount(t, options = {}) {
   const activationList = [], initial = await activation(options.view); activationList.push(initial)
+  if (options.fullMode !== undefined) initial.mode = options.fullMode
+  if (options.summaryMode !== undefined) initial.summaryMode = options.summaryMode
   const container = window.document.createElement('div'); window.document.body.append(container)
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(container)

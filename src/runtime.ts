@@ -762,16 +762,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     for(const selected of request.sessions){
       let result:SessionSummaryResult
       try{
-        result=await queue.read(signal,async():Promise<SessionSummaryResult>=>{
+        const readMember=()=>queue.read(signal,async():Promise<SessionSummaryResult|undefined>=>{
           await check(caller,selected.sessionId,signal,false)
           // List navigation authenticates an existing association without registering it.
           const view=policyView(await controls.readSession(caller.principalId,selected.sessionId,signal))
           const currentPolicy=async()=>{
             if(ports.readSessionPolicy===undefined)return view.policy
             const latest=await readSessionPolicy(selected.sessionId,signal)
-            return latest?.controlWorkspaceId===view.instance.controlWorkspaceId?latest:undefined
+            if(latest!==undefined&&latest.controlWorkspaceId!==view.instance.controlWorkspaceId)throw new ControlsError('association-conflict','summary policy workspace does not match the association')
+            return latest
           }
-          let latest=await currentPolicy(),collaborationEnabled=latest!==undefined&&isCollaborating(latest)
+          let p=await currentPolicy()
+          if(p===undefined)return undefined
+          let collaborationEnabled=isCollaborating(p)
           let records:SessionSummary['records']=null,sourceRevision:number|null=null,permission:InstrumentScope|null=null
           const health:SessionSummary['health'][number][]=[]
           if(collaborationEnabled){
@@ -795,11 +798,12 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           if(canonical([view.instance,view.association])!==canonical([after.instance,after.association]))throw new ControlsError('association-conflict','summary owner changed during read')
           if(permission!==null&&canonical(permission)!==canonical(await scope(caller.principalId,selected.sessionId,after,signal)))throw new ControlsError('revision-conflict','summary scope changed during read')
           if(collaborationEnabled){
-            latest=await currentPolicy();collaborationEnabled=latest!==undefined&&isCollaborating(latest)
+            p=await currentPolicy()
+            if(p===undefined)return undefined
+            collaborationEnabled=isCollaborating(p)
             if(!collaborationEnabled){records=null;sourceRevision=null;permission=null;health.length=0}
           }
           signal.throwIfAborted()
-          const p=latest??after.policy
           const policy={configurationRevision:p.configurationRevision,controlWorkspaceId:p.controlWorkspaceId,workspaceVerified:p.workspaceVerified,extensionEnabled:p.extensionEnabled,workspaceEnabled:p.workspaceEnabled,collaborationEnabled,display:p.display}
           const summary:SessionSummary=freeze({sessionId:selected.sessionId,caller:{kind:caller.kind,principalId:caller.principalId,sessionId:caller.sessionId},instance:view.instance,policy,records,health})
           // A hint is never an authorization shortcut. This cut includes the actual scope and
@@ -807,6 +811,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
           const version=createHash('sha256').update(canonical([runtimeId,after.documentRevision,sourceRevision,permission,summary])).digest('hex')
           return selected.version===version?{sessionId:selected.sessionId,status:'unchanged',version}:{sessionId:selected.sessionId,status:'current',version,summary}
         })
+        // Only missing policy proof retries; take a new FIFO turn and reauthorize with the same signal.
+        result=await readMember()??await readMember()??{sessionId:selected.sessionId,status:'unavailable',reason:'summary-policy-unavailable'}
       }catch(error){
         signal.throwIfAborted()
         result={sessionId:selected.sessionId,status:'unavailable',reason:error instanceof ControlsError?error.code:'summary-unavailable'}

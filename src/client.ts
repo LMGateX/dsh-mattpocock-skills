@@ -1043,6 +1043,15 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const same = permit.observer === observer && permit.sessionId === props.sessionId
   const allowed = view !== null ? shown : same && permit.allowed && props.summary !== undefined && permitsCollaboration(props.summary.getSnapshot(), props.sessionId)
   if (!same || view !== null && permit.allowed !== shown) setPermit({ observer, sessionId: props.sessionId, allowed: shown })
+  // The outer lightweight read can already prove display eligibility before the
+  // full reader is ready. Only a pending read can use this loading shell; it is
+  // not an authorization fallback on either reader’s failure or identity change.
+  const currentSummary = props.summary?.getSnapshot()
+  const loading = observation.status === 'unknown' && observation.error === null && props.summaryAvailable === true
+    && observer.sessionId === props.sessionId && props.summary?.sessionId === props.sessionId && currentSummary?.status === 'ready'
+    && currentSummary.value.sessionId === props.sessionId && summaryReadingIdentity(currentSummary.value) === props.summaryIdentity
+    && currentSummary.value.policy.collaborationEnabled === true && currentSummary.value.policy.display.inputSummary
+    && observer.getDisplay()?.inputSummary !== false
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
   const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : summaryReadingIdentity(view), view?.policyGrants.revision, view?.records?.scope, view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
@@ -1079,8 +1088,9 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     if (selected !== null && region?.contains(root.current?.ownerDocument.activeElement ?? null)) closeFocus.current = { identity, category: selected }
     setSelection({ identity, category: null, decisionKeys: [] })
   }
-  if (!allowed) return null
-  if (view === null || props.summaryAvailable === false) return h('section', { 'aria-label': '协作进度摘要', style: inputSummaryStyle }, diagnostic('协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
+  if (!allowed && !loading) return null
+  if (view === null || props.summaryAvailable === false) return h('section', { 'aria-label': '协作进度摘要', style: inputSummaryStyle },
+    diagnostic(!allowed && loading ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
   const workflows = records === null ? [] : inputSummaryWorkflows(records)
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
   const visible = view.policy.display.rightPanel ? workflows.slice(0, INPUT_SUMMARY_WORKFLOW_LIMIT) : workflows

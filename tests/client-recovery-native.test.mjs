@@ -3,12 +3,13 @@ import { test, after } from 'node:test'
 const hostRoot = process.env.DSH_RECOVERY_HOST_ROOT ?? process.env.DSH_CONTROLS_HOST_ROOT
 if (!hostRoot && process.env.DSH_RECOVERY_NATIVE_REQUIRED === '1') throw new Error('Native recovery validation requires an explicit isolated DSH host')
 const native = { skip: !hostRoot ? 'Set DSH_RECOVERY_HOST_ROOT for actual native seeded SlotCore recovery validation; no substitute ran' : false }
-const { mount, activation, React, window, settle, snapshot, ok, closeFixture } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
+const { mount, activation, React, window, settle, snapshot, summary, ok, closeFixture } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
 const nativeTest = (name, run) => test(name, native, run)
 if (closeFixture) after(closeFixture)
 
 const regionSelector = '[role="region"][aria-label="待你裁决详情"]'
 const entrySelector = '[aria-label="查看待你裁决事项"]'
+const sectionSelector = '[aria-label="协作进度摘要"]'
 async function open(f) {
   const entry = f.container.querySelector(entrySelector)
   assert.ok(entry, f.container.textContent + JSON.stringify(f.props()[0].summary.getSnapshot()))
@@ -18,6 +19,53 @@ async function open(f) {
   const focus = region.querySelector('button'); focus.focus()
   return { region, focus }
 }
+
+nativeTest('native cold input gives immediate authorized feedback while the first complete read is pending', async t => {
+  const f = await mount(t, { components: [0], fullMode: 'pending', summaryMode: 'pending' })
+  const textarea = f.container.querySelector('textarea')
+  textarea.value = 'unsent fixture draft'; textarea.focus()
+  assert.equal(f.container.querySelector(sectionSelector), null, 'no seat before current permission is verified')
+  assert.equal(f.initial.fullCalls.length, 0, 'full read starts only after verified eligibility')
+  assert.equal(f.initial.pendingSummaries.length, 1)
+  const view = f.initial.view
+  await React.act(async () => {
+    f.initial.pendingSummaries[0].resolve(ok({ rows: [{ sessionId: view.sessionId, status: 'current', version: 'b'.repeat(64), summary: summary(view) }] }))
+    await settle()
+  })
+  assert.equal(f.initial.pending.length, 1, 'full transport is still blocked at the assertion')
+  const section = f.container.querySelector(sectionSelector)
+  assert.ok(section, 'fresh summary permission should show the seat without waiting for the full read')
+  assert.match(section.textContent, /正在加载/)
+  assert.doesNotMatch(section.textContent, /待你裁决 1|Native fixture decision/)
+  assert.equal(section.querySelector('button,a'), null)
+  await React.act(async () => { f.initial.pending[0].resolve(ok(view)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), section, 'loading and current content use the same section')
+  assert.ok(section.querySelector(entrySelector))
+  assert.strictEqual(f.container.querySelector('textarea'), textarea)
+  assert.equal(textarea.value, 'unsent fixture draft')
+  assert.strictEqual(window.document.activeElement, textarea)
+})
+
+for (const change of ['toggle-off', 'summary-failure']) nativeTest('native pending input does not preserve the loading state after ' + change, async t => {
+  const f = await mount(t, { components: [0], fullMode: 'pending' })
+  assert.match(f.container.querySelector(sectionSelector)?.textContent ?? '', /正在加载/)
+  const pending = f.initial.pending[0], old = f.initial.view
+  if (change === 'summary-failure') f.initial.summaryFailure = true
+  else { const hidden = snapshot(); hidden.policy.display.inputSummary = false; f.initial.view = hidden }
+  await f.refreshSummary()
+  assert.equal(f.container.querySelector(sectionSelector), null)
+  assert.equal(pending.signal.aborted, true)
+  await React.act(async () => { pending.resolve(ok(old)); await settle() })
+  assert.equal(f.container.querySelector(sectionSelector), null, 'old full success cannot reopen the seat')
+})
+
+nativeTest('native full response for a different instrument cannot populate the authorized loading state', async t => {
+  const f = await mount(t, { components: [0], fullMode: 'pending' })
+  const different = snapshot(); different.instance.instrumentInstanceId = 'different-native-instance'
+  assert.match(f.container.querySelector(sectionSelector)?.textContent ?? '', /正在加载/)
+  await React.act(async () => { f.initial.pending[0].resolve(ok(different)); await settle() })
+  assert.equal(f.container.querySelector(sectionSelector), null)
+})
 for (const components of [[0], [0, 1, 2, 3]]) for (const outcome of ['pending', 'success']) {
   nativeTest('native same-session reinjection keeps mounted reading with ' + components.length + ' actual seats and controlled ' + outcome + ' transport', async t => {
     const f = await mount(t, { components }); const { region, focus } = await open(f)
