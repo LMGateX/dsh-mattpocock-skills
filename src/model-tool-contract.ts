@@ -1,4 +1,4 @@
-import { ControlsError } from './controls/validation.js'
+import { ControlsError, record } from './controls/validation.js'
 
 /** Publicly discoverable query vocabulary; it describes shape, not caller access. */
 export const RECORD_QUERY_KINDS = [
@@ -14,7 +14,7 @@ const recordInputDiagnostics = {
   workflowId: 'request.query.workflowId must be a string.',
   recordId: 'request.query.recordId must be a string; legacy composite record IDs remain accepted.',
   cursor: 'request.query.cursor must be the opaque string returned by the previous page. Keep the same query filters.',
-  limit: 'request.query.limit must be an integer from 1 to 100 (default 20).',
+  limit: 'request.query.limit must be an integer from 1 to 100; omit it or use null for the default 20.',
   'target-conflict': 'request.query.target cannot be combined with request.query.workflowId or request.query.recordId; choose one selector form.',
   'target-kind': 'request.query.target is supported for workflow, ticket, task-reference, window-ticket, pending-release, decision and status-count. For other kinds, omit target and use the supported query fields.',
   'target-shape': 'request.query.target must be an object with workflowId and only the matching kind-specific field: localTicketId for ticket, task-reference, window-ticket or pending-release; decisionId for decision; axisKey for status-count.',
@@ -27,6 +27,58 @@ const recordInputDiagnostics = {
 /** Model-only rejection from static shape checks. Never accepts raw exception text. */
 export class RecordRequestError extends ControlsError {
   constructor(problem: keyof typeof recordInputDiagnostics) { super('invalid-input', recordInputDiagnostics[problem]) }
+}
+
+const queryStringFields = ['workflowId', 'recordId', 'cursor'] as const
+const recordTargetKeys: Partial<Record<RecordQueryKind, 'localTicketId' | 'decisionId' | 'axisKey' | null>> = {
+  workflow: null, ticket: 'localTicketId', 'task-reference': 'localTicketId', 'window-ticket': 'localTicketId',
+  'pending-release': 'localTicketId', decision: 'decisionId', 'status-count': 'axisKey',
+}
+export function isRecordQueryKind(value: unknown): value is RecordQueryKind {
+  return typeof value === 'string' && (RECORD_QUERY_KINDS as readonly string[]).includes(value)
+}
+
+interface RecordPageQuery {
+  readonly kind: RecordQueryKind
+  readonly workflowId?: string
+  readonly recordId?: string
+  readonly cursor?: string
+  readonly limit: number
+}
+
+/** Shapes and compatibility defaults only; callers must still authorize every actual read. */
+export function parseRecordReadQuery(value: unknown): RecordPageQuery | undefined {
+  if (value === undefined) return undefined
+  let q: Record<string, unknown>
+  try { q = record(value, 'record query', ['kind', ...queryStringFields, 'limit', 'target']) }
+  catch (error) { if (error instanceof ControlsError) throw new RecordRequestError('query-shape'); throw error }
+  const kind = q.kind
+  if (!isRecordQueryKind(kind)) throw new RecordRequestError('query-kind')
+  const limit = q.limit ?? 20
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RecordRequestError('limit')
+  const text = (field: typeof queryStringFields[number]) => {
+    const input = q[field]
+    if (input === undefined || typeof input === 'string') return input
+    throw new RecordRequestError(field)
+  }
+  let workflowId = text('workflowId'), recordId = text('recordId')
+  const cursor = text('cursor')
+  if (q.target !== undefined) {
+    if (workflowId !== undefined || recordId !== undefined) throw new RecordRequestError('target-conflict')
+    const local = recordTargetKeys[kind]
+    if (local === undefined) throw new RecordRequestError('target-kind')
+    let target: Record<string, unknown>
+    try { target = record(q.target, 'record query target', ['workflowId', ...(local === null ? [] : [local])]) }
+    catch (error) { if (error instanceof ControlsError) throw new RecordRequestError('target-shape'); throw error }
+    const targetText = (key: 'workflowId' | NonNullable<typeof local>) => {
+      const input = target[key]
+      if (typeof input !== 'string' || !input || input.includes('\0')) throw new RecordRequestError(`target-${key}`)
+      return input
+    }
+    workflowId = targetText('workflowId')
+    recordId = local === null ? workflowId : JSON.stringify([workflowId, targetText(local)])
+  }
+  return { kind, limit, ...(workflowId === undefined ? {} : { workflowId }), ...(recordId === undefined ? {} : { recordId }), ...(cursor === undefined ? {} : { cursor }) }
 }
 
 /** Fixed model guidance: no caller, policy state or authorization is captured here.
