@@ -54,7 +54,9 @@ async function mount(t, initial = snapshot(), catalog = { child: catalogRow('Nat
   await client.apply(ctx)
   const seat = seats.find(row => row.definition.id?.endsWith(':input'))
   assert(seat, 'actual apply must register the input seat')
-  const face = seat.definition.inject('owner')
+  const { summary: _summary, ...face } = seat.definition.inject('owner')
+  // This fixture drives the full-only observer and native navigation; native
+  // recovery fixtures mount the actual two-stage input seat and summary RPC.
   const observer = face.observe()
   const useSessions = selector => selector(React.useSyncExternalStore(fn => { listeners.add(fn); return () => listeners.delete(fn) }, () => list, () => list))
   const container = window.document.createElement('div'); window.document.body.append(container)

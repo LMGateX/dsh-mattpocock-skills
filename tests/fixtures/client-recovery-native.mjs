@@ -63,7 +63,7 @@ export async function activation(initial = snapshot()) {
     'conversation.session.header.utilities': { kind: 'list', scope: 'session' }, 'conversation.input.dock': { kind: 'list', scope: 'session' },
     'sidebar.right.pane.tab': { kind: 'keyed', scope: 'session' }, 'sidebar.session.row.leading': { kind: 'list', scope: 'root' }, 'tool.call.toolview': { kind: 'keyed', scope: 'session' }
   } }, () => null)
-  const fullCalls = [], summaryCalls = [], pending = [], pendingSummaries = [], cleanups = []
+  const fullCalls = [], summaryCalls = [], pending = [], pendingSummaries = [], cleanups = [], openedTabs = []
   let view = initial, mode = 'success', summaryMode = 'success', summaryFailure = false
   const remote = {
     readPolicy: async () => ok({ revision: 1, extensionEnabled: false, defaults: {}, workspaceOverrides: {} }),
@@ -77,7 +77,7 @@ export async function activation(initial = snapshot()) {
       summaryCalls.push({ request, signal })
       if (summaryFailure) throw new Error('controlled native summary failure')
       if (summaryMode === 'pending') return new Promise(resolve => pendingSummaries.push({ request, signal, resolve }))
-      return ok({ rows: request.sessions.map(row => ({ sessionId: row.sessionId, status: 'current', version: 'b'.repeat(64), summary: summary(view) })) })
+      return ok({ rows: request.sessions.map(row => ({ sessionId: row.sessionId, status: 'current', version: view.policy.configurationRevision.toString(16).padStart(64, '0'), summary: summary(view) })) })
     }
   }
   // Only transport/lifecycle are controlled; slot declaration/injection/registration
@@ -86,13 +86,13 @@ export async function activation(initial = snapshot()) {
     inject: (_deps, callback) => callback(ctx),
     effect: callback => { const cleanup = callback(); cleanups.push(cleanup); return cleanup },
     sidebarRightTabs: { register: () => () => {} },
-    sidebarRight: { mounted: { getSnapshot: () => view.sessionId }, openTab: () => assert.fail('read fixture must not navigate') }
+    sidebarRight: { mounted: { getSnapshot: () => view.sessionId }, openTab: (...args) => openedTabs.push(args) }
   }
   await client.apply(ctx)
   const entries = [...nativeContext.slots.entriesOfSlot('conversation.input.dock'), ...nativeContext.slots.entriesOfSlot('conversation.session.header.utilities')]
   const components = [client.InputSummary, client.DecisionNotificationReader, client.DecisionNotificationSeat, client.HeaderEntry]
   const seats = components.map(component => { const entry = entries.find(row => row.component === component); assert.ok(entry, 'actual apply registered ' + component.name); return entry })
-  return { seats, fullCalls, summaryCalls, pending, pendingSummaries, set summaryMode(value) { summaryMode = value }, get view() { return view }, set view(value) { view = value }, set mode(value) { mode = value }, set summaryFailure(value) { summaryFailure = value },
+  return { seats, fullCalls, summaryCalls, pending, pendingSummaries, openedTabs, set summaryMode(value) { summaryMode = value }, get view() { return view }, set view(value) { view = value }, set mode(value) { mode = value }, set summaryFailure(value) { summaryFailure = value },
     async dispose() { for (const cleanup of cleanups.reverse()) if (typeof cleanup === 'function') cleanup(); await nativeContext.fiber.dispose() } }
 }
 export async function mount(t, options = {}) {
@@ -106,10 +106,10 @@ export async function mount(t, options = {}) {
   async function render(next = active, id = sessionId, selected = options.components ?? [0, 1, 2, 3]) {
     active = next; sessionId = id
     latestProps = active.seats.map(entry => ({ sessionId, ...entry.inject(sessionId) }))
-    await React.act(async () => { root.render(React.createElement(React.Fragment, null, ...selected.map(index => React.createElement(active.seats[index].component, { ...latestProps[index], key: index })), React.createElement('textarea', { 'aria-label': 'composer fixture' }))); await settle() })
+    await React.act(async () => { root.render(React.createElement(React.Fragment, null, ...selected.map(index => React.createElement(active.seats[index].component, { ...latestProps[index], key: index })), React.createElement('textarea', { key: 'composer', 'aria-label': 'composer fixture' }))); await settle() })
     await React.act(settle) // Effects commit at the end of the first act; flush the real batch timer too.
   }
-  t.after(async () => { if (mounted) await React.act(async () => root.unmount()); for (const item of activationList) await item.dispose(); container.remove() })
+  t.after(async () => { if (mounted) await React.act(async () => root.unmount()); for (const item of activationList) await item.dispose(); container.remove(); if (!options.allowNavigation) assert.deepEqual(activationList.flatMap(item => item.openedTabs), []) })
   await render()
   await React.act(settle)
   return { initial, container, root, render, props: () => latestProps,

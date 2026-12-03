@@ -10,6 +10,7 @@ if (closeFixture) after(closeFixture)
 const regionSelector = '[role="region"][aria-label="待你裁决详情"]'
 const entrySelector = '[aria-label="查看待你裁决事项"]'
 const sectionSelector = '[aria-label="协作进度摘要"]'
+const headerSelector = '[aria-label^="实例 "]'
 async function open(f) {
   const entry = f.container.querySelector(entrySelector)
   assert.ok(entry, f.container.textContent + JSON.stringify(f.props()[0].summary.getSnapshot()))
@@ -59,6 +60,31 @@ for (const change of ['toggle-off', 'summary-failure']) nativeTest('native pendi
   assert.equal(f.container.querySelector(sectionSelector), null, 'old full success cannot reopen the seat')
 })
 
+nativeTest('native input shows neutral loading when fresh permission follows a previous hidden display lease', async t => {
+  const view = snapshot(); view.policy.display.inputSummary = false
+  const f = await mount(t, { components: [0, 3], view })
+  assert.equal(f.initial.fullCalls.length, 1, 'the header warmed the old full observation')
+  assert.equal(f.container.querySelector(sectionSelector), null, 'a genuinely OFF input does not paint or read more')
+  const textarea = f.container.querySelector('textarea')
+  textarea.value = 'unsent fixture draft'; textarea.focus()
+  await f.render(f.initial, view.sessionId, [])
+  const next = snapshot(); next.policy.configurationRevision++
+  f.initial.view = next; f.initial.mode = 'pending'
+  await f.render(f.initial, view.sessionId, [0])
+  assert.equal(f.initial.pending.length, 1, 'a newly authorized full read is still pending')
+  assert.equal(f.initial.summaryCalls.length, 2)
+  const section = f.container.querySelector(sectionSelector)
+  assert.match(section?.textContent ?? '', /正在加载/, 'old display denial cannot veto neutral loading under fresh permission')
+  assert.equal(section.querySelector('button,a'), null)
+  assert.doesNotMatch(section.textContent, /待你裁决 1|Native fixture decision/)
+  await React.act(async () => { f.initial.pending[0].resolve(ok(next)); await settle() })
+  assert.strictEqual(f.container.querySelector(sectionSelector), section)
+  assert.ok(section.querySelector(entrySelector))
+  assert.strictEqual(f.container.querySelector('textarea'), textarea)
+  assert.equal(textarea.value, 'unsent fixture draft')
+  assert.strictEqual(window.document.activeElement, textarea)
+})
+
 nativeTest('native full response for a different instrument cannot populate the authorized loading state', async t => {
   const f = await mount(t, { components: [0], fullMode: 'pending' })
   const different = snapshot(); different.instance.instrumentInstanceId = 'different-native-instance'
@@ -87,6 +113,41 @@ nativeTest('native stable-holder control does not hide reinjection regression', 
   f.initial.mode = 'pending'; await f.render()
   assert.equal(f.initial.fullCalls.length, 1)
   assert.equal(f.props()[1].observer.getSnapshot().status, 'ready', 'stable external lease masks the full-channel release, not a valid continuity proof')
+})
+
+for (const change of ['principal', 'instance', 'workspace']) nativeTest('native header withdraws a shared full reading after changing the ' + change, async t => {
+  const f = await mount(t, { components: [0, 3], allowNavigation: true })
+  const previous = f.container.querySelector(headerSelector)
+  assert.ok(previous); assert.match(previous.getAttribute('aria-label'), /native-instance.*待用户裁决 1/)
+  await React.act(async () => previous.click())
+  assert.equal(f.initial.openedTabs.length, 1, 'matching native button opens on explicit click only')
+
+  const next = snapshot()
+  if (change === 'principal') next.caller.principalId = 'next-native-operator'
+  if (change === 'instance') next.instance.instrumentInstanceId = 'next-native-instance'
+  if (change === 'workspace') next.policy.controlWorkspaceId = next.instance.controlWorkspaceId = 'next-native-workspace'
+  next.policy.configurationRevision++
+  next.records.summary.pendingUserDecisionCount = 9
+  f.initial.view = next
+  await React.act(async () => {
+    f.props()[3].summary.refresh()
+    await settle()
+    assert.equal(f.props()[3].summary.getSnapshot().value.policy.configurationRevision, next.policy.configurationRevision)
+    previous.click()
+    assert.equal(f.initial.openedTabs.length, 1, 'even the old render cannot use the newly verified summary to open')
+  })
+  assert.equal(f.initial.fullCalls.length, 1, 'the previous complete reading is held while the smaller result changes')
+  assert.equal(f.container.querySelector(headerSelector), null, 'withdraw the previous identity and count before a new complete read')
+  assert.equal(f.container.querySelector(entrySelector), null, 'the input does not reuse the previous reading either')
+
+  await f.refresh()
+  const current = f.container.querySelector(headerSelector)
+  assert.ok(current); assert.match(current.getAttribute('aria-label'), /待用户裁决 9/)
+  const hidden = structuredClone(next)
+  hidden.policy.display.rightPanel = false; hidden.policy.configurationRevision++
+  f.initial.view = hidden; await f.refreshSummary()
+  assert.equal(f.container.querySelector(headerSelector)?.tagName, 'SPAN', 'a currently closed panel is represented as noninteractive')
+  assert.equal(f.initial.fullCalls.length, 2, 'a smaller policy result suffices to remove the action')
 })
 nativeTest('a genuinely different native registry with the same Session fences old reading and performs a fresh read', async t => {
   const f = await mount(t); const { region } = await open(f)
@@ -147,18 +208,22 @@ nativeTest('a warm different native registry with identical wire identity still 
 
 nativeTest('native A to B with late uncooperative A full result cannot populate B', async t => {
   const f = await mount(t); await open(f)
+  assert.match(f.container.querySelector(headerSelector)?.getAttribute('aria-label') ?? '', /native-instance.*待用户裁决 1/)
   f.initial.mode = 'pending'
   await React.act(async () => { void f.props()[1].observer.refresh(); await settle() })
   const old = f.initial.pending[0]
-  const next = snapshot('native-session-B'); f.initial.view = next
+  const next = snapshot('native-session-B'); next.instance.instrumentInstanceId = 'native-instance-B'; f.initial.view = next
   await f.render(f.initial, next.sessionId)
   assert.equal(old.signal.aborted, true)
   assert.equal(f.initial.pending.at(-1).id, next.sessionId)
   assert.doesNotMatch(f.container.textContent, /Native fixture decision/)
+  assert.equal(f.container.querySelector(headerSelector), null)
   old.resolve(ok(snapshot())); await React.act(settle)
   assert.doesNotMatch(f.container.textContent, /Native fixture decision/, 'old A cannot fill pending B')
+  assert.equal(f.container.querySelector(headerSelector), null, 'the header cannot borrow a late A reply')
   await React.act(async () => { f.initial.pending.at(-1).resolve(ok(next)); await settle() })
   assert.equal(f.props()[1].observer.getSnapshot().status, 'ready')
+  assert.match(f.container.querySelector(headerSelector)?.getAttribute('aria-label') ?? '', /native-instance-B.*待用户裁决 1/)
   await open(f)
 })
 

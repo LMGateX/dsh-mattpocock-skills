@@ -28,12 +28,13 @@ function harness() {
   const client = registration.factory(name => { if (name === 'react') return {}; if (name === PRIMITIVES_ID) return primitives; throw new Error('Unexpected request ' + name) })
   const wire = value => vm.runInContext('JSON.parse(' + JSON.stringify(JSON.stringify(value)) + ')', context)
   return { client, timers, document, listeners, now: () => now,
+    advance(ms) { now += ms },
     scheduler: (read, ...options) => new client.SummaryScheduler((request, signal) => Promise.resolve(read(request, signal)).then(wire), ...options),
     cache: (read, ...options) => new client.SessionObserverCache((id, signal) => Promise.resolve(read(id, signal)).then(wire), ...options),
     async tick(ms = 0) { const target = now + ms; for (;;) {
       const next = [...timers].filter(([, value]) => value.due <= target).sort((a, b) => a[1].due - b[1].due)[0]
       if (!next) break
-      now = next[1].due; timers.delete(next[0]); next[1].fn(); await settle()
+      now = Math.max(now, next[1].due); timers.delete(next[0]); next[1].fn(); await settle()
     } now = target; await settle() },
     async visibility(value) { document.visibilityState = value; for (const listener of [...listeners]) listener(); await settle() },
   }
@@ -260,6 +261,32 @@ for (const [name, reply] of [
   await h.tick(); assert.equal(a.getSnapshot().status, 'unknown'); assert.equal(a.getSnapshot().value, null); assert(a.getSnapshot().error)
 })
 
+for (const order of ['reply-first', 'timer-first']) test('summary deadline is enforced at read and settlement in ' + order + ' order', async t => {
+  const h = harness(), requests = [], published = []
+  const scheduler = h.scheduler((request, signal) => new Promise(resolve => requests.push({ request, signal, resolve })))
+  t.after(() => scheduler.dispose())
+  const a = scheduler.observe('A'); t.after(a.retain()); t.after(a.subscribe(() => { published.push(a.getSnapshot()) }))
+  await h.tick(); assert.equal(requests.length, 1)
+  requests[0].resolve(ok({ rows: [current('A')] })); await settle()
+  assert.equal(a.getSnapshot().status, 'ready')
+  await h.tick(5000); assert.equal(requests.length, 2); published.length = 0
+  h.advance(10_001) // Advance the observable clock without running a queued timer.
+  if (order === 'timer-first') {
+    assert.equal(a.getSnapshot().status, 'unknown', 'render cannot read old counts while the timeout callback is still queued')
+    await h.tick()
+  }
+  requests[1].resolve(ok({ rows: [current('A')] })); await settle()
+  assert.equal(a.getSnapshot().status, 'unknown', 'a legal but late receipt cannot publish a ready summary')
+  assert.equal(a.getSnapshot().value, null); assert.match(a.getSnapshot().error, /timed out/)
+  assert.equal(published.length, 1, 'only one expiry is published, with no transient ready frame')
+  assert.equal(published[0].status, 'unknown')
+  assert.equal(requests[1].signal.aborted, true)
+  await h.tick(5000); assert.equal(requests.length, 3)
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[2].request.sessions)), [{ sessionId: 'A' }], 'the next read cannot use the timed-out baseline')
+  requests[2].resolve(ok({ rows: [current('A')] })); await settle()
+  assert.equal(a.getSnapshot().status, 'ready')
+})
+
 test('a superseded pending poll clears stale ready data and its known version at the attached flight deadline', async t => {
   const h = harness(), requests = []
   const scheduler = h.scheduler((request, signal) => {
@@ -316,6 +343,35 @@ test('noncooperative timed-out transports cannot exceed two outstanding requests
   requests[0].resolve(ok({ rows: requests[0].request.sessions.map(row => current(row.sessionId)) })); await settle(); await h.tick()
   assert.equal(scheduler.observe('s0').getSnapshot().status, 'unknown')
   assert.equal(requests.length, 3)
+})
+
+test('a warm row waiting for both occupied slots expires once and gets a fair current read on settlement', async t => {
+  const h = harness(), requests = []
+  let park = false
+  const reply = request => ok({ rows: request.sessions.map(row => current(row.sessionId)) })
+  const scheduler = h.scheduler((request, signal) => {
+    requests.push({ request, signal })
+    return park ? new Promise(resolve => { requests.at(-1).resolve = resolve }) : reply(request)
+  })
+  t.after(() => scheduler.dispose())
+  const rows = Array.from({ length: 65 }, (_, i) => scheduler.observe('s' + i))
+  for (const row of rows) t.after(row.retain())
+  const waiting = rows.at(-1), notifications = []
+  await h.tick(); assert.equal(requests.length, 3); assert(rows.every(row => row.getSnapshot().status === 'ready'))
+  t.after(waiting.subscribe(() => { notifications.push(waiting.getSnapshot()) }))
+  park = true; await h.tick(5000); assert.equal(requests.length, 5)
+  assert(requests.slice(3).every(({ request }) => request.sessions.length === 32 && request.sessions.every(row => row.sessionId !== 's64')))
+  h.advance(10_001)
+  assert.equal(waiting.getSnapshot().status, 'unknown', 'the waiting row has a deadline even without its own flight or a delivered timer')
+  assert.equal(waiting.getSnapshot().value, null)
+  await h.tick(60_000); assert.equal(requests.length, 5); assert.equal(notifications.length, 1)
+  assert(rows.every(row => row.getSnapshot().status === 'unknown'))
+  assert(requests.slice(3).every(row => row.signal.aborted)); assert.equal(h.timers.size, 0, 'expired waiters do not spin the timer while transport ignores cancellation')
+  requests[3].resolve(reply(requests[3].request)); await settle(); await h.tick()
+  assert.equal(requests.length, 6, 'one physical settlement releases exactly one slot')
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[5].request.sessions[0])), { sessionId: 's64' }, 'the overdue unsent row goes first without an expired conditional base')
+  requests[5].resolve(reply(requests[5].request)); await settle()
+  assert.equal(waiting.getSnapshot().status, 'ready'); assert.equal(notifications.length, 2)
 })
 
 test('summary injection handles allocate no entries and idle eviction never breaks later same-session sharing', async t => {

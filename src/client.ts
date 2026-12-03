@@ -254,6 +254,8 @@ interface SummaryEntry {
   failures: number
   served: number
   due: number
+  confirmedAt: number
+  readyUntil: number
   idleSince: number
   flight: SummaryFlight | undefined
 }
@@ -265,6 +267,9 @@ interface SummaryFlight {
 }
 type SummaryRead = (request: { readonly sessions: readonly { readonly sessionId: string; readonly version?: string }[] }, signal?: AbortSignal) => Promise<RemoteResult<SessionSummaryBatch>>
 const SUMMARY_UNKNOWN: Observation<SessionSummary> = Object.freeze({ status: 'unknown', value: null, error: null })
+const SUMMARY_READ_DEADLINE_MS = 10_000
+const SUMMARY_TIMEOUT = Object.freeze({ status: 'unknown' as const, value: null, error: 'Summary read timed out' })
+const SUMMARY_EXPIRED: Observation<SessionSummary> = Object.freeze({ status: 'unknown', value: null, error: 'Summary confirmation expired' })
 function boundedSummaryBytes(value: unknown): void {
   const text = JSON.stringify(value)
   if (typeof text !== 'string' || new TextEncoder().encode(text).byteLength > SUMMARY_RESPONSE_LIMIT) throw new Error('Summary batch exceeds its byte budget')
@@ -290,17 +295,35 @@ export class SummaryScheduler {
   private closed = false
   private hidden = documentHidden()
   private readonly onVisibility = (): void => {
-    const hidden = documentHidden(), restored = this.hidden && !hidden
+    const hidden = documentHidden()
+    if (hidden === this.hidden) return
     this.hidden = hidden
-    if (restored) this.refresh()
-    else if (hidden) { for (const entry of this.entries.values()) if (entry.holds > 0 && entry.flight === undefined) entry.due = Math.max(entry.due, Date.now() + 30_000); this.arm() }
+    if (!hidden) { this.refresh(); return }
+    const now = Date.now()
+    for (const entry of this.entries.values()) if (entry.holds > 0) {
+      this.expireConfirmation(entry, now)
+      // A hidden document may use the slower cadence, but visibility toggling
+      // cannot keep extending a confirmation from the same original receipt.
+      if (entry.state.status === 'ready') entry.readyUntil = entry.confirmedAt + this.delay(entry) + SUMMARY_READ_DEADLINE_MS
+      if (entry.flight === undefined) entry.due = Math.max(entry.due, now + 30_000)
+    }
+    this.arm()
   }
   constructor(private readonly read: SummaryRead, private readonly intervalMs = 5000, private readonly idleTtlMs = 60_000, private readonly maxIdle = 64) {
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibility)
   }
   get size(): number { return this.entries.size }
   observe(sessionId: string): SummaryObserver { nonempty(sessionId); return this.entries.get(sessionId)?.handle ?? new SummaryObserver(sessionId, this) }
-  snapshot(sessionId: string): Observation<SessionSummary> { return this.entries.get(sessionId)?.state ?? SUMMARY_UNKNOWN }
+  snapshot(sessionId: string): Observation<SessionSummary> {
+    const entry = this.entries.get(sessionId), flight = entry?.flight
+    // Promise continuations and renders can run before a suspended timer. Do not
+    // mutate or notify from the external-store getter; the deadline pump does that.
+    if (entry === undefined) return SUMMARY_UNKNOWN
+    const now = Date.now()
+    if (entry.state !== SUMMARY_EXPIRED && flight !== undefined && !flight.expired && now >= flight.deadline
+      && flight.members.some(member => member.entry === entry && this.attached(member, flight))) return SUMMARY_TIMEOUT
+    return now >= entry.readyUntil ? SUMMARY_EXPIRED : entry.state
+  }
   display(sessionId: string): EffectivePolicy['display'] | undefined { return this.entries.get(sessionId)?.display }
   configurationRevision(sessionId: string): number | undefined { return this.entries.get(sessionId)?.policyRevision }
   subscribe(sessionId: string, listener: () => void): () => void {
@@ -316,7 +339,7 @@ export class SummaryScheduler {
       if (released || this.closed) return
       released = true
       if (--entry.holds === 0) {
-        entry.generation++; entry.state = SUMMARY_UNKNOWN; entry.version = undefined; entry.failures = 0; entry.idleSince = Date.now()
+        entry.generation++; entry.state = SUMMARY_UNKNOWN; this.clearConfirmation(entry); entry.failures = 0; entry.idleSince = Date.now()
         const flight = entry.flight
         if (flight !== undefined && !flight.members.some(member => this.current(member, flight))) flight.controller.abort()
         this.prune(); this.arm()
@@ -327,7 +350,7 @@ export class SummaryScheduler {
     if (this.closed) return
     for (const entry of this.entries.values()) if (entry.holds > 0 && (sessionId === undefined || entry.sessionId === sessionId)) {
       entry.generation++; entry.due = Date.now()
-      if (invalidate) { entry.version = undefined; this.publish(entry, SUMMARY_UNKNOWN) }
+      if (invalidate) { this.clearConfirmation(entry); this.publish(entry, SUMMARY_UNKNOWN) }
     }
     for (const flight of this.flights) if (!flight.members.some(member => this.current(member, flight))) flight.controller.abort()
     this.arm()
@@ -344,7 +367,7 @@ export class SummaryScheduler {
     if (entry === undefined) {
       this.prune()
       entry = { sessionId, handle: new SummaryObserver(sessionId, this), listeners: new Set(), state: SUMMARY_UNKNOWN, display: undefined, policyRevision: undefined, version: undefined,
-        holds: 0, lifetime: 0, generation: 0, failures: 0, served: 0, due: Infinity, idleSince: Date.now(), flight: undefined }
+        holds: 0, lifetime: 0, generation: 0, failures: 0, served: 0, due: Infinity, confirmedAt: 0, readyUntil: Infinity, idleSince: Date.now(), flight: undefined }
       this.entries.set(sessionId, entry)
     }
     return entry
@@ -360,22 +383,24 @@ export class SummaryScheduler {
   private arm(): void {
     this.clearTimer()
     if (this.closed) return
-    const dates = [...this.flights].filter(flight => !flight.expired).map(flight => flight.deadline)
-    if (this.flights.size < 2) for (const entry of this.entries.values()) if (entry.holds > 0 && entry.flight === undefined) dates.push(entry.due)
-    const next = Math.min(...dates)
+    let next = Infinity
+    for (const flight of this.flights) if (!flight.expired) next = Math.min(next, flight.deadline)
+    for (const entry of this.entries.values()) if (entry.holds > 0) {
+      next = Math.min(next, entry.readyUntil)
+      if (this.flights.size < 2 && entry.flight === undefined) next = Math.min(next, entry.due)
+    }
     if (Number.isFinite(next)) this.timer = setTimeout(() => this.pump(), Math.max(0, next - Date.now()))
   }
   private pump(): void {
     this.clearTimer()
     if (this.closed) return
-    for (const flight of this.flights) if (!flight.expired && flight.deadline <= Date.now()) {
-      flight.expired = true; flight.controller.abort()
-      for (const member of flight.members) if (this.attached(member, flight)) this.fail(member.entry, new Error('Summary read timed out'))
-    }
+    for (const flight of this.flights) this.expireFlight(flight)
+    const now = Date.now()
+    for (const entry of this.entries.values()) if (entry.holds > 0) this.expireConfirmation(entry, now)
     while (this.flights.size < 2) {
       const entries = [...this.entries.values()].filter(entry => entry.holds > 0 && entry.flight === undefined && entry.due <= Date.now()).sort((a, b) => a.due - b.due || a.served - b.served).slice(0, SUMMARY_BATCH_LIMIT)
       if (entries.length === 0) break
-      const flight: SummaryFlight = { controller: new AbortController(), members: entries.map(entry => ({ entry, lifetime: entry.lifetime, generation: entry.generation, version: entry.version })), deadline: Date.now() + 10_000, expired: false }
+      const flight: SummaryFlight = { controller: new AbortController(), members: entries.map(entry => ({ entry, lifetime: entry.lifetime, generation: entry.generation, version: entry.version })), deadline: Date.now() + SUMMARY_READ_DEADLINE_MS, expired: false }
       for (const entry of entries) { entry.flight = flight; entry.due = Infinity; entry.served = ++this.sequence }
       this.flights.add(flight); void this.run(flight)
     }
@@ -387,35 +412,59 @@ export class SummaryScheduler {
   private current(member: SummaryFlight['members'][number], flight: SummaryFlight): boolean {
     return this.attached(member, flight) && member.entry.generation === member.generation
   }
-  private delay(entry: SummaryEntry): number { return Math.max(documentHidden() ? 30_000 : 0, entry.failures === 0 ? this.intervalMs : Math.min(60_000, this.intervalMs * 2 ** Math.min(entry.failures - 1, 10))) }
-  private fail(entry: SummaryEntry, error: unknown): void { entry.failures++; entry.version = undefined; entry.due = Date.now() + this.delay(entry); this.publish(entry, { status: 'unknown', value: null, error: errorText(error) }) }
+  private clearConfirmation(entry: SummaryEntry): void { entry.version = undefined; entry.readyUntil = Infinity }
+  private expireConfirmation(entry: SummaryEntry, now: number): void {
+    if (now < entry.readyUntil) return
+    this.clearConfirmation(entry)
+    // Expiry is not a transport failure. Preserve the waiting row's original
+    // refresh priority so it can recover as soon as a physical slot is free.
+    this.publish(entry, SUMMARY_EXPIRED)
+  }
+  private expireFlight(flight: SummaryFlight): boolean {
+    if (!flight.expired && Date.now() >= flight.deadline) {
+      flight.expired = true; flight.controller.abort()
+      // The physical transport remains tracked until run() settles. A new hold
+      // lifetime is not attached to the old transport for timeout/backoff.
+      for (const member of flight.members) if (this.attached(member, flight)) this.fail(member.entry, SUMMARY_TIMEOUT)
+    }
+    return flight.expired
+  }
+  private delay(entry: SummaryEntry): number { return Math.max(this.hidden ? 30_000 : 0, entry.failures === 0 ? this.intervalMs : Math.min(60_000, this.intervalMs * 2 ** Math.min(entry.failures - 1, 10))) }
+  private fail(entry: SummaryEntry, state: Extract<Observation<SessionSummary>, { status: 'unknown' }>): void {
+    entry.failures++; this.clearConfirmation(entry); entry.due = Date.now() + this.delay(entry)
+    if (state !== SUMMARY_TIMEOUT || entry.state !== SUMMARY_EXPIRED) this.publish(entry, state)
+  }
+  private failWith(entry: SummaryEntry, error: unknown): void { this.fail(entry, { status: 'unknown', value: null, error: errorText(error) }) }
   private publish(entry: SummaryEntry, state: Observation<SessionSummary>): void { entry.state = state; for (const listener of entry.listeners) listener() }
   private async run(flight: SummaryFlight): Promise<void> {
     try {
       const request = parseSessionSummaryRequest({ sessions: flight.members.map(member => ({ sessionId: member.entry.sessionId, ...(member.version === undefined ? {} : { version: member.version }) })) })
       boundedSummaryBytes(request)
       const value = remoteValue(await this.read(request, flight.controller.signal))
-      if (this.closed || flight.expired) return
+      if (this.closed || this.expireFlight(flight)) return
       boundedSummaryBytes(value)
       const batch = parseSessionSummaryBatch(value), expected = new Set(flight.members.map(member => member.entry.sessionId))
       if (batch.rows.length !== expected.size || batch.rows.some(row => !expected.has(row.sessionId))) throw new Error('Summary batch does not match requested Sessions')
+      if (this.expireFlight(flight)) return
+      const confirmedAt = Date.now()
       for (const member of flight.members) {
         if (!this.current(member, flight)) continue
         const row = batch.rows.find(row => row.sessionId === member.entry.sessionId)!, entry = member.entry
-        if (row.status === 'unavailable') { this.fail(entry, row.reason); continue }
-        if (row.status === 'unchanged') {
-          if (member.version !== row.version || entry.version !== row.version || entry.state.status !== 'ready') { this.fail(entry, new Error('Unchanged summary has no matching current base')); continue }
-        } else {
+        this.expireConfirmation(entry, confirmedAt)
+        if (!this.current(member, flight)) continue
+        if (row.status === 'unavailable') { this.failWith(entry, row.reason); continue }
+        if (row.status === 'unchanged' && (member.version !== row.version || entry.version !== row.version || entry.state.status !== 'ready')) { this.failWith(entry, new Error('Unchanged summary has no matching current base')); continue }
+        entry.failures = 0; entry.confirmedAt = confirmedAt; entry.due = confirmedAt + this.delay(entry); entry.readyUntil = entry.due + SUMMARY_READ_DEADLINE_MS
+        if (row.status === 'current') {
           entry.version = row.version; entry.display = row.summary.policy.display; entry.policyRevision = row.summary.policy.configurationRevision; this.publish(entry, { status: 'ready', value: row.summary, error: null })
         }
-        entry.failures = 0; entry.due = Date.now() + this.delay(entry)
       }
     } catch (error) {
       const cancelled = flight.controller.signal.aborted && typeof error === 'object' && error !== null
         && (('code' in error && error.code === 'gateway/cancelled') || ('name' in error && error.name === 'AbortError'))
       // Real failures invalidate attached holders even after supersession; intentional
       // cancellation and an already-published timeout must not become another UI error.
-      if (!flight.expired && !cancelled) for (const member of flight.members) if (this.attached(member, flight)) this.fail(member.entry, error)
+      if (!this.closed && !this.expireFlight(flight) && !cancelled) for (const member of flight.members) if (this.attached(member, flight)) this.failWith(member.entry, error)
     } finally {
       this.flights.delete(flight)
       for (const member of flight.members) if (member.entry.flight === flight) member.entry.flight = undefined
@@ -532,6 +581,10 @@ function useSummaryObservation(incoming: SummaryObserver, active = true): Observ
 function permitsCollaboration(observation: Observation<SessionSummary>, sessionId: string): boolean {
   return observation.status === 'ready' && observation.value.sessionId === sessionId && observation.value.policy.collaborationEnabled === true
 }
+function permitsSummaryDisplay(observation: Observation<SessionSummary>, sessionId: string, display: keyof EffectivePolicy['display'], identity?: string): observation is Extract<Observation<SessionSummary>, { status: 'ready' }> {
+  return observation.status === 'ready' && permitsCollaboration(observation, sessionId) && observation.value.policy.display[display]
+    && (identity === undefined || summaryReadingIdentity(observation.value) === identity)
+}
 function countText(value: unknown): string { return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : '未知' }
 function capacityText(value: unknown): string { return value === null ? '未配置' : typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? String(value) : '未知' }
 /** T is explicit bookkeeping; S tracking is not proof that all runtime work is known. */
@@ -628,24 +681,32 @@ export function compactInstrumentSummary(view: ClientSessionSnapshot): { readonl
   return { parts, detail }
 }
 export function HeaderEntry(props: HeaderProps): ReactElement | null {
-  const observation = useSummaryObservation(props.summary)
-  if (observation.status !== 'ready' || props.summary.sessionId !== props.sessionId || observation.value.sessionId !== props.sessionId
-    || observation.value.policy.collaborationEnabled !== true || !observation.value.policy.display.header) return null
-  return h(HeaderSnapshot, props)
+  const { observer: summary, key } = useStableObservation(props.summary)
+  const observation = useSummaryObservation(summary)
+  if (summary.sessionId !== props.sessionId || !permitsSummaryDisplay(observation, props.sessionId, 'header')) return null
+  return h(HeaderSnapshot, { ...props, summary, key, summaryIdentity: summaryReadingIdentity(observation.value) })
 }
-function HeaderSnapshot(props: HeaderProps): ReactElement | null {
+function HeaderSnapshot(props: HeaderProps & { readonly summaryIdentity: string }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observe())
-  return h(ObservedHeaderEntry, { ...props, observer, key })
+  return h(ObservedHeaderEntry, { ...props, observer, summaryGate: props.summary, key })
 }
-export function ObservedHeaderEntry(props: PropsRuntime<'conversation.session.header.utilities'> & SessionFace): ReactElement | null {
+export function ObservedHeaderEntry(props: PropsRuntime<'conversation.session.header.utilities'> & SessionFace & { readonly summaryGate?: SummaryObserver; readonly summaryIdentity?: string }): ReactElement | null {
   const observation = useObservation(props.observer)
   if (observation.status !== 'ready' || props.observer.sessionId !== props.sessionId || observation.value.sessionId !== props.sessionId) return null
-  const view = observation.value
-  if (view.policy.collaborationEnabled !== true || !view.policy.display.header) return null
+  const view = observation.value, identity = summaryReadingIdentity(view)
+  const permits = (display: 'header' | 'rightPanel'): boolean => props.summaryGate === undefined ||
+    props.summaryGate.sessionId === props.sessionId && permitsSummaryDisplay(props.summaryGate.getSnapshot(), props.sessionId, display, identity)
+  if (view.policy.collaborationEnabled !== true || !view.policy.display.header
+    || (props.summaryIdentity !== undefined && identity !== props.summaryIdentity) || !permits('header')) return null
+  const open = (): void => {
+    const latest = props.observer.getSnapshot()
+    if (latest.status === 'ready' && summaryReadingIdentity(latest.value) === identity && latest.value.policy.collaborationEnabled === true
+      && latest.value.policy.display.header && latest.value.policy.display.rightPanel && permits('header') && permits('rightPanel')) props.openDetails()
+  }
   const summary = compactInstrumentSummary(view)
   const style = { display: 'inline-flex', alignItems: 'center', gap: '6px', maxWidth: 'min(36vw, 320px)', minWidth: 0, overflow: 'hidden', fontSize: '11px' }
   const content = [h('span', { key: 'identity', style: { flexShrink: 0 } }, '协作'), ...summary.parts.map((part, index) => h('span', { key: index, style: { minWidth: 0, maxWidth: index === 1 ? '220px' : '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, part)), needsRecordCheck(inputRecords(view)) ? h('span', { key: 'record-check', style: { color: 'var(--dsw-alias-label-secondary, #61666b)', fontWeight: 400, flexShrink: 0 } }, '记录核对') : null]
-  return view.policy.display.rightPanel ? h('button', { type: 'button', onClick: props.openDetails, title: summary.detail, 'aria-label': summary.detail, style }, ...content)
+  return view.policy.display.rightPanel && permits('rightPanel') ? h('button', { type: 'button', onClick: open, title: summary.detail, 'aria-label': summary.detail, style }, ...content)
     : h('span', { title: summary.detail + ' · 右侧详情入口已关闭', 'aria-label': summary.detail, style }, ...content)
 }
 function countingScopeText(scope: InstrumentSnapshot['summary']['countingScope']): string {
@@ -705,9 +766,8 @@ function workflowSummaryLine(workflowId: string, axis: InputSummaryAxis): ReactE
 export function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null {
   const { observer: summary, key } = useStableObservation(props.summary)
   const observation = useSummaryObservation(summary)
-  const current = observation.status === 'ready' && observation.value.sessionId === props.sessionId && summary.sessionId === props.sessionId ? observation.value : null
-  if (current?.policy.collaborationEnabled !== true || !current.policy.display.inputSummary) return null
-  const identity = summaryReadingIdentity(current)
+  if (summary.sessionId !== props.sessionId || !permitsSummaryDisplay(observation, props.sessionId, 'inputSummary')) return null
+  const identity = summaryReadingIdentity(observation.value)
   return h(InputSnapshot, { ...props, summary, key: key + ':' + identity, summaryAvailable: true, summaryIdentity: identity })
 }
 function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly summaryAvailable: boolean; readonly summaryIdentity: string }): ReactElement | null {
@@ -1038,20 +1098,19 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const observation = useObservation(observer)
   const view = observation.status === 'ready' && props.sessionId === observer.sessionId && observation.value.sessionId === props.sessionId
     && (props.summaryIdentity === undefined || summaryReadingIdentity(observation.value) === props.summaryIdentity) ? observation.value : null
+  const currentSummaryPermits = (display: 'inputSummary' | 'rightPanel', identity = props.summaryIdentity): boolean => props.summary?.sessionId === props.sessionId
+    && permitsSummaryDisplay(props.summary.getSnapshot(), props.sessionId, display, identity)
   const shown = view?.policy.collaborationEnabled === true && view.policy.display.inputSummary && observer.getDisplay()?.inputSummary !== false
+    && (props.summary === undefined || currentSummaryPermits('inputSummary', summaryReadingIdentity(view)))
   const [permit, setPermit] = useState<{ readonly observer: SessionObservation; readonly sessionId: string; readonly allowed: boolean }>(() => ({ observer, sessionId: props.sessionId, allowed: false }))
   const same = permit.observer === observer && permit.sessionId === props.sessionId
-  const allowed = view !== null ? shown : same && permit.allowed && props.summary !== undefined && permitsCollaboration(props.summary.getSnapshot(), props.sessionId)
+  const allowed = view !== null ? shown : same && permit.allowed && currentSummaryPermits('inputSummary')
   if (!same || view !== null && permit.allowed !== shown) setPermit({ observer, sessionId: props.sessionId, allowed: shown })
   // The outer lightweight read can already prove display eligibility before the
   // full reader is ready. Only a pending read can use this loading shell; it is
   // not an authorization fallback on either reader’s failure or identity change.
-  const currentSummary = props.summary?.getSnapshot()
   const loading = observation.status === 'unknown' && observation.error === null && props.summaryAvailable === true
-    && observer.sessionId === props.sessionId && props.summary?.sessionId === props.sessionId && currentSummary?.status === 'ready'
-    && currentSummary.value.sessionId === props.sessionId && summaryReadingIdentity(currentSummary.value) === props.summaryIdentity
-    && currentSummary.value.policy.collaborationEnabled === true && currentSummary.value.policy.display.inputSummary
-    && observer.getDisplay()?.inputSummary !== false
+    && observer.sessionId === props.sessionId && currentSummaryPermits('inputSummary')
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
   const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : summaryReadingIdentity(view), view?.policyGrants.revision, view?.records?.scope, view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
@@ -1093,8 +1152,16 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     diagnostic(!allowed && loading ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
   const workflows = records === null ? [] : inputSummaryWorkflows(records)
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
-  const visible = view.policy.display.rightPanel ? workflows.slice(0, INPUT_SUMMARY_WORKFLOW_LIMIT) : workflows
-  const hidden = view.policy.display.rightPanel ? workflows.slice(INPUT_SUMMARY_WORKFLOW_LIMIT) : []
+  const identityOfView = summaryReadingIdentity(view)
+  const rightPanel = view.policy.display.rightPanel && (props.summary === undefined || currentSummaryPermits('rightPanel', identityOfView))
+  const visible = rightPanel ? workflows.slice(0, INPUT_SUMMARY_WORKFLOW_LIMIT) : workflows
+  const hidden = rightPanel ? workflows.slice(INPUT_SUMMARY_WORKFLOW_LIMIT) : []
+  const openDetails = (): void => {
+    const latest = observer.getSnapshot()
+    if (latest.status === 'ready' && summaryReadingIdentity(latest.value) === identityOfView && latest.value.policy.collaborationEnabled === true
+      && latest.value.policy.display.inputSummary && latest.value.policy.display.rightPanel
+      && (props.summary === undefined || currentSummaryPermits('inputSummary', identityOfView) && currentSummaryPermits('rightPanel', identityOfView))) props.openDetails()
+  }
   const select = (category: InputDisclosure): void => setSelection({ identity, category, decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
   const entrance = (category: InputDisclosure, text: string, direct = false): ReactElement => h('button', {
     key: category, type: 'button', ref: category === 'pending' ? pendingRef : undefined, 'data-input-entrance': category, 'aria-label': direct ? '直接查看记录核对' : INPUT_DISCLOSURES[category].entrance, 'aria-expanded': selected === category,
@@ -1127,7 +1194,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         : workflow.ticketCount === 0
         ? [h('div', { key: workflow.workflowId + ':no-tickets' }, workflow.workflowId + ' / ' + workflow.axes.map(axis => axis.label).join(' / ') + ' · 暂无票')]
         : workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))),
-      hidden.length === 0 ? null : h('button', { key: 'workflow-rest', type: 'button', onClick: props.openDetails,
+      hidden.length === 0 ? null : h('button', { key: 'workflow-rest', type: 'button', onClick: openDetails,
         'aria-label': '查看其余 ' + hidden.length + ' 个工作流的完整详情', style: inputTextButtonStyle }, '其余 ' + hidden.length + ' 个工作流 · 查看详情')),
     h('section', {
       id: regionPrefix, role: 'region', 'aria-label': selected === null ? undefined : INPUT_DISCLOSURES[selected].region,
@@ -1144,10 +1211,8 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         (selected === 'pending' || selected === 'awaiting') && needsRecordCheck(records) ? entrance('awaiting', '记录核对') : null,
         h('span', { style: { flex: 1 } }),
         h(Button, { variant: 'ghost', 'aria-label': '关闭详情', onClick: close }, '关闭详情')),
-      selected === 'T' ? inputTicketDetails(view) : selected === 'S' ? inputRunningDetails(view, { ...props, observer }) : h('div', null, h(OwnerDecisionPolicyPanel, { view, observer, source: props.recommendationPolicy, display: 'inputSummary' }), inputDecisionDetails(view, selected, selection.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () => {
-        const summary = props.summary?.getSnapshot()
-        return summary === undefined || summary.status === 'ready' && summary.value.policy.collaborationEnabled === true && summary.value.policy.display.inputSummary && summaryReadingIdentity(summary.value) === summaryReadingIdentity(view)
-      }))))))
+      selected === 'T' ? inputTicketDetails(view) : selected === 'S' ? inputRunningDetails(view, { ...props, observer }) : h('div', null, h(OwnerDecisionPolicyPanel, { view, observer, source: props.recommendationPolicy, display: 'inputSummary' }), inputDecisionDetails(view, selected, selection.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () =>
+        props.summary === undefined || currentSummaryPermits('inputSummary', identityOfView)))))))
 }
 
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
