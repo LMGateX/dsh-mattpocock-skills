@@ -64,7 +64,8 @@ export type InstrumentCurrentDecision = Omit<DecisionRecord, 'history' | 'creato
   readonly provenance: InstrumentCurrentProvenance
   readonly view: DecisionViewValue
 }
-/** Authorized current bodies for model projection/detail; never contains histories or changes.
+type InstrumentDecisionRow = InstrumentSnapshot['decisions'][number] | InstrumentCurrentDecision
+/** Authorized current bodies and full summary; never contains histories or changes.
  * Bodies are intentionally complete here: the model adapter owns its byte budget and locators.
  */
 export interface InstrumentCurrentSnapshot extends Omit<InstrumentSnapshot, 'workflows' | 'tickets' | 'taskReferences' | 'decisions' | 'changes' | 'historyCoverage'> {
@@ -73,6 +74,19 @@ export interface InstrumentCurrentSnapshot extends Omit<InstrumentSnapshot, 'wor
   readonly taskReferences: readonly InstrumentCurrentTaskReference[]
   readonly decisions: readonly InstrumentCurrentDecision[]
 }
+type InstrumentCurrentCut = Pick<InstrumentCurrentSnapshot, 'instance' | 'scope' | 'revision' | 'businessRevision' | 'viewerRevision'>
+/** @internal One authorized model collection or its current source dependencies.
+ * Unselected fields are absent, not empty or calculated from an incomplete view.
+ */
+export type InstrumentModelCurrent = InstrumentCurrentCut & (
+  | { readonly selection: 'workflow'; readonly workflows: InstrumentCurrentSnapshot['workflows'] }
+  | { readonly selection: 'ticket'; readonly tickets: InstrumentCurrentSnapshot['tickets'] }
+  | { readonly selection: 'task-reference'; readonly taskReferences: InstrumentCurrentSnapshot['taskReferences'] }
+  | { readonly selection: 'decision'; readonly decisions: InstrumentCurrentSnapshot['decisions'] }
+  | { readonly selection: 'status-count'; readonly statusCounts: InstrumentCurrentSnapshot['summary']['statusCounts'] }
+  | ({ readonly selection: 'pending-release' } & Pick<InstrumentCurrentSnapshot, 'workflows' | 'tickets'>)
+)
+export type InstrumentModelCurrentSelection = InstrumentModelCurrent['selection']
 /** Current authorized badge facts; no retained versions, changes or decision bodies. */
 export interface InstrumentSummary {
   readonly instance: InstrumentInstance
@@ -179,6 +193,16 @@ function registrationFor(document: InstrumentDocument, access: InstrumentAccess,
 
 function selectionsFor(value: TicketValue, axisKey: string): readonly string[] {
   return Object.hasOwn(value.statuses, axisKey) ? value.statuses[axisKey]! : []
+}
+function statusCountsFor(workflows: readonly InstrumentCurrentWorkflow[], tickets: readonly InstrumentCurrentTicket[]): InstrumentSnapshot['summary']['statusCounts'] {
+  return workflows.flatMap(workflow => workflow.value.axes.map(axis => {
+    const scoped = tickets.filter(ticket => ticket.workflowId === workflow.workflowId)
+    return { workflowId: workflow.workflowId, axisKey: axis.axisKey, label: axis.label, counting: axis.counting,
+      unreported: scoped.filter(ticket => selectionsFor(ticket.value, axis.axisKey).length === 0).length,
+      statuses: axis.statuses.map(status => ({ statusKey: status.statusKey, label: status.label, meaning: status.meaning ?? null,
+        ...(status.summaryPriority === undefined ? {} : { summaryPriority: status.summaryPriority }),
+        count: scoped.filter(ticket => selectionsFor(ticket.value, axis.axisKey).includes(status.statusKey)).length })) }
+  }))
 }
 
 interface CurrentDecision {
@@ -320,9 +344,12 @@ export class SessionInstruments {
       return parseOwnerDecisionPolicyState(raw)
     }catch{signal?.throwIfAborted();return undefined}
   }
+  private supportDecisions<Rows extends readonly InstrumentDecisionRow[]>(decisions: Rows, controls: SessionControlsView, policy: OwnerDecisionPolicyState | undefined): readonly Rows[number][] {
+    const now = this.now(), feature = controls.policy.features.pendingDecisions.status === 'configured'
+    return decisions.map(row => ({ ...row, recommendationSupport: evaluateRecommendationSupport(row, policy, feature, now) }))
+  }
   private supportSnapshot<T extends InstrumentSnapshot|InstrumentCurrentSnapshot>(snapshot:T,controls:SessionControlsView,policy:OwnerDecisionPolicyState|undefined):T {
-    const now=this.now(),feature=controls.policy.features.pendingDecisions.status==='configured'
-    return freeze({...snapshot,capabilities:{...RECORD_CAPABILITIES,decisionRecommendationAdoption:this.decisionPolicy!==undefined},decisions:snapshot.decisions.map(row=>({...row,recommendationSupport:evaluateRecommendationSupport(row,policy,feature,now)}))}) as T
+    return freeze({...snapshot,capabilities:{...RECORD_CAPABILITIES,decisionRecommendationAdoption:this.decisionPolicy!==undefined},decisions:this.supportDecisions(snapshot.decisions,controls,policy)}) as T
   }
 
   private async refreshWriteContext(principal:string,sessionId:string,previous:{controls:SessionControlsView;access:InstrumentAccess},state:InstrumentState,command:InstrumentCommand,signal?:AbortSignal):Promise<{controls:SessionControlsView;access:InstrumentAccess}> {
@@ -348,32 +375,56 @@ export class SessionInstruments {
     return this.supportSnapshot(this.snapshot(document, context.access, parsedFilter),context.controls,policy)
   }
 
+  private async currentCut(principal: string, sessionId: string, signal?: AbortSignal) {
+    const { controls, access } = await this.context(principal, sessionId, 'read', signal)
+    const { instance } = controls
+    const document = await this.load(instance, signal)
+    signal?.throwIfAborted()
+    const state = currentIndex(document), { scope, author } = access
+    const withinWorkflow = (row: { workflowId: string }): boolean => scope.kind === 'coordinator' || row.workflowId === scope.workflowId
+    const withinTicket = (row: { workflowId: string; localTicketId: string }): boolean => withinWorkflow(row) && (scope.kind === 'coordinator' || scope.ticketIds.includes(row.localTicketId))
+    const cut: InstrumentCurrentCut = { instance, revision: document.revision, businessRevision: state.businessRevision, viewerRevision: this.viewerRevision(state, author.principalId), scope }
+    return { controls, access, cut,
+      workflows: () => state.workflows.filter(withinWorkflow),
+      tickets: () => state.tickets.filter(withinTicket),
+      taskReferences: () => state.taskReferences.filter(withinTicket),
+      decisions: () => state.decisions.filter(row => decisionAllowed(access, row.workflowId, row.value, row.creator.principalId))
+        .map(row => ({ ...row, registration: registrationFor(document, access, row.workflowId, row.decisionId), updatedAt: row.provenance.recordedAt, view: state.decisionViews.find(view => view.workflowId === row.workflowId && view.decisionId === row.decisionId && view.principalId === author.principalId)?.value ?? { read: false, hidden: false } })),
+    }
+  }
+
+  /** @internal Same authenticated, current source cut as readCurrent; projects only the selected collection. */
+  async readModelCurrent(principal: string, sessionId: string, selection: InstrumentModelCurrentSelection, signal?: AbortSignal): Promise<InstrumentModelCurrent> {
+    const current = await this.currentCut(principal, sessionId, signal)
+    signal?.throwIfAborted()
+    const { cut } = current
+    switch (selection) {
+      case 'workflow': return freeze({ ...cut, selection, workflows: current.workflows() })
+      case 'ticket': return freeze({ ...cut, selection, tickets: current.tickets() })
+      case 'task-reference': return freeze({ ...cut, selection, taskReferences: current.taskReferences() })
+      case 'status-count': return freeze({ ...cut, selection, statusCounts: statusCountsFor(current.workflows(), current.tickets()) })
+      case 'pending-release': return freeze({ ...cut, selection, workflows: current.workflows(), tickets: current.tickets() })
+      case 'decision': {
+        const policy = await this.policyState(cut.instance, signal)
+        signal?.throwIfAborted()
+        return freeze({ ...cut, selection, decisions: this.supportDecisions(current.decisions(), current.controls, policy) })
+      }
+    }
+  }
+
   async readCurrent(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentCurrentSnapshot> {
-    const context = await this.context(principal, sessionId, 'read', signal)
-    const document = await this.load(context.controls.instance, signal)
-    const state = currentIndex(document), access = context.access
-    const workflows = state.workflows.filter(row => access.scope.kind === 'coordinator' || row.workflowId === access.scope.workflowId)
-    const tickets = state.tickets.filter(row => access.scope.kind === 'coordinator' || (row.workflowId === access.scope.workflowId && access.scope.ticketIds.includes(row.localTicketId)))
-    const taskReferences = state.taskReferences.filter(row => access.scope.kind === 'coordinator' || (row.workflowId === access.scope.workflowId && access.scope.ticketIds.includes(row.localTicketId)))
-    const decisions = state.decisions.filter(row => decisionAllowed(access, row.workflowId, row.value, row.creator.principalId))
-      .map(row => ({ ...row, registration: registrationFor(document, access, row.workflowId, row.decisionId), updatedAt: row.provenance.recordedAt, view: state.decisionViews.find(view => view.workflowId === row.workflowId && view.decisionId === row.decisionId && view.principalId === access.author.principalId)?.value ?? { read: false, hidden: false } }))
-    const statusCounts = workflows.flatMap(workflow => workflow.value.axes.map(axis => {
-      const scoped = tickets.filter(ticket => ticket.workflowId === workflow.workflowId)
-      return { workflowId: workflow.workflowId, axisKey: axis.axisKey, label: axis.label, counting: axis.counting,
-        unreported: scoped.filter(ticket => selectionsFor(ticket.value, axis.axisKey).length === 0).length,
-        statuses: axis.statuses.map(status => ({ statusKey: status.statusKey, label: status.label, meaning: status.meaning ?? null,
-          ...(status.summaryPriority === undefined ? {} : { summaryPriority: status.summaryPriority }),
-          count: scoped.filter(ticket => selectionsFor(ticket.value, axis.axisKey).includes(status.statusKey)).length })) }
-    }))
-    const snapshot:InstrumentCurrentSnapshot=freeze({ instance: context.controls.instance, revision: document.revision, businessRevision: state.businessRevision,
-      viewerRevision: Object.hasOwn(state.viewerRevisions, access.author.principalId) ? state.viewerRevisions[access.author.principalId]! : 0,
-      scope: access.scope, focusedWorkflowId: null, capabilities: { ...RECORD_CAPABILITIES, decisionRecommendationAdoption:this.decisionPolicy!==undefined }, workflows, tickets, taskReferences, decisions,
+    const current = await this.currentCut(principal, sessionId, signal)
+    const { access, controls, cut } = current
+    const workflows = current.workflows(), tickets = current.tickets(), taskReferences = current.taskReferences(), decisions = current.decisions()
+    const statusCounts = statusCountsFor(workflows, tickets)
+    const snapshot:InstrumentCurrentSnapshot=freeze({ ...cut,
+      focusedWorkflowId: null, capabilities: { ...RECORD_CAPABILITIES, decisionRecommendationAdoption:this.decisionPolicy!==undefined }, workflows, tickets, taskReferences, decisions,
       summary: { countingScope: access.scope.kind === 'coordinator' ? 'instance' : 'assignment', totalTickets: tickets.length, totalTaskReferences: taskReferences.length, statusCounts,
         pendingDecisionCount: decisions.filter(row => row.value.pending).length,
         pendingUserDecisionCount: decisions.filter(row => row.value.pending && row.value.addressee?.kind === 'user').length,
         pendingForPrincipalCount: decisions.filter(row => row.value.pending && row.value.addressee?.principalId === access.author.principalId).length,
         awaitingImplementationCount: decisions.filter(row => row.value.awaitingImplementation).length } })
-    return this.supportSnapshot(snapshot,context.controls,await this.policyState(context.controls.instance))
+    return this.supportSnapshot(snapshot,controls,await this.policyState(cut.instance))
   }
 
   async readSummary(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentSummary> {
@@ -599,7 +650,7 @@ export class SessionInstruments {
     if (document.instrumentInstanceId !== instance.instrumentInstanceId || document.ownerSessionId !== instance.ownerSessionId || document.controlWorkspaceId !== instance.controlWorkspaceId) throw new ControlsError('association-conflict', 'instrument record conflicts with trusted owner instance')
     return document
   }
-  private viewerRevision(state: InstrumentState, principal: string): number {
+  private viewerRevision(state: Pick<InstrumentState, 'viewerRevisions'>, principal: string): number {
     return Object.hasOwn(state.viewerRevisions, principal) ? state.viewerRevisions[principal]! : 0
   }
   private checkChange(state: InstrumentState, command: InstrumentCommand, access: InstrumentAccess): void {
