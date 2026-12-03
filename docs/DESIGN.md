@@ -12,6 +12,10 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 模型消费：按来源变化刷新与超时振荡合并（2026-12-03）
+
+所有者要求在同一次交付中收齐：无变化过期导致的重建、纯运行状态未穿透外层缓存、热步骤的重复核权、无事实变化的 timeout／恢复振荡、及阶段与实际追加无法分辨。冻结 [消费规格](<CONSUMPTION.md#event-driven-model-consumption>) 和 [完整门禁](<IMPLEMENTATION_PLAN.md#event-driven-consumption-gates>)，先隔离开发及验证，再非强制推送主线、新 GitHub 预发布、下载回验并把同一包原位安装现有 Web Profile。范围为插件模型自动消费；不变更浏览器读、显式工具、Remote wire、持久格式、供应方缓存、vendor、channel 或 provider。不延长消费预算、不跳过撤权或持久排序、不推送空闲模型步骤、不重启服务或迁移／清理业务数据。
+
 ## 输入区摘要首屏与策略短暂失读（2026-12-03）
 
 沿用[摘要读取契约](<SUMMARY_READS.md#input-summary-first-paint-and-policy-verification>)：核实当前会话已获显示许可后，完整读取等待期间展示无正文、计数或操作的加载状态。宿主轻量摘要一次暂缺当前策略证明，允许在同一调用预算内按原 FIFO 重新授权重读一次；明确关闭、撤权或工作区不匹配不重试，核验仍缺失不显示，不以旧策略托底。初次屏幕空白和误隐藏的机械复现不证明现场十秒的组成。

@@ -4,6 +4,15 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="event-driven-consumption-gates"></a>
+
+## 模型消费事件刷新门禁（alpha.8）
+
+- 通过实际 Runtime／mounted Host／Session 接缝，记录不变步骤跨旧 TTL 不重建、真正相关写前/写后及纯状态变动下一步骤即时可见、无关实例不失效、来源不明/健康失效/真实外部变化仍在原期限重核；覆盖固定提交与在途变动、排队取消、迟到、scope/OFF 撤权与同 id 对象替换。不以路径字段相等或私有 Map 反射作为证明。
+- 通过挂载 Host 的热缓存步骤计数，证明重复控制/身份调用减少，同时测试真实权限围栏前后状态变化、native reject/修改及最终入模不越权。
+- 通过实际独立快照和有效 Session 投影：同正文 timeout→单次恢复→再次 timeout 不刷屏，连续独立成功确认一次，真正正文变化或新义务立即采纳；压缩、拒绝、对象替换、已证明恢复后新失败继续正确。量测分别验证 cache/read/build/timeout/candidate/native append，取消和过滤不得伪装成实际追加。
+- 全量源、严格类型、vendor、生成物和精确 `0.2.3-alpha.3` SDK；对唯一归档执行严格包验证与双渠道隔离原生 Headless。串行集成及独立 Standards／Spec 检查后才推送 `main` 和 annotated tag，GitHub 预发布不替换稳定 latest，五资产下载逐一回验，同一下载包官方安装并核对 Host 应用与进程未重启。
+
 <a id="input-summary-release-gates"></a>
 
 ## 输入区摘要首屏与策略核验发版门禁（2026-12-03）
