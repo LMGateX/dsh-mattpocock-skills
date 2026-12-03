@@ -49,6 +49,10 @@ export type Observation<T> = {
     readonly value: T;
     readonly error: null;
 };
+interface InputReadIdentity {
+    readonly identity: string;
+    readonly scope: 'instance' | 'assignment' | null;
+}
 /** Per-Session, mounted-only observation. It never creates an instance or wakes a model. */
 export declare class SessionObserver {
     readonly sessionId: string;
@@ -56,6 +60,7 @@ export declare class SessionObserver {
     private readonly intervalMs;
     private readonly takeReadSlot;
     private readonly waitForReadSlot?;
+    private readonly getSummary?;
     private state;
     private readonly listeners;
     private holds;
@@ -67,17 +72,31 @@ export declare class SessionObserver {
     private deadline;
     private inFlight;
     private cancelSlotRetry;
+    private retryOnSettlement;
+    private hiddenPollDue;
+    private readonly inputWitnesses;
+    private inputProof;
+    private inputGoal;
+    private requestTarget;
     get pending(): number;
     getDisplay: () => EffectivePolicy["display"] | undefined;
-    constructor(sessionId: string, read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, takeReadSlot?: () => (() => void) | undefined, waitForReadSlot?: ((retry: () => void) => () => void) | undefined);
+    constructor(sessionId: string, read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, takeReadSlot?: () => (() => void) | undefined, waitForReadSlot?: ((retry: () => void) => () => void) | undefined, getSummary?: (() => Observation<SessionSummary> | undefined) | undefined);
     getSnapshot: () => Observation<ClientSessionSnapshot>;
+    pendingInput: () => InputReadIdentity | undefined;
     subscribe: (listener: () => void) => (() => void);
     retain: () => (() => void);
+    /** Joined by authorized input seats; all lazy handles for this Session share the target. */
+    watchInput(summary: SummaryObserver): () => void;
+    private currentInputTarget;
+    private reconcileInput;
+    private currentGoal;
+    catchUpVisible: () => void;
     refresh: (invalidate?: boolean) => Promise<void>;
     dispose(): void;
-    private clearSlotRetry;
+    private cancelRead;
     private arm;
     private clearTimer;
+    private notify;
     private publish;
 }
 export type SessionObservation = Pick<SessionObserver, 'sessionId' | 'getSnapshot' | 'getDisplay' | 'subscribe' | 'retain' | 'refresh'>;
@@ -90,19 +109,23 @@ export declare class SessionObserverCache {
     private readonly intervalMs;
     private readonly idleTtlMs;
     private readonly maxIdle;
+    private readonly getSummary?;
     private readonly entries;
     private closed;
     private pending;
     private readonly waiting;
+    private readonly visibilityDocument;
+    private readonly onVisibility;
     private takeReadSlot;
     private waitForReadSlot;
-    constructor(read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, idleTtlMs?: number, maxIdle?: number);
+    constructor(read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, idleTtlMs?: number, maxIdle?: number, getSummary?: ((sessionId: string) => Observation<SessionSummary>) | undefined);
     get size(): number;
     observe(sessionId: string): SessionObservation;
     refreshAll(invalidate?: boolean): void;
     dispose(): void;
     private prune;
 }
+type SummaryPriority = 'background' | 'foreground';
 type SummaryRead = (request: {
     readonly sessions: readonly {
         readonly sessionId: string;
@@ -119,7 +142,7 @@ export declare class SummaryObserver {
     getDisplay: () => EffectivePolicy["display"] | undefined;
     getConfigurationRevision: () => number | undefined;
     subscribe: (listener: () => void) => (() => void);
-    retain: () => (() => void);
+    retain: (priority?: SummaryPriority) => (() => void);
     refresh: () => void;
 }
 /** One scheduler per mounted plugin namespace: 32 identities per batch, two requests in flight,
@@ -135,6 +158,8 @@ export declare class SummaryScheduler {
     private timer;
     private closed;
     private hidden;
+    private foregroundSeats;
+    private contestedTurn;
     private readonly onVisibility;
     constructor(read: SummaryRead, intervalMs?: number, idleTtlMs?: number, maxIdle?: number);
     get size(): number;
@@ -143,13 +168,15 @@ export declare class SummaryScheduler {
     display(sessionId: string): EffectivePolicy['display'] | undefined;
     configurationRevision(sessionId: string): number | undefined;
     subscribe(sessionId: string, listener: () => void): () => void;
-    retain(sessionId: string): () => void;
+    retain(sessionId: string, priority?: SummaryPriority): () => void;
     refresh(sessionId?: string, invalidate?: boolean): void;
     dispose(): void;
     private entry;
     private prune;
     private clearTimer;
     private arm;
+    private isForeground;
+    private dueBatch;
     private pump;
     private attached;
     private current;
@@ -265,6 +292,7 @@ export declare function ObservedInputSummary(props: PropsRuntime<'conversation.i
     readonly summaryAvailable?: boolean;
     readonly summaryIdentity?: string;
     readonly summary?: SummaryObserver;
+    readonly inputPending?: boolean;
 }): ReactElement | null;
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
 export declare function decisionAnswerCommand(records: InstrumentSnapshot, decision: DecisionRecord, answer: string, status: string, pending: boolean, awaitingImplementation: boolean, operationId: string): InstrumentCommand;
