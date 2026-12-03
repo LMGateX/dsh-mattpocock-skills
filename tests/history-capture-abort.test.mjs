@@ -36,6 +36,8 @@ test('timed-out history catch-up releases other scopes without a late CAS; the n
   const seeded = await f.runtime.applyInstrument(root, 'root', ticketWrite('root', first.records.businessRevision, 'NEEDS-HISTORY'), signal())
   assert.equal(f.runtime.modelMutationOutcome(seeded).historyCapture.status, 'failed')
   assert.equal((await read()).revision, originalRevision)
+  assert.match(text(await f.runtime.preStep(root, signal(), [], '0:1')), /durability-commit-failed/,
+    'an issued history CAS failure is reported once before retrying capture')
 
   const entered = deferred(), release = deferred(), physicalRead = deferred()
   let reads = 0, writes = 0
@@ -307,6 +309,8 @@ for (const outcome of ['acknowledged', 'revision conflict', 'unknown acknowledge
     history.compareAndSwap = async () => { throw new Error('fixture private seed failure') }
     await f.runtime.applyInstrument(root, 'root', ticketWrite('root', first.records.businessRevision, 'ACTIVE-CAS'), signal())
     assert.equal((await read()).revision, version)
+    assert.match(text(await f.runtime.preStep(root, signal(), [], '0:1')), /durability-commit-failed/,
+      'the failed seed receipt is consumed before testing retry at a held CAS')
 
     const entered = deferred(), release = deferred(), order = []
     let attempts = 0
