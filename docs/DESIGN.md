@@ -12,6 +12,16 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+<a id="model-delivery-reliability-alpha9"></a>
+
+## 模型按行动投递与跨模块可靠性（alpha.9，2026-12-03）
+
+所有者已确认本批闭合[模型投递审查](MODEL_DELIVERY_AUDIT.md)和[跨模块可靠性审查](PLUGIN_RELIABILITY_AUDIT.md)内的全部已发现问题。固定 [实施与发版门禁](IMPLEMENTATION_PLAN.md#model-delivery-reliability-gates)：分任务隔离、逐项 RED/GREEN、集成独立复审、通过源码与同一归档门禁后非强制推送 `main` 与新 annotated tag，发布 `v0.24.0-alpha.9` GitHub 预发布并把回验后的同一归档安装到现有本机 Web Profile。稳定 latest 不变；不重启、不迁移或改写用户历史、不修改宿主 SDK/vendor/provider/channel、不 npm publish。
+
+**以行动语义发布自动模型正文。** 此处取代 alpha.8 首次 timeout 即发及同文两次恢复确认：任何纯 `consumption-timeout` 不进入模型消息（冷、热、连续、换对象、压缩均同），只保留健康诊断和受权有界重试；同一文本恢复不重发，真实新增义务首个获证的准入即送达，独立可信的原生/业务通知渠道照旧，不把运输 ACK、无关配置修订或没有行动意义的变化当新事实。事件只使本自动快照失效，不能唤醒模型。沉默不证明旧事实仍当前。源证明、外部观察、撤权、取消、FIFO 与固定持久提交集合保持独立；不为省消息而放行未知。冷 baseline 只有已有新鲜权限、可验证作用域与真正有效原生表面证据时才去重；不通过旧正文推权限，不改写历史。
+
+**相邻正确性同一批关闭。** 文档中的 R1–R5、L1–L5、U1–U4 各有正常合法操作的反例及对照；不能以更安静的模型替代修复。U5 是定量负载基线而非独立缺陷，复跑并记录；不以此跳过现有核权。显式 read/write／Remote 继续严格核验，兼容既有存储与 wire，不把已发 CAS 或已接收原生效果伪称未发生。
+
 ## 模型消费：按来源变化刷新与超时振荡合并（2026-12-03）
 
 所有者要求在同一次交付中收齐：无变化过期导致的重建、纯运行状态未穿透外层缓存、热步骤的重复核权、无事实变化的 timeout／恢复振荡、及阶段与实际追加无法分辨。冻结 [消费规格](<CONSUMPTION.md#event-driven-model-consumption>) 和 [完整门禁](<IMPLEMENTATION_PLAN.md#event-driven-consumption-gates>)，先隔离开发及验证，再非强制推送主线、新 GitHub 预发布、下载回验并把同一包原位安装现有 Web Profile。范围为插件模型自动消费；不变更浏览器读、显式工具、Remote wire、持久格式、供应方缓存、vendor、channel 或 provider。不延长消费预算、不跳过撤权或持久排序、不推送空闲模型步骤、不重启服务或迁移／清理业务数据。

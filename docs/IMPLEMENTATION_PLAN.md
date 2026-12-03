@@ -4,6 +4,15 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="model-delivery-reliability-gates"></a>
+
+## 模型自动投递与跨模块可靠性（alpha.9 已批准）
+
+- [投诉核验、模型该何时收到消息、事件失效与性能门禁](MODEL_DELIVERY_AUDIT.md)：区分“没读到”和“有新义务”，含可直接重跑的旧版失败断言。
+- [其他已复现问题、优先级及实施分组](PLUGIN_RELIABILITY_AUDIT.md)：覆盖写入/回执、生命周期、客户端和 Remote，逐项保留正反对照。
+- 以审查编号 D1–D4、E1–E4、P1–P2、R1–R5、L1–L5、U1–U4 为发布阻断矩阵，逐项实际路径反例及保留行为正对照；U5 为定量非回归基线。自动投递分别验证真实原生追加、有效表面、原生消息保序，以及权限撤回/超时/断代；实际写入按是否已下发 CAS 区分取消门槛与真实回执。
+- 在隔离工树完成 RED/GREEN、独立 Standards／Spec、精确 DSH `0.2.3-alpha.3` 源码全量、严格 Host／Client 与生成物；唯一归档精确制品测试及 stable/beta 隔离 Headless。非强制原子推送主线和新标签、GitHub 预发布不替换稳定 latest、逐一回验五资产／同一包官方原位安装与已装测试。产品计划见 [已接受设计](DESIGN.md#model-delivery-reliability-alpha9)；旧 alpha.8 门禁仅供历史对照。
+
 <a id="event-driven-consumption-gates"></a>
 
 ## 模型消费事件刷新门禁（alpha.8）
