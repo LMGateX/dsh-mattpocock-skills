@@ -11,6 +11,52 @@ const value = result => {
   return result.value
 }
 
+const overviewCall = /mattpocock_record\((\{"request":\{"action":"read"\}\})\)/
+
+test('the owner prompt makes effective-policy recovery an overview read followed by authorized detail', async t => {
+  const f = await mountedFixture(t, { futureNativeActivityKnown: true })
+  await f.runtime.savePolicy(operator, policy(), 0, signal())
+  const messages = await f.runtime.preStep(caller('root'), signal(), [], 'policy-recovery')
+  const text = messages[0].content[0].text.split('Current runtime notices:')[0]
+  const call = text.match(overviewCall)
+  assert.ok(call, 'policy recovery starts with an executable request envelope without query')
+  assert.match(text, /returned policy\.detail\.locator as locator in mattpocock_record\(\{request:\{action:"detail",locator\}\}\)/)
+  assert.match(text, /policy\.detail is a response field, not a query kind/)
+  assert.doesNotMatch(text, /policy\.query:/, 'do not present an injected field as a tool action')
+  const overview = value(await f.execute('mattpocock_record', JSON.parse(call[1])))
+  assert.equal(overview.scope.kind, 'coordinator')
+  assert.ok(Object.keys(overview.policy.sources).length > 0)
+  const locator = overview.policy.detail.locator
+  const body = value(await f.execute('mattpocock_record', { request: { action: 'detail', locator } }))
+  assert.equal(body.done, true)
+  assert.deepEqual(JSON.parse(body.data).sources, overview.policy.sources)
+})
+
+test('the owner prompt separates the T/S overview from supported window detail pages', async t => {
+  const f = await mountedFixture(t, { futureNativeActivityKnown: true })
+  await f.runtime.savePolicy(operator, policy(), 0, signal())
+  await f.runtime.applyInstrument(caller('root'), 'root', { operationId: 'flow', expectedRevision: 0,
+    workflowId: 'flow', action: 'put-workflow', value: workflow }, signal())
+  await f.runtime.applyInstrument(caller('root'), 'root', { operationId: 'ticket', expectedRevision: 1,
+    workflowId: 'flow', localTicketId: 'A', action: 'put-ticket', value: ticket() }, signal())
+  await f.runtime.applyTicketWindow(caller('root'), 'root', { operationId: 'reserve', workflowId: 'flow', localTicketId: 'A', action: 'reserve' }, signal())
+  const messages = await f.runtime.preStep(caller('root'), signal(), [], 'window-recovery')
+  const text = messages[0].content[0].text.split('Current runtime notices:')[0]
+  const overviewArgs = text.match(overviewCall)?.[1]
+  assert.match(text, /Omit query for the T\/S summary in windows \(null if unavailable\)/)
+  const rows = text.match(/mattpocock_record\((\{"request":\{"action":"read","query":\{"kind":"window-ticket"\}\}\})\) or use kind "(window-execution)"/)
+  assert.ok(rows, 'window rows require a supported query.kind, not a window-summary kind')
+  const overview = value(await f.execute('mattpocock_record', JSON.parse(overviewArgs)))
+  assert.equal(overview.windows.T.used, 1)
+  assert.equal(overview.windows.S.countKnown, true)
+  const ticketArgs = JSON.parse(rows[1])
+  const tickets = value(await f.execute('mattpocock_record', ticketArgs))
+  assert.deepEqual(tickets.rows.map(row => [row.recordId, row.held]), [['["flow","A"]', true]])
+  const executions = value(await f.execute('mattpocock_record', { request: { action: 'read', query: { kind: rows[2] } } }))
+  assert.equal(executions.query.kind, 'window-execution')
+  assert.equal(executions.coverage, 'current')
+})
+
 // Agreed public seam: real Runtime injection -> mounted current-read tool under assigned ACL.
 // Synthetic records only; this does not grant history access or prove source-current business data.
 test('a worker ticket pointer and explicit current reads recover authorized workflows, counts, held windows and policy', async t => {
@@ -28,6 +74,8 @@ test('a worker ticket pointer and explicit current reads recover authorized work
   assert.equal(messages.length, 1)
   const text = messages[0].content[0].text
   assert.match(text, /^Assigned worker instrument state:/)
+  assert.doesNotMatch(text.slice(0, text.indexOf('\n')), /policy\.detail|policy\.query|T\/S summary|mattpocock_history/,
+    'the worker brief must not advertise owner-wide policy, window or history recovery')
   const current = JSON.parse(text.slice(text.indexOf('\n') + 1))
   assert.equal(current.windows, undefined, 'held windows are not in the automatic worker brief')
   assert.equal(current.records.summary, undefined, 'global counts are not in the automatic worker brief')
@@ -59,6 +107,10 @@ test('a worker ticket pointer and explicit current reads recover authorized work
   const policyBody = value(await f.execute(detail.tool, { request: { action: detail.action, locator: detail.locator } }, f.child))
   assert.equal(policyBody.done, true)
   assert.deepEqual(JSON.parse(policyBody.data).sources, overview.policy.sources)
+  const ownerOverview = value(await f.execute(pointer.tool, { request: { action: pointer.action } }))
+  const ownerDetail = ownerOverview.policy.detail
+  const crossCaller = await f.execute(ownerDetail.tool, { request: { action: ownerDetail.action, locator: ownerDetail.locator } }, f.child)
+  assert.equal(crossCaller.isError, true, 'a locator issued to the owner is not a worker access credential')
   await assert.rejects(f.runtime.historyAction(caller('child'), 'child', { action: 'query', query: { kind: 'ticket' } }, signal()), e => e.code === 'access-denied')
   const retained = { action: pointer.action, query: { ...pointer.query, target: { workflowId, localTicketId } } }
   await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: null, ticketIds: [] }, signal())
