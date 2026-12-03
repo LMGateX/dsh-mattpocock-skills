@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mountedFixture, caller, signal, actualAgent } from './fixtures/runtime-host.mjs'
+import { mountedFixture, caller, signal, actualAgent, deferred, policy } from './fixtures/runtime-host.mjs'
 
 const settle = async () => { for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve)) }
 const waitFor = async predicate => {
@@ -184,6 +184,80 @@ test('a rejected direct query preserves the running lower bound and never falls 
   assert.equal(walks, 0)
 })
 
+
+test('a temporary catalog rejection recovers on one backed-off demand without a catalog event', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  let calls = 0, walks = 0
+  const retry = deferred()
+  t.after(() => retry.resolve([direct('child')]))
+  const f = await mountedFixture(t, { enabledNativeCounter: true, configureBeforeMount: ({ ctx, child }) => {
+    child.status = 'running'
+    ctx.provide('subagents', {
+      async listChildren() {
+        if (++calls === 1) throw new Error('temporary catalog rejection')
+        return retry.promise
+      },
+      async listDescendants() { walks += 1; return [] },
+    })
+  } })
+  const read = () => f.mounted.ports.nativeSubagentActivity('root', signal())
+  await read(); await settle()
+  assert.equal((await read()).reason, 'native-subagent-listing-rejected')
+  assert.equal(calls, 1)
+  t.mock.timers.tick(120_000)
+  await settle()
+  assert.equal(calls, 1, 'elapsed time without demand does not retry')
+  const lowerBounds = await Promise.all(Array.from({ length: 10 }, read))
+  await settle()
+  assert(lowerBounds.every(row => !row.known && row.running === 1), 'demand never waits for a blocked retry')
+  assert.equal(calls, 2, 'overlapping demand schedules one retry')
+  retry.resolve([direct('child')])
+  await waitFor(async () => (await read()).known)
+  const snapshot = await f.runtime.readSession(caller('root'), 'root', signal())
+  assert.equal(snapshot.windows.S.countKnown, true)
+  assert.equal(snapshot.windows.S.used, 1)
+  t.mock.timers.tick(120_000)
+  await read(); await settle()
+  assert.equal(calls, 2, 'healthy warm reads never repeat the native query')
+  assert.equal(walks, 0)
+  assert.deepEqual(snapshot.nativeStops, [])
+})
+
+test('an in-flight demand retry rejects old rows and loses admission on disable', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const first = deferred(), next = deferred(), reenabled = deferred()
+  let calls = 0, retrySignal
+  t.after(() => { first.resolve([]); next.resolve([]); reenabled.resolve([]) })
+  const f = await mountedFixture(t, { enabledNativeCounter: true, configureBeforeMount: ({ ctx, child }) => {
+    child.status = 'running'
+    ctx.provide('subagents', { listChildren(_owner, control) {
+      if (++calls === 1) return first.promise
+      if (calls === 2) { retrySignal = control; return next.promise }
+      return reenabled.promise
+    } })
+  } })
+  const read = () => f.mounted.ports.nativeSubagentActivity('root', signal())
+  await read()
+  await waitFor(async () => (await read()).reason === 'native-subagent-listing-timeout')
+  t.mock.timers.tick(31_000)
+  await read(); await settle()
+  assert.equal(calls, 2)
+  first.resolve([direct('child'), direct('not-current', 'external')]); await settle()
+  const pending = await read()
+  assert.equal(pending.known, false, 'an older result cannot win while the newer query is pending')
+  assert.equal(pending.total, 1)
+  const enabled = policy()
+  await f.saveEnabledFixturePolicy({ ...enabled, extensionEnabled: false }, 1)
+  assert.equal(retrySignal.aborted, true)
+  next.resolve([direct('child'), direct('not-admitted', 'external')]); await settle()
+  assert.equal((await read()).reason, 'native-subagent-collaboration-unavailable')
+  await f.saveEnabledFixturePolicy(enabled, 2)
+  await read(); await settle()
+  assert.equal(calls, 3)
+  reenabled.resolve([direct('child')])
+  await waitFor(async () => (await read()).known)
+  assert.equal((await read()).total, 1, 'neither revoked nor superseded rows survive into the new admission')
+})
 
 test('a timed-out direct query stays off the read path and its late public rows restore coverage', async t => {
   let finish, querySignal, calls = 0, walks = 0

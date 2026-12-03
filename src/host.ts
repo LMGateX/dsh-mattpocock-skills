@@ -254,9 +254,13 @@ async function withinDeadline<T>(task: Promise<T>, deadline: AbortSignal): Promi
 }
 /** A read path waits at most this long for the native catalog before stating a lower bound. */
 const NATIVE_CATALOG_BUDGET_MS = 1_500
-/** After a timeout, wait this long before paying for another catalog projection build. */
+/** Following an inconclusive transient query, demand may retry after this backoff. */
 const NATIVE_CATALOG_RETRY_MS = 30_000
 const NATIVE_POLICY_UNAVAILABLE = 'native-subagent-collaboration-unavailable'
+const RETRYABLE_NATIVE_CATALOG_REASONS = new Set([
+  'native-subagent-listing-rejected', 'native-subagent-listing-timeout',
+  'native-subagent-service-unavailable', 'native-subagent-diagnostic-unavailable',
+])
 interface NativeObservationPermit {
   readonly workspaceId: string
   readonly rebased: boolean
@@ -414,7 +418,7 @@ class NativeRunningCounter {
   readonly #idOwners = new Map<string, Set<string>>()
   readonly #tails = new Map<string, Promise<unknown>>()
   readonly #revisions = new Map<string, number>()
-  readonly #walkStates = new Map<string, { running: boolean; dirty: boolean; notBefore: number }>()
+  readonly #walkStates = new Map<string, { running: boolean; dirty: boolean; notBefore: number; retryAfter: number }>()
   readonly #reconcileDue = new Map<string, Set<string>>()
   readonly #walkTokens = new Map<string, number>()
   readonly #appliedWalks = new Map<string, number>()
@@ -593,10 +597,10 @@ class NativeRunningCounter {
       if (state.dirty) { state.dirty = false; this.#afterWalk(owner, () => this.#reconcile(owner)) }
     }).catch(() => undefined)
   }
-  #walkState(owner: string): { running: boolean; dirty: boolean; notBefore: number } {
+  #walkState(owner: string): { running: boolean; dirty: boolean; notBefore: number; retryAfter: number } {
     let state = this.#walkStates.get(owner)
     if (state === undefined) {
-      state = { running: false, dirty: false, notBefore: 0 }
+      state = { running: false, dirty: false, notBefore: 0, retryAfter: 0 }
       this.#walkStates.set(owner, state)
     }
     return state
@@ -632,49 +636,62 @@ class NativeRunningCounter {
     // it finish once lets the host cache the projection and a late result restore membership.
     const token = (this.#walkTokens.get(owner) ?? 0) + 1
     this.#walkTokens.set(owner, token)
+    const liveOwner = this.#liveAgent(owner), ownerRef = liveOwner === undefined ? null : new WeakRef(liveOwner)
+    const provider = this.#identity(list)
+    const currentWalk = () => {
+      const service = this.#lister()
+      const expected = ownerRef?.deref()
+      return this.#active(owner) === permit && this.#walkTokens.get(owner) === token
+        && this.#liveAgent(owner) === expected && (ownerRef === null || expected !== undefined)
+        && service !== undefined && this.#identity(service) === provider
+    }
     // Exactly one direct-children read. The full-subtree walk this replaces reads every
     // descendant's own session log, which is unbounded work on a read path (measured on a live
     // profile: 2048 descendant logs, 2.1 GB, a baseline walk that never finished); the resident
     // subtree comes from live creator links plus exact runtime-root membership, without cold IO.
-    const listing: Promise<readonly NativeSubagentRow[]> = typeof list.listChildren === 'function'
+    const listing: Promise<readonly NativeSubagentRow[]> = (async () => typeof list.listChildren === 'function'
       ? list.listChildren(SessionId(owner), control).then(nativeDirectRows)
       : list.rootOf !== undefined && this.#directChildren !== undefined
         ? this.#directChildren(SessionId(owner), control).then(nativeDirectRows)
-        : list.listDescendants!(SessionId(owner), control)
+        : list.listDescendants!(SessionId(owner), control))()
     listing.catch(() => undefined)
     let rows: readonly NativeSubagentRow[]
     try {
       rows = await withinDeadline(listing, AbortSignal.any([deadline, control]))
     } catch {
-      if (this.#active(owner) !== permit) return
+      if (!currentWalk()) return
       const reason = deadline.aborted ? 'native-subagent-listing-timeout' : 'native-subagent-listing-rejected'
       if (current !== undefined) { current.known = false; current.reason = reason }
       else this.#members.set(owner, { ids: new Set(), known: false, reason, total: 0 })
+      const state = this.#walkState(owner)
+      state.retryAfter = Date.now() + NATIVE_CATALOG_RETRY_MS
       if (deadline.aborted) {
         // Keep the stated lower bound, but let the in-flight build complete. A late result is
-        // applied only when no newer walk has already published membership.
-        this.#walkState(owner).notBefore = Date.now() + NATIVE_CATALOG_RETRY_MS
+        // applied only while this is still the newest attempt for the same owner and provider.
+        state.notBefore = state.retryAfter
         void listing.then(
-          async lateRows => { if (await this.#verify(owner, permit) && this.#applyWalk(owner, permit, token, lateRows)) this.#reconcile(owner) },
+          async lateRows => { if (currentWalk() && await this.#verify(owner, permit) && currentWalk() && this.#applyWalk(owner, permit, token, lateRows)) this.#reconcile(owner) },
           () => undefined).catch(() => undefined)
       }
       return
     }
-    if (await this.#verify(owner, permit)) this.#applyWalk(owner, permit, token, rows)
+    if (currentWalk() && await this.#verify(owner, permit) && currentWalk()) this.#applyWalk(owner, permit, token, rows)
   }
-  /** Publish only into this admission, unless a newer walk already published membership. */
+  /** Publish only into the current admission and attempt. */
   #applyWalk(owner: string, permit: NativeObservationPermit, token: number, rows: readonly NativeSubagentRow[]): boolean {
-    if (this.#active(owner) !== permit || token <= (this.#appliedWalks.get(owner) ?? 0)) return false
+    if (this.#active(owner) !== permit || token !== this.#walkTokens.get(owner) || token <= (this.#appliedWalks.get(owner) ?? 0)) return false
     this.#appliedWalks.set(owner, token)
-    this.#walkState(owner).notBefore = 0
+    const state = this.#walkState(owner)
+    state.notBefore = 0
     const current = this.#members.get(owner)
     const children = rows.filter(row => row.kind === 'child')
     const diagnostic = rows.find(row => row.kind !== 'child')
     const ids = new Set<string>(current?.ids ?? [])
     for (const row of children) ids.add(String(row.id))
     for (const member of this.#liveSubtree(owner, ids)) ids.add(member)
-    this.#members.set(owner, { ids, total: Math.max(ids.size, children.length), known: diagnostic === undefined,
-      reason: diagnostic === undefined ? null : 'native-subagent-diagnostic-' + (diagnostic.reason ?? 'unknown') })
+    const reason = diagnostic === undefined ? null : 'native-subagent-diagnostic-' + (diagnostic.reason ?? 'unknown')
+    state.retryAfter = reason !== null && RETRYABLE_NATIVE_CATALOG_REASONS.has(reason) ? Date.now() + NATIVE_CATALOG_RETRY_MS : 0
+    this.#members.set(owner, { ids, total: Math.max(ids.size, children.length), known: diagnostic === undefined, reason })
     for (const childId of ids) this.#rememberOwner(owner, childId)
     this.#bump(owner)
     return true
@@ -1126,6 +1143,11 @@ class NativeRunningCounter {
     if (unknown.length > 0) {
       for (const candidate of unknown) ledger.unresolved.add(candidate)
       this.#afterWalk(owner, () => this.#reconcile(owner))
+    } else if (!membership.known && membership.reason !== null && RETRYABLE_NATIVE_CATALOG_REASONS.has(membership.reason)) {
+      // A read can request one background retry, never queue a second walk behind it.
+      // Healthy reads do not reach this branch; merely passing time does nothing.
+      const state = this.#walkState(owner)
+      if (!state.running && Date.now() >= state.retryAfter) this.#afterWalk(owner, () => this.#reconcile(owner))
     }
     const counted = this.#running(owner, live, membership)
     const running = counted.size, total = Math.max(membership.total, running)
