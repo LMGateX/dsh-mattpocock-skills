@@ -1,5 +1,11 @@
 # Migrating an existing repository across Skills v1.3
 
+## Plugin 0.24.0-alpha.9 model delivery and reliability
+
+- No migration, backfill of old receipts, bulk history rewrite, or startup schema rewrite is required. Existing retained data is read by the upgraded bundle. Model tool names and envelopes, explicit current authorization, and native history remain independent of the automatic message filter.
+- **A downgrade to alpha.8 is not necessarily package-only after new writes.** An opt-in managed execution may have a durable lease before any task was assigned. The old decoder expects a task row for every lease. An explicit source-history cleanup may also write optional per-batch suppression evidence and a more precise cleanup receipt that older strict decoders do not know. Only these actual operations create their new durable evidence; merely starting the upgraded bundle does not convert old documents. Do not invent grants, strip receipt evidence, edit session logs or overwrite current data to downgrade. Use a compatible build or a separately approved verified restore.
+- [Accepted design and scope](docs/DESIGN.md#model-delivery-reliability-alpha9) and [release gates](docs/IMPLEMENTATION_PLAN.md#model-delivery-reliability-gates).
+
 ## Plugin 0.23.0 compact model context (no existing local installation)
 
 - Separates concise tool calling contracts, current action summaries and explicit authorized detail/audit reads. Tool descriptions and owned injection text change; model tool envelopes remain schemaVersion 2 / representationVersion 2 with the same budgets, exact values, previews, cursors, locators and authorization.
