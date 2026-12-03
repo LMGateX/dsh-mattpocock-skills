@@ -20,7 +20,7 @@ test('the owner prompt makes effective-policy recovery an overview read followed
   const text = messages[0].content[0].text.split('Current runtime notices:')[0]
   const call = text.match(overviewCall)
   assert.ok(call, 'policy recovery starts with an executable request envelope without query')
-  assert.match(text, /returned policy\.detail\.locator as locator in mattpocock_record\(\{request:\{action:"detail",locator\}\}\)/)
+  assert.match(text, /returned policy\.detail\.locator, if present, in mattpocock_record\(\{request:\{action:"detail",locator\}\}\)/)
   assert.match(text, /policy\.detail is a response field, not a query kind/)
   assert.doesNotMatch(text, /policy\.query:/, 'do not present an injected field as a tool action')
   const overview = value(await f.execute('mattpocock_record', JSON.parse(call[1])))
@@ -43,16 +43,17 @@ test('the owner prompt separates the T/S overview from supported window detail p
   const messages = await f.runtime.preStep(caller('root'), signal(), [], 'window-recovery')
   const text = messages[0].content[0].text.split('Current runtime notices:')[0]
   const overviewArgs = text.match(overviewCall)?.[1]
-  assert.match(text, /Omit query for the T\/S summary in windows \(null if unavailable\)/)
-  const rows = text.match(/mattpocock_record\((\{"request":\{"action":"read","query":\{"kind":"window-ticket"\}\}\})\) or use kind "(window-execution)"/)
+  assert.match(text, /\(no query\): windows gives the T\/S summary \(null if unavailable\)/)
+  const rows = text.match(/set request\.query\.kind to "(window-ticket)" or "(window-execution)"/)
   assert.ok(rows, 'window rows require a supported query.kind, not a window-summary kind')
-  const overview = value(await f.execute('mattpocock_record', JSON.parse(overviewArgs)))
+  const args = JSON.parse(overviewArgs)
+  const overview = value(await f.execute('mattpocock_record', args))
   assert.equal(overview.windows.T.used, 1)
   assert.equal(overview.windows.S.countKnown, true)
-  const ticketArgs = JSON.parse(rows[1])
-  const tickets = value(await f.execute('mattpocock_record', ticketArgs))
+  const rowArgs = kind => ({ request: { ...args.request, query: { kind } } })
+  const tickets = value(await f.execute('mattpocock_record', rowArgs(rows[1])))
   assert.deepEqual(tickets.rows.map(row => [row.recordId, row.held]), [['["flow","A"]', true]])
-  const executions = value(await f.execute('mattpocock_record', { request: { action: 'read', query: { kind: rows[2] } } }))
+  const executions = value(await f.execute('mattpocock_record', rowArgs(rows[2])))
   assert.equal(executions.query.kind, 'window-execution')
   assert.equal(executions.coverage, 'current')
 })
@@ -116,6 +117,40 @@ test('a worker ticket pointer and explicit current reads recover authorized work
   await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId: null, ticketIds: [] }, signal())
   assert.equal(value(await f.execute(pointer.tool, { request: retained }, f.child)).rows.length, 0,
     'navigation never retains revoked authorization')
+})
+
+test('a worker can recover long omitted assignment handles without receiving unassigned scope', async t => {
+  const f = await mountedFixture(t, { futureNativeActivityKnown: true })
+  await f.runtime.savePolicy(operator, policy(), 0, signal())
+  const workflowId = '合成长工作流'.repeat(32)
+  const localTicketId = 'assigned-ticket-'.repeat(12)
+  await f.runtime.applyInstrument(caller('root'), 'root', { operationId: 'long-flow', expectedRevision: 0,
+    workflowId, action: 'put-workflow', value: workflow }, signal())
+  for (const [index, id] of [localTicketId, 'unassigned-ticket'].entries()) {
+    await f.runtime.applyInstrument(caller('root'), 'root', { operationId: 'ticket-' + index, expectedRevision: index + 1,
+      workflowId, localTicketId: id, action: 'put-ticket', value: ticket() }, signal())
+  }
+  await f.runtime.assign(caller('root'), { sessionId: 'child', workflowId, ticketIds: [localTicketId] }, signal())
+  const messages = await f.runtime.preStep(caller('child'), signal(), [], 'omitted-assignment')
+  assert.equal(messages.length, 1)
+  const text = messages[0].content[0].text
+  const endOfGuidance = text.indexOf('\n')
+  const current = JSON.parse(text.slice(endOfGuidance + 1))
+  assert.equal(current.assignment.workflowIdOmitted, true)
+  assert.equal(current.assignment.omitted, 1)
+  assert.ok(Buffer.byteLength(text) <= 4096)
+  assert.doesNotMatch(text, /unassigned-ticket|mattpocock_history/)
+  const guidance = text.slice(0, endOfGuidance)
+  const call = guidance.match(overviewCall)
+  assert.ok(call, 'omitted assignment recovery uses a valid read without query')
+  assert.match(guidance, /scopeDetail\.locator.*mattpocock_record\(\{request:\{action:"detail",locator\}\}\)/)
+  const overview = value(await f.execute('mattpocock_record', JSON.parse(call[1]), f.child))
+  assert.equal(overview.scope.kind, 'assigned')
+  assert.equal(overview.scope.workflowId, workflowId)
+  assert.equal(overview.scope.ticketCount, 1)
+  const exact = await content(f, overview.scopeDetail, f.child)
+  assert.equal(exact.workflowId, workflowId)
+  assert.deepEqual(exact.ticketIds, [localTicketId])
 })
 
 async function content(f, detail, agent = f.root) {

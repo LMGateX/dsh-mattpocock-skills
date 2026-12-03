@@ -141,6 +141,21 @@ test('truncated window reasons point to an authorized overview, not a window row
   assert.notEqual((await feed.readForConsumption(identity)).text, null, 'otherwise identical previews must still detect changed reason tails')
 })
 
+test('clipped record and window scopes point to the overview scope and optional assignment detail', async () => {
+  const snapshot = fixture(true)
+  const scope = { kind: 'assigned', workflowId: 'synthetic-scope', ticketIds: Array.from({ length: 16 }, (_, i) => 'ticket-' + i) }
+  snapshot.records.scope = snapshot.windows.scope = scope
+  const { text } = await feedFor(snapshot).readForConsumption(identity)
+  const { records, windows } = parse(text)
+  for (const clipped of [records.scope, windows.scope]) {
+    assert.equal(clipped.ticketIds.total, 16)
+    assert.equal(clipped.ticketIds.more, true)
+    assert.deepEqual(clipped.ticketIds.query, { tool: 'mattpocock_record', action: 'read' })
+  }
+  assert.match(text, /top-level scope applies to records and windows/i)
+  assert.match(text, /assigned scope.*scopeDetail\.locator/i)
+})
+
 const decision = (id, over = {}) => ({ workflowId: 'F', decisionId: id, revision: 3,
   value: { question: 'Qualified input?', status: 'partial', pending: true, awaitingImplementation: true,
     result: { answer: '只授权fixture', source: { kind: 'native', messageId: 'user-message' }, included: ['isolated'], excluded: ['install', 'restart'] }, ...over },
