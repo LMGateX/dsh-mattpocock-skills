@@ -103,12 +103,13 @@ test('mounted pre-step abort frees the FIFO while an open worktree registry quer
   const entered = deferred(), release = deferred(), physicalRead = deferred()
   const rawRead = registry.read.bind(registry)
   const reason = new Error('fixture private exact caller abort'), lateError = new Error('fixture private late read failure')
-  let reads = 0
+  let reads = 0, physicalSettled = false
   registry.read = async () => {
     // The compact current projection reads first; only the subsequent capture query waits.
     if (++reads !== 2) return rawRead()
     entered.resolve()
     await release.promise
+    physicalSettled = true
     physicalRead.resolve()
     throw lateError
   }
@@ -122,13 +123,16 @@ test('mounted pre-step abort frees the FIFO while an open worktree registry quer
     control.abort(reason)
     writing = f.runtime.applyInstrument(other, 'other', ticketWrite('other', otherWorkflow.snapshot.businessRevision, 'MOUNTED-OTHER'), signal())
     await rejected
+    // Prove FIFO progress before starting admission. A step racing this writer may
+    // render a body but legitimately drop it if its source changes before publication.
+    assert.equal((await writing).snapshot.tickets[0].localTicketId, 'MOUNTED-OTHER', 'the independent write settles before releasing the abandoned read')
     consuming = propose(f, otherAgent, signal(), [native], 2)
     const current = await consuming
     assert.equal(current.kind, 'enter')
     assert.equal(current.messages[0], native)
     assert.match(text(current.messages.slice(1)), /Current runtime facts/, 'another admitted session is current before the late read settles')
-    assert.match(text(current.messages.slice(1)), /MOUNTED-OTHER/, 'the queued writer is visible in the same budgeted consumption')
-    assert.equal((await writing).snapshot.tickets[0].localTicketId, 'MOUNTED-OTHER')
+    assert.match(text(current.messages.slice(1)), /MOUNTED-OTHER/, 'the verified step sees the settled independent write')
+    assert.equal(physicalSettled, false, 'the abandoned physical read remains in flight through publication')
     assert.equal(reads, 2)
   } finally {
     release.resolve()
