@@ -392,6 +392,7 @@ export class SummaryScheduler {
   private timer: ReturnType<typeof setTimeout> | undefined
   private closed = false
   private hidden = documentHidden()
+  private foregroundSeats = 0
   private backgroundTurnOwed = false
   private readonly onVisibility = (): void => {
     const hidden = documentHidden()
@@ -433,13 +434,17 @@ export class SummaryScheduler {
   retain(sessionId: string, priority: SummaryPriority = 'background'): () => void {
     if (this.closed) throw new Error('Summary scheduler has been disposed')
     const entry = this.entry(sessionId)
-    if (priority === 'foreground') entry.foregroundHolds++
+    if (priority === 'foreground') { entry.foregroundHolds++; this.foregroundSeats++ }
     if (entry.holds++ === 0) { entry.lifetime++; entry.generation++; entry.due = Date.now(); this.publish(entry, SUMMARY_UNKNOWN); this.arm() }
     let released = false
     return () => {
       if (released || this.closed) return
       released = true
-      if (priority === 'foreground') entry.foregroundHolds--
+      if (priority === 'foreground') {
+        entry.foregroundHolds--
+        // Fairness applies to continuous contention, not a later input seat.
+        if (--this.foregroundSeats === 0) this.backgroundTurnOwed = false
+      }
       if (--entry.holds === 0) {
         entry.generation++; entry.state = SUMMARY_UNKNOWN; this.clearConfirmation(entry); entry.failures = 0; entry.idleSince = Date.now()
         // End the logical attachment, not the physical transport. The next holder

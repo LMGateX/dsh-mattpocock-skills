@@ -539,6 +539,33 @@ test('a newly foreground due Session takes the next free slot and yields the nex
   assert.equal(h.timers.size, 1)
 })
 
+for (const overlap of [false, true]) test('foreground handoff ' + (overlap ? 'keeps the list turn while a foreground seat remains' : 'does not inherit a list turn after the last foreground seat releases'), async t => {
+  const h = harness(), requests = []; let parked = false
+  const reply = request => ok({ rows: request.sessions.map(row => current(row.sessionId)) })
+  const scheduler = h.scheduler((request, signal) => {
+    const call = { request, signal }; requests.push(call)
+    return parked ? new Promise(resolve => { call.resolve = resolve }) : reply(request)
+  })
+  t.after(() => scheduler.dispose())
+  for (let i = 0; i < 65; i++) t.after(scheduler.observe('s' + i).retain())
+  await h.tick(); assert.equal(requests.length, 3)
+  parked = true; await h.tick(5000); assert.equal(requests.length, 5)
+  const releaseFirst = scheduler.observe('activeA').retain('foreground'); t.after(releaseFirst)
+  scheduler.refresh('s0'); await h.tick(); assert.equal(requests.length, 5)
+  requests[3].resolve(reply(requests[3].request)); await settle(); await h.tick()
+  assert.equal(requests.length, 6)
+  assert.deepEqual(Array.from(requests[5].request.sessions, row => row.sessionId), ['activeA'])
+  const next = scheduler.observe('s64')
+  if (overlap) t.after(next.retain('foreground'))
+  releaseFirst()
+  if (!overlap) t.after(next.retain('foreground'))
+  await h.tick(); assert.equal(requests.length, 6, 'aborting the first input does not free its physical slot')
+  assert.equal(requests[5].signal.aborted, true)
+  requests[5].resolve(reply(requests[5].request)); await settle(); await h.tick()
+  assert.equal(requests.length, 7)
+  assert.deepEqual(Array.from(requests[6].request.sessions, row => row.sessionId), overlap ? ['s0'] : ['s64'])
+})
+
 test('hiding groups input with list polls; returning visible restores priority until the last input seat releases', async t => {
   const h = harness(), requests = []
   const scheduler = h.scheduler(request => { requests.push(request); return ok({ rows: request.sessions.map(row => current(row.sessionId)) }) })
