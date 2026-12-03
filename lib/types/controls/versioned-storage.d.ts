@@ -35,6 +35,11 @@ export declare class MemoryVersionedStorage<T extends VersionedDocument> impleme
     read(): Promise<T | undefined>;
     compareAndSwap(expectedRevision: number, next: T): Promise<boolean>;
 }
+/** Internal, synchronous lookup on an already-open, plugin-owned table. Undefined
+ * means no proof capability; null means currently unprovable/unsafe. Never opens
+ * a source, awaits a write, parses a body, or clears either storage failure latch. */
+export declare function versionedTableProof(table: Pick<VersionedTable<VersionedDocument>, 'get'>, key: string, healthOnly?: boolean): number | null | undefined;
+export declare function versionedStorageProof(storage: object | undefined, healthOnly?: boolean): number | null | undefined;
 /** Same handle/key/parser returns the same adapter. The table-wide chain also
  * serializes first-row put, while existing-row CAS runs INSIDE host update.
  * A fresh wrapper around an uncertain handle does not clear its failure latch.

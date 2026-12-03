@@ -7,7 +7,7 @@ import type { ToolExecution, ToolExecutionResult, ToolRunContext, ToolGuard } fr
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry';
 import type { ControlsStorage } from './controls/storage.js';
-import type { ControlsAuthority, TrustedSession } from './controls/index.js';
+import type { ControlsAuthority, SessionControlsView, TrustedSession } from './controls/index.js';
 import type { InstrumentStorage } from './controls/instrument-storage.js';
 import type { InstrumentCommand } from './controls/instrument-state.js';
 import type { EffectivePolicy, PolicyIntent, PolicySnapshot } from './controls/policy.js';
@@ -258,9 +258,14 @@ export interface HostPorts {
     captureWindowStorage?(): CaptureSource<WindowStorage>;
     /** @internal History catch-up only. A pending/failed open is not a pure read. */
     captureResourceStorage?(): CaptureSource<ResourceStorage>;
+    /** @internal Previously opened, synchronous source-health and row-identity proof. */
+    consumptionStorageProof?(instanceId: string, coordinator: boolean): readonly (number | null | undefined)[];
     readonly authority: ControlsAuthority;
     /** Resolve the trusted root policy without opening or creating an instrument instance. */
     readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>;
+    /** @internal Automatic pre-step only: a fresh proof for an exact registered live owner.
+     * Undefined means the original authority path is required; null means no current proof. */
+    readPreparedOwnerCut?(agent: Agent, signal: AbortSignal): Promise<SessionControlsView | null | undefined>;
     readonly operatorPrincipal: string;
     readonly capabilities: HostCapabilities;
     readonly resourceLifecycle: ResourceLifecycle;
@@ -272,6 +277,7 @@ export interface HostPorts {
     snapshotVisible?(caller: HostCaller, actualAgent: Agent, message: UserMessage): boolean;
     /** Process-local mechanical measurements; no sessions, paths or payloads. */
     reportConsumptionTiming?(sample: ConsumptionTiming): void;
+    reportConsumptionActivity?(activity: 'projectionBuilds' | 'candidates'): void;
     notifyOwner(input: OwnerNotificationInput, signal: AbortSignal): Promise<OwnerNotificationResult>;
     /** Technical scope preflight before runtime records intent; creates no native child or durable facts. */
     authorizeInitialChildCwd?(exec: ToolRunContext, cwd: string): Promise<void>;

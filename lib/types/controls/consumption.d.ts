@@ -84,6 +84,7 @@ export interface ConsumptionProgramPort {
 /** Mechanical phase markers for the program-owned read, not model input. */
 export interface ConsumptionReadTiming {
     enterQueue(): void;
+    requeue(): void;
     finishProjection(): void;
 }
 export type ConsumptionTiming = {
@@ -104,7 +105,7 @@ export type ConsumptionTiming = {
     readonly budgetTimerLatenessMs: number | null;
 };
 export interface ConsumptionOptions {
-    readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal, timing: ConsumptionReadTiming) => Promise<ConsumptionSnapshot>;
+    readonly readSnapshot: (identity: ConsumptionIdentity, signal: AbortSignal, timing: ConsumptionReadTiming, forceProjection: boolean) => Promise<ConsumptionSnapshot>;
     readonly onTiming?: (sample: ConsumptionTiming) => void;
     readonly timeoutMs?: number;
     readonly maxPendingCommits?: number;
@@ -127,9 +128,10 @@ export declare class InstrumentConsumption {
         readonly text: string;
         readonly fresh: boolean;
         readonly failed: boolean;
+        readonly reason?: string;
     } | null;
     /** A stale notice for this exact identity, or null when no snapshot was captured. */
     degraded(identity: ConsumptionIdentity, reason: string): string | null;
     cachedText(identity: ConsumptionIdentity): string | null;
-    readForConsumption(input: ConsumptionIdentity, signal?: AbortSignal): Promise<ConsumptionResult>;
+    readForConsumption(input: ConsumptionIdentity, signal?: AbortSignal, forceProjection?: boolean): Promise<ConsumptionResult>;
 }
