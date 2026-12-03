@@ -2,6 +2,10 @@
 
 > **模型工具输出（0.10.0 起）：** [插件模型工具输出减负](<docs/BOUNDED_TOOL_OUTPUTS.md>) 已实施：默认 schema-2 有界当前视图/小回执、按授权版本分段取正文，覆盖插件各工具的同类大返回。它不要求 DSH 补丁、改宿主配置或清理旧 spill；历史 snapshot 返回不作为当前调用格式。
 
+## 0.24.0-alpha.11：工具调用排错与续读
+
+PTC 模式请在 `run_code` 里调用 `tools.mattpocock_record({request:{action:"read"}})`。窗口汇总在返回的 `windows`，`window-ticket`／`window-execution` 是合法明细查询。`policy.detail` 是该概览的响应字段，不是查询类别；只传同一调用者收到的 `policy.detail.locator`，用 `tools.mattpocock_record({request:{action:"detail",locator}})` 续读。分页 `revisions` 若所需领域为 `null`，先读概览或该领域，不用其他水位替代；外层超时取消写入后先核实当前状态，不盲目重试。见[工具诊断契约](<docs/MODEL_TOOL_DIAGNOSTICS.md>)。
+
 ## 0.24.0-alpha.8：模型摘要何时刷新
 
 合格的模型步骤重新核权；健康且相关来源版本不变时复用事实，相关持久提交及原生状态变化在下一准入可见，不主动唤醒模型。需要核验的无版本来源（如保留资源的 Git 物理状态）仍按有界期限观察。自动读超时只记诊断，不向模型打断式追加；相同语义的恢复、运输 ACK 和无关修订也不补发。需要当前授权事实时仍可显式读取，旧快照不是当前容量、完成或释放证明。日志独立计读取、构造、超时、候选和实际原生追加；不计旧历史重放，不记录正文。见[当前投递与失败合同](<docs/CONSUMPTION.md#actionable-model-delivery>)。
