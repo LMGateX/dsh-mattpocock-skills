@@ -4,7 +4,7 @@ import type { InstrumentAuthority, InstrumentScope } from './instruments.js'
 import { parseAuthor } from './instrument-state.js'
 import type { InstrumentInstance } from './state.js'
 import { array, boolean, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
-import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage } from './versioned-storage.js'
+import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage, registerVersionedTable } from './versioned-storage.js'
 import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 /** Actual host execution observation coverage; never an advisory reservation gate. */
@@ -733,6 +733,7 @@ const domainAdapters = new WeakMap<object, WindowStorage>()
 export function createDomainWindowStorage(table: VersionedTable<WindowDocument>): WindowStorage {
   const prior = domainAdapters.get(table)
   if (prior) return prior
+  registerVersionedTable(table)
   const rows = new Map<string, VersionedStorage<WindowDocument>>()
   const row = (instanceId: string): VersionedStorage<WindowDocument> => {
     id(instanceId, 'instrumentInstanceId')

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, normalize } from 'node:path'
 import { array, boolean, freeze, id, increment, memoized, record, revision } from './validation.js'
-import { createDomainVersionedStorage, MemoryVersionedStorage } from './versioned-storage.js'
+import { createDomainVersionedStorage, immutableDocumentParser, MemoryVersionedStorage, versionedTableProof } from './versioned-storage.js'
 import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 export type ResourceErrorCode = 'access-denied' | 'resource-busy' | 'identity-conflict' | 'unsupported' | 'quarantined' | 'invalid-state' | 'concurrent-update'
@@ -158,7 +158,7 @@ function parseLease(value: unknown): ResourceLease {
   if (!resourceIds.length || new Set(resourceIds).size !== resourceIds.length) fail('invalid-state', 'lease needs a unique nonempty resource set')
   return { leaseId: id(r.leaseId, 'leaseId'), instrumentInstanceId: id(r.instrumentInstanceId, 'instrumentInstanceId'), kind: r.kind, resourceIds }
 }
-export function parseResourceDocument(value: unknown): ResourceDocument {
+export const parseResourceDocument = immutableDocumentParser((value): ResourceDocument => {
   const r = record(value, 'resource document', ['schemaVersion', 'revision', 'resources', 'leases'])
   if (r.schemaVersion !== 1) fail('invalid-state', 'unsupported resource schema version')
   const resources = array(r.resources, 'resources').map(value => {
@@ -182,12 +182,55 @@ export function parseResourceDocument(value: unknown): ResourceDocument {
   }
   for (let i = 0; i < leases.length; i++) for (const other of leases.slice(i + 1)) if (leasesConflict(resources, leases[i]!, other)) fail('invalid-state', 'persisted writer/integration collision')
   return freeze({ schemaVersion: 1, revision: revision(r.revision, 'revision'), resources, leases })
-}
+})
 export class MemoryResourceStorage extends MemoryVersionedStorage<ResourceDocument> {
   constructor(seed?: unknown) { super(parseResourceDocument, seed) }
 }
+/** @internal Retired borrowed claims still appear in the automatic model view. */
+export function resourceContributesToConsumption(row: ResourceRecord): boolean {
+  return row.status !== 'retired' || row.identity.ownership !== 'owned'
+}
+const resourceScope = (workspace: string, instance: string): string => JSON.stringify([workspace, instance])
+const consumptionProofs = new WeakMap<ResourceStorage, (scope: string) => number | null | undefined>()
+
+/** @internal Prove the owner rows needed by automatic consumption, not Remote retirement eligibility. */
+export function resourceConsumptionProof(storage: ResourceStorage | undefined, workspace: string, instance: string): number | null | undefined {
+  return storage === undefined ? undefined : consumptionProofs.get(storage)?.(resourceScope(workspace, instance))
+}
+
 export function createDomainResourceStorage(table: VersionedTable<ResourceDocument>): ResourceStorage {
-  return createDomainVersionedStorage(table, 'resources', parseResourceDocument)
+  const storage = createDomainVersionedStorage(table, 'resources', parseResourceDocument)
+  if (consumptionProofs.has(storage)) return storage
+  let head: number | undefined, serial = 0
+  let owners = new Map<string, { readonly signature: string; readonly proof: number }>()
+  consumptionProofs.set(storage, scope => {
+    // No owner optimization may ignore an in-flight or uncertain shared physical row.
+    const current = versionedTableProof(table, 'resources')
+    if (typeof current !== 'number') return current
+    if (head !== current) {
+      try {
+        const rows = current === 0 ? [] : parseResourceDocument(table.get('resources')).resources
+        const byOwner = new Map<string, ResourceRecord[]>()
+        for (const row of rows) {
+          if (!resourceContributesToConsumption(row)) continue
+          const key = resourceScope(row.controlWorkspaceId, row.ownerInstanceId)
+          const owned = byOwner.get(key) ?? []
+          owned.push(row); byOwner.set(key, owned)
+        }
+        // The model uses these rows and their physical observations, not alias-/lease-dependent
+        // actualCanRetire decisions. Full reads still derive those decisions from the whole row.
+        const next = new Map<string, { readonly signature: string; readonly proof: number }>()
+        for (const [key, values] of byOwner) {
+          const signature = JSON.stringify(values)
+          const prior = owners.get(key)
+          next.set(key, prior?.signature === signature ? prior : { signature, proof: ++serial })
+        }
+        owners = next; head = current
+      } catch { return null }
+    }
+    return owners.get(scope)?.proof ?? 0
+  })
+  return storage
 }
 function samePhysical(a: ResourceRecord, b: ResourceRecord): boolean { return a.identity.path === b.identity.path || (a.identity.gitCommonDir === b.identity.gitCommonDir && a.identity.gitDir !== null && a.identity.gitDir === b.identity.gitDir) }
 function sameBranch(a: ResourceRecord, b: ResourceRecord): boolean { return a.identity.gitCommonDir === b.identity.gitCommonDir && a.identity.branchRef !== null && a.identity.branchRef === b.identity.branchRef }
@@ -198,7 +241,7 @@ function leasesConflict(resources: readonly ResourceRecord[], a: ResourceLease, 
   }))
 }
 export interface ResourceDependencies { readonly storage: ResourceStorage; readonly authority: ResourceAuthority; readonly git: GitWorktreeAdapter; readonly lifecycle: ResourceLifecycle; readonly newId?: () => string; readonly now?: () => number }
-export function createResourceModule(deps: ResourceDependencies): { readonly resources: ResourceOperations; readonly program: ResourceProgram } {
+export function createResourceModule(deps: ResourceDependencies): { readonly resources: ResourceOperations; readonly program: ResourceProgram; readonly listForConsumption: ResourceOperations['list'] } {
   const newId = deps.newId ?? randomUUID, now = deps.now ?? Date.now
   const initial: ResourceDocument = { schemaVersion: 1, revision: 0, resources: [], leases: [] }
   const load = async (): Promise<ResourceDocument> => { const raw = await deps.storage.read(); return raw === undefined ? freeze(initial) : memoized(raw, parseResourceDocument) }
@@ -281,15 +324,17 @@ export function createResourceModule(deps: ResourceDependencies): { readonly res
     })
     return freeze(result)
   }
+  const list = async (principal: string, signal: AbortSignal | undefined, consumption: boolean): Promise<readonly ResourceView[]> => {
+    signal?.throwIfAborted()
+    const a = await actor(principal, 'read'), d = await load()
+    const owned = d.resources.filter(r => r.controlWorkspaceId === a.controlWorkspaceId && r.ownerInstanceId === a.instrumentInstanceId
+      && (!consumption || resourceContributesToConsumption(r)))
+    // Same ledger revision for every row; reauthorize the actual row as well.
+    // Cross-instance refs do not grant access to another owner's business.
+    return freeze(await Promise.all(owned.map(async r => { await actor(principal, 'read', r); return viewAt(d, r, signal) })))
+  }
   const resources: ResourceOperations = {
-    async list(principal, signal) {
-      signal?.throwIfAborted()
-      const a = await actor(principal, 'read'), d = await load()
-      const owned = d.resources.filter(r => r.controlWorkspaceId === a.controlWorkspaceId && r.ownerInstanceId === a.instrumentInstanceId)
-      // Same ledger revision for every row; reauthorize the actual row as well.
-      // Cross-instance refs do not grant access to another owner's business.
-      return freeze(await Promise.all(owned.map(async r => { await actor(principal, 'read', r); return viewAt(d, r, signal) })))
-    },
+    list: (principal, signal) => list(principal, signal, false),
     async read(principal, resourceId, signal) { await authorize(principal, 'read', resourceId); return view(resourceId, signal) },
     async create(principal, spec, signal) {
       const a = await actor(principal, 'create'), planned = await deps.git.planCreate(spec, signal), r = await add(a, planned, 'creating')
@@ -386,5 +431,5 @@ export function createResourceModule(deps: ResourceDependencies): { readonly res
       })
     },
   }
-  return freeze({ resources, program })
+  return freeze({ resources, program, listForConsumption: (principal: string, signal?: AbortSignal) => list(principal, signal, true) })
 }

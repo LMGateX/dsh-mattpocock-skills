@@ -4,6 +4,7 @@ import type { OwnerDecisionPolicyPublic, DecisionPolicySelection, Recommendation
 import type { EffectivePolicy } from './policy.js'
 import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentCurrentProvenance, InstrumentScope } from './instruments.js'
 import type { WindowSnapshot } from './windows.js'
+import { resourceContributesToConsumption } from './resources.js'
 import type { ResourceView } from './resources.js'
 import type { WorktreeBindingCurrent } from './worktree-bindings.js'
 import type { WorktreeObservationView } from './worktree-observations.js'
@@ -349,7 +350,7 @@ function facts(snapshot: ConsumptionSnapshot): unknown {
       S: { ...windows.S, byState: Object.fromEntries(Object.entries(windows.S.byState).filter(([state]) => state !== 'released')) },
       tickets: category(sorted(windows.tickets.filter(row => row.held), row => canonical([row.workflowId, row.localTicketId])), { kind: 'ticket-window' }),
       executions: category(sorted(windows.executions.filter(row => row.state !== 'released'), row => canonical([row.executionId, row.generation])), { kind: 'executions' }) },
-    resources: category(sorted(snapshot.resources.filter(row=>!(row.status==='retired'&&row.identity.ownership==='owned')), row => row.resourceId).map(resource => ({ resourceId: resource.resourceId,
+    resources: category(sorted(snapshot.resources.filter(resourceContributesToConsumption), row => row.resourceId).map(resource => ({ resourceId: resource.resourceId,
       ownerInstanceId: resource.ownerInstanceId, identity: { path: resource.identity.path, ownership: resource.identity.ownership }, status: resource.status,
       business: resource.business, businessAuthorId: resource.businessAuthorId,
       references: sorted(resource.references, row => row.bindingId), diagnostic: resource.diagnostic,

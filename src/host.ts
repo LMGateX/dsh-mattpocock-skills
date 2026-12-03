@@ -54,7 +54,7 @@ import { decideSupervisionTrigger, deterministicReview, hasSupervisionDeliveryEv
 import type { SupervisionDocument, SupervisionEpisode, SupervisionReview } from './controls/supervision-audit.js'
 import { createDomainWindowStorage, parseWindowDocument, parseTicketWindowCommand } from './controls/windows.js'
 import type { NativeRunningDepth, NativeSubagentActivity, WindowStorage, TicketWindowCommand } from './controls/windows.js'
-import { createDomainResourceStorage, parseResourceDocument } from './controls/resources.js'
+import { createDomainResourceStorage, parseResourceDocument, resourceConsumptionProof } from './controls/resources.js'
 import type { ResourceLifecycle, ResourceStorage } from './controls/resources.js'
 import { createDomainVersionedStorage, versionedStorageProof, versionedTableProof } from './controls/versioned-storage.js'
 import type { VersionedStorage } from './controls/versioned-storage.js'
@@ -790,7 +790,7 @@ class NativeRunningCounter {
   /** Creator ancestry and runtime-tree ownership are deliberately different proofs. Only an
    * exact registry root owner may use a shared runtime root to bridge cold creator edges.
    * This synchronous fact is count-only: it never enters session/business authorization. */
-  #runtimeMembership(owner: string, membership: NativeRunningMembership, live: Map<string, Agent>): { ids: Set<string>; reason: string | null; token: string } {
+  #runtimeMembership(owner: string, membership: NativeRunningMembership, live: ReadonlyMap<string, Agent>, foreign?: Set<string>): { ids: Set<string>; reason: string | null; token: string } {
     const ids = new Set<string>(), service = this.#lister(), ownerAgent = live.get(owner)
     const serviceSource: object | undefined = service === undefined ? undefined : Reflect.get(service, symbols.original) ?? service
     const facts: unknown[] = [serviceSource === undefined ? null : this.#identity(serviceSource), this.#rootMethodIdentity(service)]
@@ -824,7 +824,7 @@ class NativeRunningCounter {
         }
         catch { reason = 'native-subagent-runtime-root-unavailable' }
       }
-      if (sameTree === false) continue
+      if (sameTree === false) { foreign?.add(String(agent.id)); continue }
       if (sameTree === true && root === ownerAgent) { ids.add(String(agent.id)); continue }
       // A known catalog member or a closed creator chain proves nonroot ancestry, never siblings.
       let cursor: string | undefined = String(agent.id), relation: boolean | undefined
@@ -1169,14 +1169,16 @@ class NativeRunningCounter {
     return stops === undefined ? [] : [...stops.values()]
   }
   /** Copy stored count knowledge/membership IDs plus current service availability; no refresh or catalog IO. */
-  state(ownerSessionId: string): { readonly revision: number; readonly known: boolean; readonly reason: string | null; readonly available: boolean; readonly memberSessionIds: readonly string[]; readonly liveMembershipToken: string } {
+  state(ownerSessionId: string, live?: ReadonlyMap<string, Agent>): NativeSubagentCountState {
     const owner = String(ownerSessionId), available = this.#lister() !== undefined
     if (this.#active(owner) === undefined) return { revision: this.revision(owner), available, known: false,
       memberSessionIds: [], liveMembershipToken: '', reason: available ? 'native-subagent-membership-unestablished' : 'native-subagent-service-unavailable' }
     const membership = this.#members.get(owner)
-    const proof = this.#runtimeMembership(owner, membership ?? { ids: new Set(), known: false, reason: null, total: 0 }, this.#liveIndex())
+    const foreign = new Set<string>()
+    const proof = this.#runtimeMembership(owner, membership ?? { ids: new Set(), known: false, reason: null, total: 0 }, live ?? this.#liveIndex(), foreign)
     return { revision: this.revision(owner), available, known: available && membership?.known === true && proof.reason === null,
       memberSessionIds: [...new Set([...(membership?.ids ?? []), ...(this.#lister()?.rootOf === undefined ? [] : proof.ids)])], liveMembershipToken: proof.token,
+      foreignSessionIds: foreign,
       reason: !available ? 'native-subagent-service-unavailable' : proof.reason ?? membership?.reason ?? (membership === undefined ? 'native-subagent-membership-unestablished' : null) }
   }
   /** Monotone count-state revision so a cached snapshot cannot mask an item or a count change. */
@@ -1453,6 +1455,17 @@ export interface OwnerNotificationInput { readonly notificationId: string; reado
 export interface OwnerNotificationResult { readonly status: 'accepted' | 'offline' | 'unavailable'; readonly messageId: string | null }
 /** @internal The opened handle proves that a read no longer starts or awaits storage initialization. */
 export type CaptureSource<T> = { readonly opened: T } | { readonly opening: Promise<T> }
+export type ConsumptionStorage = 'records' | 'windows' | 'resources'
+export interface NativeSubagentCountState {
+  readonly revision: number
+  readonly known: boolean
+  readonly reason: string | null
+  readonly available: boolean
+  readonly memberSessionIds?: readonly string[]
+  readonly liveMembershipToken?: string
+  /** Separate exact native root, not an authorization or creator-ancestry grant. */
+  readonly foreignSessionIds?: ReadonlySet<string>
+}
 export interface HostPorts {
   readonly controlsStorage: ControlsStorage
   readonly instrumentStorage: InstrumentStorage
@@ -1462,8 +1475,10 @@ export interface HostPorts {
   captureWindowStorage?(): CaptureSource<WindowStorage>
   /** @internal History catch-up only. A pending/failed open is not a pure read. */
   captureResourceStorage?(): CaptureSource<ResourceStorage>
+  /** @internal Open a needed automatic source before sampling its proof. No-op for an opened handle. */
+  prepareConsumptionStorage?(source: ConsumptionStorage): Promise<unknown> | undefined
   /** @internal Previously opened, synchronous source-health and row-identity proof. */
-  consumptionStorageProof?(instanceId: string, coordinator: boolean): readonly (number | null | undefined)[]
+  consumptionStorageProof?(instanceId: string, coordinator: boolean, workspaceId: string): readonly (number | null | undefined)[]
   readonly authority: ControlsAuthority
   /** Resolve the trusted root policy without opening or creating an instrument instance. */
   readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>
@@ -1501,7 +1516,7 @@ export interface HostPorts {
   /** Monotone native-count state revision; part of snapshot freshness, never a count. */
   nativeSubagentCountRevision(ownerSessionId: string): number
   /** Optional synchronous freshness proof. Missing membership coverage conservatively disables projection reuse. */
-  nativeSubagentCountState?(ownerSessionId: string): { readonly revision: number; readonly known: boolean; readonly reason: string | null; readonly available: boolean; readonly memberSessionIds?: readonly string[]; readonly liveMembershipToken?: string }
+  nativeSubagentCountState?(ownerSessionId: string, live?: ReadonlyMap<string, Agent>): NativeSubagentCountState
   openRuntimeStorage<T extends { readonly revision: number }>(parse: (value: unknown) => T): Promise<VersionedStorage<T>>
   openUnitStorage<T extends { readonly revision: number }>(suffix: string, parse: (value: unknown) => T): Promise<VersionedStorage<T>>
   readPolicyGrants(): Promise<PolicyGrants>
@@ -2434,8 +2449,14 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       },
       captureWindowStorage: () => windowOpened === undefined ? { opening: openWindows() } : { opened: windowOpened },
       captureResourceStorage: () => resourceOpened === undefined ? { opening: openResources() } : { opened: resourceOpened },
-      consumptionStorageProof: (instance, coordinator) => [proveInstruments?.(instance), proveWindows?.(instance), versionedStorageProof(grants),
-        ...(coordinator ? [proveResources?.()] : [])],
+      prepareConsumptionStorage(source) {
+        if (source === 'records') return proveInstruments === undefined ? openInstruments() : undefined
+        if (source === 'windows') return windowOpened === undefined ? openWindows() : undefined
+        return resourceOpened === undefined ? openResources() : undefined
+      },
+      // Policy grants remain conservative: this aggregate also guards any grant write in flight.
+      consumptionStorageProof: (instance, coordinator, workspace) => [proveInstruments?.(instance), proveWindows?.(instance), versionedStorageProof(grants),
+        ...(coordinator ? [workspace === undefined ? proveResources?.() : resourceConsumptionProof(resourceOpened, workspace, instance)] : [])],
       capabilities: freeze({ ...HOST_CAPABILITIES,
         get nativeInitialChildCwd(): HostCapabilities['nativeInitialChildCwd'] { return hasNativeInitialChildCwd(ctx) ? 'supported' : 'unsupported' },
         get allNativeWakeAdmission(): HostCapabilities['allNativeWakeAdmission'] { return nativeSubagentLister(ctx) === undefined ? 'unsupported' : 'supported' } }),
@@ -2580,7 +2601,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       nativeSubagentDrift(sessionId) { return nativeCounter.driftFacts(sessionId) },
       nativeSubagentStops(sessionId) { return nativeCounter.stops(sessionId) },
       nativeSubagentCountRevision(sessionId) { return nativeCounter.revision(sessionId) },
-      nativeSubagentCountState(sessionId) { return nativeCounter.state(sessionId) },
+      nativeSubagentCountState(sessionId, live) { return nativeCounter.state(sessionId, live) },
       async openRuntimeStorage(parse) { return ports.openUnitStorage('runtime_bindings', parse) },
       async openUnitStorage<T extends { readonly revision: number }>(suffix: string, parse: (value: unknown) => T) {
         if (closing) throw new ControlsError('access-denied', 'host is disposing')

@@ -91,6 +91,20 @@ const rowProofs = new WeakMap<object, number>()
 let nextRowProof = 0
 class CasConflict extends Error {}
 
+function tableContext(table: object): TableContext {
+  let context = tables.get(table)
+  if (context === undefined) {
+    context = { tail: Promise.resolve(), uncertain: false, pending: new Map(), adapters: new Map() }
+    tables.set(table, context)
+  }
+  return context
+}
+
+/** @internal A validated multi-row adapter owns this table even before its first row is read. */
+export function registerVersionedTable(table: VersionedTable<VersionedDocument>): void {
+  tableContext(table)
+}
+
 function assertReadable(context: TableContext): void {
   if (context.uncertain) throw new ControlsError('storage-uncertain', 'storage write outcome requires closing and reopening the domain')
 }
@@ -126,11 +140,7 @@ export function createDomainVersionedStorage<T extends VersionedDocument>(
   table: VersionedTable<T>, key: string, parse: ParseDocument<T>,
 ): VersionedStorage<T> {
   id(key, 'storage record key')
-  let context = tables.get(table)
-  if (!context) {
-    context = { tail: Promise.resolve(), uncertain: false, pending: new Map(), adapters: new Map() }
-    tables.set(table, context)
-  }
+  const context = tableContext(table)
   const existing = context.adapters.get(key)
   if (existing) {
     if (existing.parse !== parse) invalid('storage record key already uses a different document parser')

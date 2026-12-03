@@ -1,7 +1,7 @@
 import { parseInstrumentDocument } from './instrument-state.js'
 import type { InstrumentDocument } from './instrument-state.js'
 import { ControlsError, id , memoized } from './validation.js'
-import { createDomainVersionedStorage, MemoryVersionedStorage } from './versioned-storage.js'
+import { createDomainVersionedStorage, MemoryVersionedStorage, registerVersionedTable } from './versioned-storage.js'
 import type { VersionedStorage, VersionedTable } from './versioned-storage.js'
 
 /** Per-instance atomic/durable CAS. The caller supplies trusted instance identity;
@@ -55,6 +55,7 @@ const adapters = new WeakMap<VersionedTable<InstrumentDocument>, InstrumentStora
 export function createDomainInstrumentStorage(table: VersionedTable<InstrumentDocument>): InstrumentStorage {
   const existing = adapters.get(table)
   if (existing) return existing
+  registerVersionedTable(table)
   // Cache parsers with their row adapters: parser identity is part of the shared
   // versioned layer's key contract, not a fresh closure on every call.
   const instances = new Map<string, VersionedStorage<InstrumentDocument>>()
