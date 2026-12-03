@@ -2454,9 +2454,13 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         if (source === 'windows') return windowOpened === undefined ? openWindows() : undefined
         return resourceOpened === undefined ? openResources() : undefined
       },
-      // Policy grants remain conservative: this aggregate also guards any grant write in flight.
-      consumptionStorageProof: (instance, coordinator, workspace) => [proveInstruments?.(instance), proveWindows?.(instance), versionedStorageProof(grants),
-        ...(coordinator ? [workspace === undefined ? proveResources?.() : resourceConsumptionProof(resourceOpened, workspace, instance)] : [])],
+      consumptionStorageProof: (instance, coordinator, workspace) => {
+        // Grants change authority to write configuration, not effective workspace
+        // policy or any fact in the automatic body. Still fence pending/unknown health.
+        const grantHealth = versionedStorageProof(grants)
+        return [proveInstruments?.(instance), proveWindows?.(instance), typeof grantHealth === 'number' ? 0 : grantHealth,
+          ...(coordinator ? [workspace === undefined ? proveResources?.() : resourceConsumptionProof(resourceOpened, workspace, instance)] : [])]
+      },
       capabilities: freeze({ ...HOST_CAPABILITIES,
         get nativeInitialChildCwd(): HostCapabilities['nativeInitialChildCwd'] { return hasNativeInitialChildCwd(ctx) ? 'supported' : 'unsupported' },
         get allNativeWakeAdmission(): HostCapabilities['allNativeWakeAdmission'] { return nativeSubagentLister(ctx) === undefined ? 'unsupported' : 'supported' } }),

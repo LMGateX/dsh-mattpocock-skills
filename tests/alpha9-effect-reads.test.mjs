@@ -135,15 +135,23 @@ test('a history query with no backfill work preserves the prepared owner cut', a
   assert.equal(snapshots(f.root.session), seen)
 })
 
-test('grant reread does not invalidate another owner; an issued grant still refreshes', async t => {
+test('a settled grant without model-visible facts does not rebuild a verified cut', async t => {
   const f = await warmMounted(t)
   const grant = (sessionId, enabled, expectedRevision) => f.remote('grantPolicy', { sessionId, enabled, expectedRevision })
+  const before = f.root.session.ownEvents().filter(event => event.type === 'user/message').length
   const noChange = await grant(f.other.id, false, 0)
   assert.equal(noChange.revision, 0)
   assert.deepEqual(await f.admit(), ['prepared-cache'])
-  const changed = await grant(f.root.id, true, 0)
-  assert.deepEqual(changed.grants, [{ sessionId: f.root.id, enabled: true }])
-  assert.deepEqual(await f.admit(), ['refresh'])
-  assert.equal((await grant(f.root.id, true, 1)).revision, 1)
+  assert.equal((await grant(f.other.id, true, 0)).revision, 1)
+  assert.deepEqual(await f.admit(), ['prepared-cache'], 'another owner grant has no automatic model fields')
+  assert.equal((await grant(f.other.id, false, 1)).revision, 2)
   assert.deepEqual(await f.admit(), ['prepared-cache'])
+  const changed = await grant(f.root.id, true, 2)
+  assert.deepEqual(changed.grants, [{ sessionId: f.other.id, enabled: false }, { sessionId: f.root.id, enabled: true }])
+  assert.deepEqual(await f.admit(), ['prepared-cache'])
+  assert.equal((await grant(f.root.id, true, 3)).revision, 3)
+  assert.deepEqual(await f.admit(), ['prepared-cache'])
+  assert.deepEqual((await f.remote('readSession', { sessionId: f.root.id })).policyGrants, { ...changed, grants: [{ sessionId: f.root.id, enabled: true }] },
+    'explicit authorized view sees its scoped live grant and aggregate CAS revision')
+  assert.equal(f.root.session.ownEvents().filter(event => event.type === 'user/message').length, before)
 })

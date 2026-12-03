@@ -1981,8 +1981,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         // Fence readers while pending without dirtying their verified epoch on a no-op.
         const release=holdState()
         return queue.run(async()=>{try{return await effect(async write=>{
-          const settle=stateWrite()
-          try{return await writeSnapshotAuthority(new Set([undefined]),write)}finally{settle()}
+          // The full read exposes grants and their CAS revision; the automatic body
+          // depends on effective policy, and only on this store's healthy availability.
+          project.touch()
+          try{return await writeSnapshotAuthority(new Set([undefined]),write)}finally{project.touch()}
         })}finally{release()}})
       }
       const settle=stateWrite()
