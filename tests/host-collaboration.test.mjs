@@ -402,7 +402,7 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
     import('../src/runtime.ts'), load('@deepseek-ai/dsh-tool-registry-ptc'),
   ])
   const ctx = new sdk.Context(), requests = [], admissions = [], postResults = [], typedValues = []
-  let recordFailure
+  const recordFailures = new Map(), rejectedQueryKinds = ['policy.detail', 'window-summary', 'fixture-private-query']
   const tree = { created: true, path: '/fixture-tree-from-program', branch: 'program-tree', baseCommit: 'a'.repeat(40), repositoryRoot: '/fixture' }
   const outerId = 'snapshot-fixture-program'
   const owned = messages => messages.filter(message => message.source?.kind === 'mattpocock-controls')
@@ -423,9 +423,10 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
     async run({ bindings }) {
       const { read_fixture, check_fixture, enter_worktree, mattpocock_record } = bindings[0].functions
       typedValues.push(await read_fixture({}), await check_fixture({}), await enter_worktree({}))
-      try {
-        await mattpocock_record({ request: { action: 'read', query: { kind: 'policy.detail' } } })
-      } catch (error) { recordFailure = error.message }
+      for (const kind of rejectedQueryKinds) {
+        try { await mattpocock_record({ request: { action: 'read', query: { kind } } }) }
+        catch (error) { recordFailures.set(kind, error.message) }
+      }
       typedValues.push(await mattpocock_record({ request: { action: 'read' } }))
       return { output: [] }
     },
@@ -490,7 +491,11 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
   assert.deepEqual(typedValues.slice(0, 2), ['Native result for read_fixture', 'Native result for check_fixture'])
   assert.deepEqual(typedValues[2].value, tree)
   assert.equal(typedValues[2].text, 'Native worktree creation receipt')
-  assert.match(recordFailure ?? '', /request[.]query[.]kind.*policy[.]detail.*locator/i, 'the PTC binding rejects with the model-usable repair')
+  assert.match(recordFailures.get('policy.detail') ?? '', /request[.]query[.]kind.*policy[.]detail.*locator/i, 'the PTC binding rejects with the model-usable repair')
+  assert.match(recordFailures.get('window-summary') ?? '', /request[.]query[.]kind.*windows summary.*window-ticket or window-execution/i)
+  const privateFailure = recordFailures.get('fixture-private-query') ?? ''
+  assert.match(privateFailure, /request[.]query[.]kind/i)
+  assert.doesNotMatch(privateFailure, /fixture-private-query/u)
   assert.equal(typedValues[3].value.scope.kind, 'coordinator')
   const nonRecordPosts = postResults.filter(post => post.name !== 'mattpocock_record')
   assert.deepEqual(nonRecordPosts.map(post => post.name), [...peerMessages.keys()])
@@ -523,7 +528,7 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
   const dispatches = events.filter(event => event.type === 'tool/ptc-dispatch')
   assert.deepEqual(dispatches.map(event => [event.data.name, event.data.isError]), [
     ['read_fixture', false], ['check_fixture', false], ['enter_worktree', false],
-    ['mattpocock_record', true], ['mattpocock_record', false],
+    ...rejectedQueryKinds.map(() => ['mattpocock_record', true]), ['mattpocock_record', false],
   ])
   assert(dispatches.every(event => event.data.rootCallId === outerId))
   const caller = { kind: 'agent', principalId: `agent:${agent.id}`, sessionId: agent.id }
