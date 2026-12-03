@@ -393,13 +393,12 @@ export class SummaryScheduler {
   private closed = false
   private hidden = documentHidden()
   private foregroundSeats = 0
-  private backgroundTurnOwed = false
+  private contestedTurn: 'input' | 'list' | 'input-handoff' | 'list-mandatory' = 'input'
   private readonly onVisibility = (): void => {
     const hidden = documentHidden()
     if (hidden === this.hidden) return
     this.hidden = hidden
     if (!hidden) { this.refresh(); return }
-    this.backgroundTurnOwed = false
     const now = Date.now()
     for (const entry of this.entries.values()) if (entry.holds > 0) {
       this.expireConfirmation(entry, now)
@@ -442,8 +441,8 @@ export class SummaryScheduler {
       released = true
       if (priority === 'foreground') {
         entry.foregroundHolds--
-        // Fairness applies to continuous contention, not a later input seat.
-        if (--this.foregroundSeats === 0) this.backgroundTurnOwed = false
+        // A new foreground cohort can take one extra turn, never erase a turn it already bypassed.
+        if (--this.foregroundSeats === 0 && this.contestedTurn === 'list') this.contestedTurn = 'input-handoff'
       }
       if (--entry.holds === 0) {
         entry.generation++; entry.state = SUMMARY_UNKNOWN; this.clearConfirmation(entry); entry.failures = 0; entry.idleSince = Date.now()
@@ -504,17 +503,17 @@ export class SummaryScheduler {
   private isForeground(entry: SummaryEntry): boolean { return !this.hidden && entry.foregroundHolds > 0 }
   private dueBatch(now: number): SummaryEntry[] {
     const due = [...this.entries.values()].filter(entry => entry.holds > 0 && entry.flight === undefined && entry.due <= now).sort((a, b) => a.due - b.due || a.served - b.served)
-    if (due.length === 0) return due
     const foreground = due.find(entry => this.isForeground(entry))
-    if (foreground === undefined) { this.backgroundTurnOwed = false; return due.slice(0, SUMMARY_BATCH_LIMIT) }
-    // A standalone input poll cannot be held up by another member of the same
-    // batch. Under sustained contention, alternate with whole background batches.
+    if (foreground === undefined) { this.contestedTurn = 'input'; return due.slice(0, SUMMARY_BATCH_LIMIT) }
+    // Isolate the input from slow list members. Give the list the next contested
+    // slot, except for one genuine handoff; two input polls always exhaust the round.
     const background = due.filter(entry => !this.isForeground(entry))
-    if (!this.backgroundTurnOwed || background.length === 0) {
-      this.backgroundTurnOwed = background.length > 0
+    if (background.length === 0) { this.contestedTurn = 'input'; return [foreground] }
+    if (this.contestedTurn === 'input' || this.contestedTurn === 'input-handoff') {
+      this.contestedTurn = this.contestedTurn === 'input' ? 'list' : 'list-mandatory'
       return [foreground]
     }
-    this.backgroundTurnOwed = false
+    this.contestedTurn = 'input'
     return background.slice(0, SUMMARY_BATCH_LIMIT)
   }
   private pump(): void {

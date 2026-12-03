@@ -566,6 +566,59 @@ for (const overlap of [false, true]) test('foreground handoff ' + (overlap ? 'ke
   assert.deepEqual(Array.from(requests[6].request.sessions, row => row.sessionId), overlap ? ['s0'] : ['s64'])
 })
 
+test('rapidly replacing the foreground Session still dispatches a queued list batch within three available slots', async t => {
+  const h = harness(), requests = []; let parked = false
+  const reply = request => ok({ rows: request.sessions.map(row => current(row.sessionId)) })
+  const scheduler = h.scheduler((request, signal) => {
+    const call = { request, signal }; requests.push(call)
+    return parked ? new Promise(resolve => { call.resolve = resolve }) : reply(request)
+  })
+  t.after(() => scheduler.dispose())
+  for (let i = 0; i < 65; i++) t.after(scheduler.observe('s' + i).retain())
+  await h.tick(); assert.equal(requests.length, 3)
+  parked = true; await h.tick(5000); assert.equal(requests.length, 5)
+  let release = scheduler.observe('inputA').retain('foreground'); t.after(release)
+  scheduler.refresh('s0')
+  const dispatchAfter = async index => {
+    requests[index].resolve(reply(requests[index].request)); await settle(); await h.tick()
+    return Array.from(requests.at(-1).request.sessions, row => row.sessionId)
+  }
+  assert.deepEqual(await dispatchAfter(3), ['inputA'])
+  for (const [id, call, expected] of [['inputB', 5, ['inputB']], ['inputC', 6, ['s64', 's0']]]) {
+    release(); assert.equal(requests[call].signal.aborted, true)
+    release = scheduler.observe(id).retain('foreground'); t.after(release)
+    await h.tick(); assert.equal(requests.length, call + 1, 'a cancelled transport must actually settle before slot reuse')
+    assert.deepEqual(await dispatchAfter(call), expected)
+  }
+  assert.deepEqual(await dispatchAfter(7), ['inputC'], 'input proceeds after the protected list turn')
+})
+
+test('one millisecond of poll jitter converts only the isolated input receipt to current', async t => {
+  const measurements = []
+  for (const jitterMs of [0, 1]) {
+    const h = harness(), calls = []
+    const scheduler = h.scheduler(request => {
+      const reply = ok({ rows: request.sessions.map(row => row.version === version ? { sessionId: row.sessionId, status: 'unchanged', version } : current(row.sessionId)) })
+      calls.push({ request, reply }); return reply
+    })
+    t.after(() => scheduler.dispose())
+    for (let i = 0; i < 64; i++) t.after(scheduler.observe('s' + i).retain())
+    t.after(scheduler.observe('s63').retain('foreground'))
+    await h.tick(); assert.equal(calls.length, 3)
+    h.advance(5000 + jitterMs); await h.tick()
+    const poll = calls.slice(3), input = poll[0]
+    assert.deepEqual(poll.map(call => call.request.sessions.length), [1, 32, 31])
+    assert.equal(input.request.sessions[0].sessionId, 's63')
+    assert.equal(input.request.sessions[0].version, jitterMs === 0 ? version : undefined)
+    assert.equal(input.reply.value.rows[0].status, jitterMs === 0 ? 'unchanged' : 'current')
+    assert(poll.slice(1).every(({ request, reply }) => request.sessions.every(row => row.version === version) && reply.value.rows.every(row => row.status === 'unchanged')))
+    measurements.push({ jitterMs, rpc: poll.length, totalResponseBytes: poll.reduce((bytes, call) => bytes + Buffer.byteLength(JSON.stringify(call.reply)), 0),
+      listResponseBytes: poll.slice(1).reduce((bytes, call) => bytes + Buffer.byteLength(JSON.stringify(call.reply)), 0) })
+  }
+  assert.equal(measurements[1].listResponseBytes, measurements[0].listResponseBytes)
+  console.log('summary-input-jitter-matrix', JSON.stringify(measurements))
+})
+
 test('hiding groups input with list polls; returning visible restores priority until the last input seat releases', async t => {
   const h = harness(), requests = []
   const scheduler = h.scheduler(request => { requests.push(request); return ok({ rows: request.sessions.map(row => current(row.sessionId)) }) })
