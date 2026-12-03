@@ -31,6 +31,7 @@ import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import { z } from 'zod'
 import { createModelTools, modelAdapterError, sourceKey } from './model-tools.js'
+import type { ModelIdentity } from './model-tools.js'
 import { isWorktreeCreationTool } from './runtime.js'
 import { modelToolDescription, parseRecordReadQuery, recordCommandShape, RecordRequestError, recordToolParameters } from './model-tool-contract.js'
 import { isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay } from './silent-replay.js'
@@ -2692,7 +2693,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
     }
     const recordCommand = (raw: Record<string, unknown>) => toolInput(() => parseInstrumentCommand(raw.command), () => recordCommandShape(raw.command))
-    type MountedAction = (raw: Record<string, unknown>, caller: HostCaller, exec: ToolRunContext) => Promise<unknown>
+    type MountedAction = (raw: Record<string, unknown>, caller: HostCaller, exec: ToolRunContext, who: ModelIdentity) => Promise<unknown>
     const tool = (name: string, description: string, action: MountedAction) => {
       const structured = name === 'mattpocock_record'
       const run = async (args: unknown, exec: ToolRunContext, act: MountedAction) => {
@@ -2704,7 +2705,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
             if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
             const who = await model.identity(caller, controlled.signal)
             if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-            const result = await act(raw, caller, controlled)
+            const result = await act(raw, caller, controlled, who)
             try { return model.finish(await model.project(name, who, raw, result, controlled.signal), name, raw) }
             catch (error) { controlled.signal.throwIfAborted(); return model.finish(model.projectionFailure(name, who, raw, result, error), name, raw) }
           }))))
@@ -2733,8 +2734,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         },
       }))
     }
-    tool('mattpocock_controls', 'Read saved workspace controls or save an explicitly delegated policy change. Extra keys are rejected and the error lists the accepted keys.', async (raw, caller, exec) => {
-      if (raw.action === 'read') { toolRecord(raw, 'policy read', ['action', 'query']); await ports.authority.authorizePolicy(caller.principalId, 'read'); return active.readPolicy(caller, exec.signal) }
+    tool('mattpocock_controls', 'Read saved workspace controls or save an explicitly delegated policy change. Extra keys are rejected and the error lists the accepted keys.', async (raw, caller, exec, who) => {
+      if (raw.action === 'read') {
+        toolRecord(raw, 'policy read', ['action', 'query']); await ports.authority.authorizePolicy(caller.principalId, 'read')
+        return model.readPolicy(who, raw.query, exec.signal, () => active.readPolicy(caller, exec.signal))
+      }
       toolRecord(raw, 'policy save', ['action', 'intent', 'expectedRevision']); if (raw.action !== 'save') throw new RequestError('read/save action required')
       await ports.authority.authorizePolicy(caller.principalId, 'write')
       const intent = toolInput(() => parsePolicyIntent(raw.intent), 'request.intent must be a complete sparse policy intent: extensionEnabled, defaults and workspaceOverrides with only the documented policy groups and leaves.')
@@ -2742,10 +2746,10 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const saved = await active.savePolicy(caller, intent, expected, exec.signal)
       onPolicyChanged(); return saved
     })
-    tool('mattpocock_record', "Read the session instrument; write authored task references or genuine user decisions. Business facts stay in the agreed tracker/document, not duplicate tickets. local-current certifies only local state; references are unverified author reports, with no source fetch. Require capabilities.taskReferences=true (absent means unsupported); prefer references for T/assignment/decision links, never fake tickets. Legacy tickets remain readable. New decisions: genuine unresolved user questions only, pending=true and addressee.kind=user; implementation/research/completion belong in existing spec/ADR/task records, not self-question/answer entries. Record a real reply and source on the same decisionId; authenticated author stays agent. Partial/skipped/cancelled/silent replies are not approval; pending=false requires explicit real resolution. Preserve existing awaitingImplementation=true on answers; never default new await=true. Await counts are raw compatibility markers, not unfinished-task totals: review task evidence, append notes to context, preserve answer/task/source pointers; handoff is not completion, never auto-clear flags. Legacy agent/unspecified/missing-addressee updates remain legal; OFF allows old-record closeout, no new records. Recommendation support requires capabilities.decisionRecommendationAdoption=true and current active owner authorization. First put a genuine pending user question with recommendation exactly equal to a unique options.key. Candidate is not adopted: explicitly adopt on the SAME decisionId using exact returned candidate fields and current businessRevision (not decisionRevision) as expectedRevision. Only successful adopted receipt records selection; do not reconfirm the same authorized path. Path selection grants no operation permissions or external inputs: a maintainer-provided read-only runtime still requires qualified input, not installation/download/SDK changes. Higher-priority personal-confirmation requirements prevail. If support is missing, unknown or not eligible, use the ordinary user-question flow. On conflict, expiry, withdrawal or an earlier human answer, reread current state; never blindly replay authorization. Prior authorization is not a fresh user reply or completion proof; preserve result, references, await flags and task constraints. Never self-enable or renew the owner policy.", async (raw, caller, exec) => {
+    tool('mattpocock_record', "Read the session instrument; write authored task references or genuine user decisions. Business facts stay in the agreed tracker/document, not duplicate tickets. local-current certifies only local state; references are unverified author reports, with no source fetch. Require capabilities.taskReferences=true (absent means unsupported); prefer references for T/assignment/decision links, never fake tickets. Legacy tickets remain readable. New decisions: genuine unresolved user questions only, pending=true and addressee.kind=user; implementation/research/completion belong in existing spec/ADR/task records, not self-question/answer entries. Record a real reply and source on the same decisionId; authenticated author stays agent. Partial/skipped/cancelled/silent replies are not approval; pending=false requires explicit real resolution. Preserve existing awaitingImplementation=true on answers; never default new await=true. Await counts are raw compatibility markers, not unfinished-task totals: review task evidence, append notes to context, preserve answer/task/source pointers; handoff is not completion, never auto-clear flags. Legacy agent/unspecified/missing-addressee updates remain legal; OFF allows old-record closeout, no new records. Recommendation support requires capabilities.decisionRecommendationAdoption=true and current active owner authorization. First put a genuine pending user question with recommendation exactly equal to a unique options.key. Candidate is not adopted: explicitly adopt on the SAME decisionId using exact returned candidate fields and current businessRevision (not decisionRevision) as expectedRevision. Only successful adopted receipt records selection; do not reconfirm the same authorized path. Path selection grants no operation permissions or external inputs: a maintainer-provided read-only runtime still requires qualified input, not installation/download/SDK changes. Higher-priority personal-confirmation requirements prevail. If support is missing, unknown or not eligible, use the ordinary user-question flow. On conflict, expiry, withdrawal or an earlier human answer, reread current state; never blindly replay authorization. Prior authorization is not a fresh user reply or completion proof; preserve result, references, await flags and task constraints. Never self-enable or renew the owner policy.", async (raw, caller, exec, who) => {
       await ports.authorizeCaller(caller, caller.sessionId!)
       const action = recordAction(raw)
-      if (action === 'read') return model.current(caller, raw.query, exec.signal)
+      if (action === 'read') return model.current(caller, raw.query, exec.signal, who)
       if (action === 'detail') return model.detail(caller, raw, exec.signal)
       return active.applyInstrument(caller, caller.sessionId!, recordCommand(raw), exec.signal)
     })
@@ -2766,9 +2770,9 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       return active.historyAction!(caller, caller.sessionId!, parseHostJson(raw), exec.signal,
         raw.action === 'query' || raw.action === 'detail' ? (identity, result, sources) => model.history(identity, raw, result, sources, exec.signal) : undefined)
     })
-    if (active.worktreeAction) tool('mattpocock_worktree', "Record worktree relationships and authored handling of native observations; action stays at request top level. Distinguish authored marks, native binding facts, native creation observations (enter_worktree only when it creates a tree; historical create_worktree), verified Git identity and creator activity, and read-time nativeChildren observed from creator identity; only lane is inferred from assignment/binding: never a strong binding or directory-use claim. Child header cwd is a source value, not actual initial/current directory proof. Use host enter_worktree/exit_worktree when available; use host Git for merge/delete, not this instrument. Exiting does not prove that a tree was deleted.", async (raw, caller, exec) => {
+    if (active.worktreeAction) tool('mattpocock_worktree', "Record worktree relationships and authored handling of native observations; action stays at request top level. Distinguish authored marks, native binding facts, native creation observations (enter_worktree only when it creates a tree; historical create_worktree), verified Git identity and creator activity, and read-time nativeChildren observed from creator identity; only lane is inferred from assignment/binding: never a strong binding or directory-use claim. Child header cwd is a source value, not actual initial/current directory proof. Use host enter_worktree/exit_worktree when available; use host Git for merge/delete, not this instrument. Exiting does not prove that a tree was deleted.", async (raw, caller, exec, who) => {
       const action = raw.action
-      if (action === 'read') { toolRecord(raw, 'worktree read', ['action', 'query']); return model.worktrees(caller, raw.query, exec.signal) }
+      if (action === 'read') { toolRecord(raw, 'worktree read', ['action', 'query']); return model.worktrees(who, raw.query, exec.signal) }
       else if (action === 'update') toolRecord(raw, 'worktree update', ['action', 'command'])
       else if (action === 'update-observation') toolRecord(raw, 'worktree observation update', ['action', 'command'])
       else if (action === 'reconcile') toolRecord(raw, 'worktree reconcile', ['action', 'operationId'])
@@ -2814,33 +2818,36 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       return store
     }
     let auditToolDispose: (() => unknown) | undefined
-    const audit = async (caller: HostCaller, exec: ToolRunContext): Promise<unknown> => {
-      const identity = await model.identity(caller, exec.signal)
-      const selected = await active.readModelSource!(caller, caller.sessionId!, { domain: 'policy', key: sourceKey('policy', 'effective', identity.instance.controlWorkspaceId) }, exec.signal)
+    const authorizeAudit = async (caller: HostCaller, signal: AbortSignal) => {
+      const identity = await model.identity(caller, signal)
+      const selected = await active.readModelSource!(caller, caller.sessionId!, { domain: 'policy', key: sourceKey('policy', 'effective', identity.instance.controlWorkspaceId) }, signal)
       if (selected.source === null) throw new ControlsError('invalid-state', 'effective supervision policy unavailable')
-      const view = { instance: identity.instance, policy: selected.source.value as RuntimeSnapshot['policy'] }
+      const view = { instance: selected.identity.instance, policy: selected.source.value as RuntimeSnapshot['policy'] }
       if (view.instance.ownerSessionId !== caller.sessionId) throw new ControlsError('access-denied', 'delivery supervision audit is owner-session only')
       if (!view.policy.extensionEnabled || !view.policy.workspaceEnabled) throw new ControlsError('feature-disabled', 'collaboration controls are disabled for this workspace')
       const settings = resolveSupervisionSettings(supervisionSnapshot, view.instance.controlWorkspaceId)
       if (!settings.enabled) throw new ControlsError('feature-disabled', 'delivery supervision is disabled for this workspace')
-      const summary = supervisionLedger.summary(view.instance.ownerSessionId, {
+      return { identity: selected.identity, settings }
+    }
+    const audit = async ({ identity: { instance }, settings }: Awaited<ReturnType<typeof authorizeAudit>>) => {
+      const summary = supervisionLedger.summary(instance.ownerSessionId, {
         deliverableRoots: settings.deliverableRoots, supportRoots: settings.supportRoots, excludeGlobs: settings.excludeGlobs,
       }, Date.now())
       let episodes: readonly SupervisionEpisode[] = [], episodeRevision: number | null = null, episodeCoverage = 'not-recorded'
       try {
-        const raw = await (await openSupervisionState(view.instance.ownerSessionId)).read()
+        const raw = await (await openSupervisionState(instance.ownerSessionId)).read()
         if (raw !== undefined) { const retained = parseSupervisionDocument(raw); episodes = retained.episodes; episodeRevision = retained.revision; episodeCoverage = 'current' }
       } catch { episodeCoverage = 'unknown' /* A corrupt episode source must not hide the live ledger or claim an empty known set. */ }
       return {
         action: 'read', status: 'ok', generatedAt: new Date().toISOString(),
-        coverage: { ownerSessionId: view.instance.ownerSessionId, workspaceId: view.instance.controlWorkspaceId,
+        coverage: { ownerSessionId: instance.ownerSessionId, workspaceId: instance.controlWorkspaceId,
           persistence: 'mixed', summary: { persistence: 'memory-only', status: 'current' }, events: summary.events, sessions: summary.sessions, dropped: summary.dropped,
           episodes: { persistence: 'durable', status: episodeCoverage, retained: episodeCoverage === 'current' ? episodes.length : null } },
         summary, episodes, episodeRevision,
         note: 'Summary/event observations are memory-only in this host process; retained episodes have a separate durable source with explicit coverage. This read makes no model call, ticket mutation, T/S release or automatic delivery.',
       }
     }
-    model.setAuditReader((caller, signal) => audit(caller, { signal } as ToolRunContext))
+    model.setAuditReader(async (caller, signal) => audit(await authorizeAudit(caller, signal)))
     syncAuditTool = snapshot => {
       supervisionSnapshot = snapshot
       const enabled = snapshot.defaults.enabled === true || Object.values(snapshot.workspaceOverrides).some(patch => patch.enabled === true)
@@ -2862,7 +2869,10 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
               const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
               await ports.authorizeCaller(caller, caller.sessionId!)
               if (!await collaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-              return parseHostJson(JSON.parse(JSON.stringify(await track(async () => model.finish(await model.audit(caller, raw.query, await audit(caller, controlled), controlled.signal), 'mattpocock_audit', raw)))))
+              return parseHostJson(JSON.parse(JSON.stringify(await track(async () => {
+                const authorized = await authorizeAudit(caller, controlled.signal)
+                return model.finish(await model.audit(authorized.identity, raw.query, controlled.signal, () => audit(authorized)), 'mattpocock_audit', raw)
+              }))))
             } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
           } }))
         for (const agent of ctx.agents.list()) {

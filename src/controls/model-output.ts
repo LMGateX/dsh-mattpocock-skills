@@ -318,18 +318,27 @@ export function createModelOutput(options: { secret?: Uint8Array; mountEpoch?: s
       || typeof value.hash !== 'string' || !/^[a-f0-9]{64}$/.test(value.hash)) throw new ModelOutputError('invalid-locator', 'Content selector has an invalid schema')
     return value as unknown as ContentSelector
   }
+  function preparePageCursor(binding: ModelBinding, query: unknown, cursor: string) {
+    const value = open('page', binding, cursor)
+    const { lastKey, version } = value
+    if (Object.keys(value).sort().join(',') !== 'binding,lastKey,mount,query,representation,schema,type,version'
+      || value.query !== digest(query) || typeof lastKey !== 'string' || Buffer.byteLength(lastKey) > 1024
+      || typeof version !== 'string' || !/^[a-f0-9]{64}$/.test(version)) throw new ModelOutputError('invalid-cursor', 'Cursor does not select this query')
+    // Authenticated syntax and query match do not prove that the source cut is still current.
+    return (freshBinding: ModelBinding, sourceVersion: unknown): string => {
+      if (value.binding !== digest(freshBinding) || version !== digest(sourceVersion))
+        throw new ModelOutputError('revision-conflict', 'Current view changed; reopen its first page', 'current-view-changed')
+      return lastKey
+    }
+  }
   return {
     pageCursor(binding: ModelBinding, query: unknown, sourceVersion: unknown, lastKey: string): string {
       if (typeof lastKey !== 'string' || Buffer.byteLength(lastKey) > 1024) throw new ModelOutputError('invalid-selector', 'Cursor sort key requires a bounded stable representation')
       return seal('page', binding, { query: digest(query), version: digest(sourceVersion), lastKey })
     },
+    preparePageCursor,
     readPageCursor(binding: ModelBinding, query: unknown, sourceVersion: unknown, cursor: string): string {
-      const value = open('page', binding, cursor)
-      if (Object.keys(value).sort().join(',') !== 'binding,lastKey,mount,query,representation,schema,type,version'
-        || typeof value.query !== 'string' || value.query !== digest(query) || typeof value.lastKey !== 'string'
-        || typeof value.version !== 'string' || !/^[a-f0-9]{64}$/.test(value.version)) throw new ModelOutputError('invalid-cursor', 'Cursor does not select this query')
-      if (value.version !== digest(sourceVersion)) throw new ModelOutputError('revision-conflict', 'Current view changed; reopen its first page', 'current-view-changed')
-      return value.lastKey
+      return preparePageCursor(binding, query, cursor)(binding, sourceVersion)
     },
     locator(binding: ModelBinding, source: ModelSource): string {
       validSource(source)
