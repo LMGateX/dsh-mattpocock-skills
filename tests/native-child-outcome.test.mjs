@@ -288,6 +288,51 @@ test('a readable log with no turn/end reports unobservable with the last observe
   assert.equal(item.observed, 'no turn/end in the readable child log')
 })
 
+for (const reason of [{ kind: 'completed' }, { kind: 'error', error: { code: 'PREVIOUS', message: 'previous turn failed' } }]) {
+  test('a lost counted child with an open turn never borrows its earlier ' + reason.kind + ' outcome', async t => {
+    const session = sessionSdk.Session.create('worker')
+    session.append('turn/start', { turn: 1 })
+    session.append('turn/end', { turn: 1, reason })
+    const start = session.append('turn/start', { turn: 2 })
+    const { f, notices, read, turnReads } = await outcomeFixture(t, { logs: new Map([['worker', session.snapshotEvents()]]) })
+    lose(f)
+    await waitFor(() => notices.length === 1, 'one wake for the open turn')
+    const snap = await read()
+    assert.equal(snap.windows.S.used, 0)
+    assert.equal(snap.nativeStops.length, 1)
+    const [item] = snap.nativeStops
+    assert.equal(item.itemId, 'worker:2')
+    assert.equal(item.outcome, 'unobservable')
+    assert.equal(item.diagnostic, null)
+    assert.deepEqual(item.evidence, { sessionId: 'worker', turn: 2, seq: start.seq })
+    assert.equal(notices[0].notificationId, 'native-stop:worker:2')
+    assert.equal((await read()).nativeStops.length, 1)
+    assert.deepEqual(turnReads, ['worker'])
+  })
+}
+
+test('a native end keeps the exact run outcome but never enriches it from an earlier run', async t => {
+  const { f, notices, read } = await outcomeFixture(t)
+  const worker = f.agents.get('worker')
+  const session = sessionSdk.Session.create(worker.id, [], worker.session.header)
+  session.append('subagent/descriptor', worker.session.ownEvents()[0].data)
+  worker.session = session
+  session.append('turn/start', { turn: 1 })
+  session.append('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'PREVIOUS', message: 'previous run failed' } } })
+  const edge = { id: worker.id, runId: 'next-activation', parentSessionId: 'root', provider: 'spawn', local: true }
+  f.ctx.emit('subagent/start', edge)
+  f.ctx.emit('subagent/end', { ...edge, stopReason: 'error' })
+  await waitFor(() => notices.length === 1, 'one wake for the native end')
+  const [item] = (await read()).nativeStops
+  assert.equal(item.itemId, 'worker:next-activation:unknown')
+  assert.equal(item.outcome, 'error')
+  assert.equal(item.turn, null)
+  assert.equal(item.diagnostic, null)
+  f.ctx.emit('subagent/end', { ...edge, stopReason: 'error' })
+  assert.deepEqual((await read()).nativeStops, [item])
+  assert.equal(notices.length, 1)
+})
+
 const stopItem = turn => ({ itemId: 'worker:run-1:' + turn, sessionId: 'worker', turn, outcome: 'error', cancelCause: null, diagnostic: 'E: boom', evidence: null, observed: 'host subagent/end: error' })
 
 test('the durable notification row dedups the same failed turn across a runtime restart', async t => {

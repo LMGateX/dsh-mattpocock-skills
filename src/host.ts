@@ -206,14 +206,14 @@ export interface NativeTurnEndFact {
   /** Published `LlmFailure` code/message verbatim (joined for display); null when none was published. */
   readonly diagnostic: string | null
 }
-/** A child's own log tail: its last `turn/end`, when one exists, plus the last observed turn/seq. */
+/** A child's own log tail: the latest turn's matching end, plus the observed turn/seq. */
 export interface NativeTurnObservation {
   readonly end: NativeTurnEndFact | null
   readonly lastTurn: number | null
   readonly lastSeq: number | null
 }
 /** Reads ONLY one child's own log. A rejected read is unobservable, never a guessed outcome. */
-export type NativeTurnReader = (sessionId: string, signal?: AbortSignal, currentSource?: () => boolean) => Promise<NativeTurnObservation>
+export type NativeTurnReader = (sessionId: string, signal?: AbortSignal, currentSource?: () => boolean, fromSeq?: number) => Promise<NativeTurnObservation>
 /** One open terminal-outcome item the main agent is expected to handle. */
 export interface NativeSubagentStop {
   /** Durable dedup key: child session id + turn, plus the host runId when the host supplied one. */
@@ -286,6 +286,8 @@ interface NativeRunState {
   startParentSessionId: string | null
   /** Weak incarnation proof for a counted/started run, never a retained Agent graph. */
   agent: WeakRef<Agent> | null
+  /** Public next sequence at the start edge, before this activation can append any turns. */
+  turnFrom?: { readonly seq: number; readonly session: WeakRef<Agent['session']> } | null
   displaced: boolean
   /** The exact recorded incarnation emitted agent/disposed after registry removal. */
   disposed: boolean
@@ -326,14 +328,25 @@ function safeIndex(value: unknown): number | null {
  * a reason kind this build does not recognize stays `unknown`, an aborted cause is the published
  * `TurnCancelCause` kind, and a failure diagnostic is the published `LlmFailure` code/message.
  */
-export function observeNativeTurn(events: readonly SessionEvent[]): NativeTurnObservation {
+export function observeNativeTurn(events: readonly SessionEvent[], fromSeq?: number): NativeTurnObservation {
   let lastTurn: number | null = null, lastSeq: number | null = null, end: NativeTurnEndFact | null = null
+  let started = false
   for (const event of events) {
     const data = jsonRecord((event as { readonly data?: unknown }).data)
     const turn = safeIndex(data?.turn), seq = safeIndex((event as { readonly seq?: unknown }).seq)
-    if (turn !== null) lastTurn = turn
+    if (fromSeq !== undefined && (seq === null || seq < fromSeq)) continue
     if (seq !== null) lastSeq = seq
-    if ((event as { readonly type?: unknown }).type !== 'turn/end' || data === undefined || turn === null || seq === null) continue
+    if (turn === null || seq === null) continue
+    if (event.type === 'turn/start') {
+      if (lastTurn !== turn || !started) end = null
+      started = true
+      lastTurn = turn
+      continue
+    }
+    // A baseline may contain a partial own suffix (for example, a fork). Once a start
+    // is observed, older or unrelated turn events cannot choose the subject of the result.
+    if (!started && fromSeq === undefined && turn !== lastTurn) { lastTurn = turn; end = null }
+    if (event.type !== 'turn/end' || turn !== lastTurn || data === undefined) continue
     const reason = jsonRecord(data.reason), kind = reason?.kind
     if (kind === 'error') {
       const failure = jsonRecord(reason?.error)
@@ -375,8 +388,9 @@ export function observeNativeTurn(events: readonly SessionEvent[]): NativeTurnOb
  * - Primary path: a `subagent/end` edge carries the published `stopReason`; any non-`completed`
  *   reason opens one item (a `completed` run is an ordinary slot release).
  * - Reconciliation path: a counted run that lost its live Agent with no paired end and no idle
- *   transition is a suspect; ONLY that child's own log is read, its last `turn/end` is classified
- *   with the public kind vocabulary, and an unreadable log or missing `turn/end` yields an
+ *   transition is a suspect; ONLY that child's own log is read. A `turn/end` is classified
+ *   only if it belongs to the latest started turn and, when known, to this activation's suffix.
+ *   An unreadable log or missing matching `turn/end` yields an
  *   `unobservable` item carrying an evidence pointer - never a guessed cause.
  * Items dedup on child session id + turn (plus the host runId when supplied), so a repeated node
  * observation reuses the same durable item and a later failing turn is a new item. An item clears
@@ -428,6 +442,7 @@ class NativeRunningCounter {
   readonly #startEpochs = new Map<string, number>()
   #turnSource(owner: string, sessionId: string, source: NativeRunState, permitted = true): () => boolean {
     if (!permitted) return () => false
+    const turnFrom = source.turnFrom
     const ownerAgent = this.#liveAgent(owner), ownerRef = ownerAgent === undefined ? null : new WeakRef(ownerAgent)
     const service = this.#lister(), provider = service === undefined ? null : this.#identity(service)
     const method = this.#rootMethodIdentity(service)
@@ -441,6 +456,7 @@ class NativeRunningCounter {
       const expected = source.agent?.deref(), expectedOwner = ownerRef?.deref(), current = this.#liveAgent(sessionId)
       if (source.displaced || expected === undefined || expectedOwner === undefined || this.#liveAgent(owner) !== expectedOwner
         || (this.#startEpochs.get(sessionId) ?? 0) !== epoch || (current === undefined ? !source.disposed : current !== expected)) return false
+      if (turnFrom != null && expected.session !== turnFrom.session.deref()) return false
       const now = this.#lister()
       if ((now === undefined ? null : this.#identity(now)) !== provider
         || this.#rootMethodIdentity(now) !== method) return false
@@ -455,13 +471,13 @@ class NativeRunningCounter {
     }
   }
   /** undefined means revoked; null means the admitted enrichment had no readable turn. */
-  async #observeRunTurn(owner: string, sessionId: string, currentSource: () => boolean, permit: NativeObservationPermit): Promise<NativeTurnObservation | null | undefined> {
+  async #observeRunTurn(owner: string, sessionId: string, currentSource: () => boolean, permit: NativeObservationPermit, fromSeq?: number): Promise<NativeTurnObservation | null | undefined> {
     if (!await this.#verify(owner, permit) || this.#active(owner) !== permit) return undefined
     const current = () => this.#active(owner) === permit && currentSource()
     let observation: NativeTurnObservation | null = null
     if (current()) {
       const signal = this.#signal === undefined ? permit.lifetime.signal : AbortSignal.any([this.#signal, permit.lifetime.signal])
-      try { observation = await this.#turnReader(sessionId, signal, current) } catch { observation = null }
+      try { observation = await this.#turnReader(sessionId, signal, current, fromSeq) } catch { observation = null }
     }
     if (!await this.#verify(owner, permit) || this.#active(owner) !== permit) return undefined
     return current() ? observation : null
@@ -933,7 +949,7 @@ class NativeRunningCounter {
    * means the log could not be read; both that and a missing `turn/end` are unobservable.
    */
   async #classifySuspect(owner: string, run: NativeRunState, token: number, sessionId: string, runIdFact: string | null, generation: number, currentSource: () => boolean, permit: NativeObservationPermit): Promise<void> {
-    const observation = await this.#observeRunTurn(owner, sessionId, currentSource, permit)
+    const observation = await this.#observeRunTurn(owner, sessionId, currentSource, permit, run.turnFrom?.seq)
     if (observation === undefined || this.#active(owner) !== permit) return
     const ledger = this.#ledgers.get(owner)
     if (ledger === undefined || this.#signal?.aborted === true) return
@@ -968,7 +984,7 @@ class NativeRunningCounter {
    * is consulted only for the turn number, the aborted cancel cause and any LlmFailure facts.
    */
   async #classifyEnd(owner: string, sessionId: string, runIdFact: string | null, stopReason: string, generation: number, currentSource: () => boolean, source: NativeRunState, permit: NativeObservationPermit, witnessedStart: boolean): Promise<void> {
-    const observation = await this.#observeRunTurn(owner, sessionId, currentSource, permit)
+    const observation = await this.#observeRunTurn(owner, sessionId, currentSource, permit, source.turnFrom?.seq)
     if (observation === undefined || this.#active(owner) !== permit) return
     const ledger = this.#ledgers.get(owner)
     if (ledger === undefined || this.#signal?.aborted === true || this.#generation(ledger, sessionId) !== generation) return
@@ -1217,6 +1233,8 @@ class NativeRunningCounter {
         run.legacySource = this.#legacySource()
         run.settle = null
         run.runId = runId ?? null
+        const seq = safeIndex(agent?.session.seq)
+        run.turnFrom = seq === null || agent === undefined ? null : { seq, session: new WeakRef(agent.session) }
         run.startParentSessionId = runId !== undefined && parentSessionId !== undefined && agent?.session.header.id === sessionId
           && agent.session.header.origin === 'subagent' && agent.session.header.parentSession === parentSessionId ? parentSessionId : null
         this.#activate(ledger, sessionId)
@@ -1255,9 +1273,9 @@ class NativeRunningCounter {
       if (permit.rebased && (run === undefined || run.runId === null)) continue
       if (agent === undefined && !(runId !== undefined && run?.runId === runId)
         && (run?.disposed !== true || run.displaced)) continue
-      if (runId !== undefined && activeRun === undefined) {
+      if (runId !== undefined) {
         const stops = [...ledger.stops.values()].filter(item => item.sessionId === sessionId)
-        if (stops.some(item => item.itemId !== this.#itemId(sessionId, null, item.turn)
+        if (activeRun === undefined && stops.some(item => item.itemId !== this.#itemId(sessionId, null, item.turn)
           && item.itemId !== this.#itemId(sessionId, runId, item.turn))) continue
         if (stops.some(item => item.itemId === this.#itemId(sessionId, runId, item.turn) && item.outcome === stopReason)) continue
       }
@@ -2089,18 +2107,18 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // The reconciliation path reads ONLY the suspect child's own log. A live child's owned events
     // are already in memory; a cold child is observed through the public session query, never
     // resumed, and is never walked as a tree.
-    const readNativeTurn: NativeTurnReader = async (rawSessionId, signal, currentSource) => {
+    const readNativeTurn: NativeTurnReader = async (rawSessionId, signal, currentSource, fromSeq) => {
       const sessionId = SessionId(id(rawSessionId, 'sessionId'))
       const live = ctx.agents.get(sessionId)
       if (currentSource?.() === false) throw new ControlsError('association-conflict', 'native turn source changed before read')
-      if (live !== undefined && live.session.header.origin === 'subagent') return observeNativeTurn(live.session.ownEvents())
+      if (live !== undefined && live.session.header.origin === 'subagent') return observeNativeTurn(live.session.ownEvents(), fromSeq)
       interface NativeTurnQuery { observeSession(id: SessionId, options?: { readonly projectionMode?: 'none'; readonly signal?: AbortSignal }): Promise<{ readonly inheritedEventCount: number; readonly events: readonly SessionEvent[] } & Disposable> }
       const query = ctx.get('sessionQuery') as NativeTurnQuery | undefined
       if (query === undefined || typeof query.observeSession !== 'function') throw new ControlsError('feature-disabled', 'child session log observation is unavailable')
       const observation = await query.observeSession(sessionId, { projectionMode: 'none', ...(signal === undefined ? {} : { signal }) })
       try {
         if (currentSource?.() === false) throw new ControlsError('association-conflict', 'native turn source changed during observation')
-        return observeNativeTurn(observation.events.slice(observation.inheritedEventCount))
+        return observeNativeTurn(observation.events.slice(observation.inheritedEventCount), fromSeq)
       } finally { observation[Symbol.dispose]() }
     }
     // RC3 exposes rootOf on the runtime but direct catalogs through public SessionQuery
