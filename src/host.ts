@@ -39,7 +39,7 @@ import { previewText } from './controls/model-output.js'
 import { createDomainControlsStorage } from './controls/storage.js'
 import type { ControlsStorage } from './controls/storage.js'
 import { parseControlsDocument } from './controls/state.js'
-import type { ControlsAuthority, TrustedSession } from './controls/index.js'
+import type { ControlsAuthority, SessionControlsView, TrustedSession } from './controls/index.js'
 import { createDomainInstrumentStorage } from './controls/instrument-storage.js'
 import type { InstrumentStorage } from './controls/instrument-storage.js'
 import { parseInstrumentCommand, parseInstrumentDocument } from './controls/instrument-state.js'
@@ -1424,6 +1424,9 @@ export interface HostPorts {
   readonly authority: ControlsAuthority
   /** Resolve the trusted root policy without opening or creating an instrument instance. */
   readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>
+  /** @internal Automatic pre-step only: a fresh proof for an exact registered live owner.
+   * Undefined means the original authority path is required; null means no current proof. */
+  readPreparedOwnerCut?(agent: Agent, signal: AbortSignal): Promise<SessionControlsView | null | undefined>
   readonly operatorPrincipal: string
   readonly capabilities: HostCapabilities
   readonly resourceLifecycle: ResourceLifecycle
@@ -2135,6 +2138,63 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const agent = ctx.agents.get(SessionId(scope.id))
       return agent === scope ? agent : undefined
     }
+    const stepWorkspaceHints = new WeakMap<Agent, { readonly session: WeakRef<Session>; readonly workspaceId: string }>()
+    const checkPreparedOwnerCut = async (agent: Agent, signal?: AbortSignal): Promise<{ readonly view: SessionControlsView; workspaceCurrent(): boolean } | null | undefined> => {
+      const session = agent.session, sessionId = agent.id
+      const hint = stepWorkspaceHints.get(agent)
+      // This is a workspace *locator*, not a remembered workspace check or permission.
+      // Only a registered live owner can use it to do the workspace IO before the
+      // one fresh state read that proves both retained ownership and current policy.
+      if (hint?.session.deref() !== session || !(session instanceof Session) || session.header.origin === 'subagent') return undefined
+      const nativeIdentity = () => {
+        const sessions = ctx.get('sessions')
+        const registered = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
+        return liveScope(agent) === agent && agent.session === session && (registered === undefined || registered === session)
+          && session.header.id === sessionId && session.header.origin !== 'subagent'
+      }
+      const control = signal === undefined ? lifetime.signal : AbortSignal.any([signal, lifetime.signal])
+      try {
+        control.throwIfAborted()
+        if (!nativeIdentity()) return null
+        const registry = ctx.workspaceRegistry, workspaceId = WorkspaceId(hint.workspaceId)
+        const workspace = registry.get(workspaceId), path = workspace?.path
+        const verified = workspace !== undefined && await workspace.status() === 'ok'
+        control.throwIfAborted()
+        if (!nativeIdentity()) return null
+        const raw = await controlsStorage.read()
+        control.throwIfAborted()
+        if (!nativeIdentity()) return null
+        if (raw === undefined) return undefined
+        const saved = memoized(raw, parseControlsDocument)
+        const association = saved.associations.find(row => row.sessionId === sessionId)
+        if (association === undefined) return undefined
+        if (association.parentSessionId !== null) return null
+        const instance = saved.instances.find(row => row.instrumentInstanceId === association.instrumentInstanceId)
+        if (instance?.ownerSessionId !== sessionId) return null
+        if (instance.controlWorkspaceId !== workspaceId) return undefined
+        const workspaceCurrent = () => {
+          try { return verified && ctx.workspaceRegistry === registry && registry.get(workspaceId) === workspace && workspace.path === path }
+          catch { return false }
+        }
+        if (!workspaceCurrent()) return null
+        const view = freeze({ documentRevision: saved.revision, association, instance, policy: resolvePolicy(saved.policy, workspaceId, true) })
+        return { view, workspaceCurrent }
+      } catch { return null }
+    }
+    const readPreStepPolicy = async (agent: Agent, signal?: AbortSignal): Promise<{ readonly policy: EffectivePolicy; workspaceCurrent?(): boolean } | undefined> => {
+      const session = agent.session
+      const current = () => liveScope(agent) === agent && agent.session === session && !signal?.aborted
+      if (!current()) return undefined
+      const cut = await checkPreparedOwnerCut(agent, signal)
+      if (!current()) return undefined
+      if (cut !== undefined) return cut !== null && cut.workspaceCurrent() ? { policy: cut.view.policy, workspaceCurrent: cut.workspaceCurrent } : undefined
+      // Cold/unregistered, delegated, or relocated facts still take the existing
+      // authoritative path; a denied or unreadable source never retries as cached ON.
+      const policy = await readSessionPolicy(agent.id, signal)
+      if (policy === undefined || !current()) return undefined
+      if (session instanceof Session && session.header.origin !== 'subagent') stepWorkspaceHints.set(agent, { session: new WeakRef(session), workspaceId: policy.controlWorkspaceId })
+      return { policy }
+    }
     const collaborationForAgent = async (agent: Agent | undefined, signal?: AbortSignal): Promise<boolean> => {
       if (liveScope(agent) === undefined || agent === undefined) return false
       const policy = await readSessionPolicy(agent.id, signal)
@@ -2160,11 +2220,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     let toolPolicyRevision: number | undefined
     let toolPolicyEpoch = 0
     const applyToolVisibility = (agent: Agent, enabled: boolean) => collaborationTools.set(agent, enabled ? [...toolNames] : [])
-    const refreshToolVisibility = async (agent: Agent, signal?: AbortSignal): Promise<boolean> => {
+    const refreshToolVisibility = async (agent: Agent, signal?: AbortSignal, read?: typeof readPreStepPolicy): Promise<boolean> => {
       const epoch = toolPolicyEpoch, token = {}
       refreshTokens.set(agent, token)
       if (liveScope(agent) === undefined) return false
-      const policy = await readSessionPolicy(agent.id, signal)
+      const policy = read === undefined ? await readSessionPolicy(agent.id, signal) : (await read(agent, signal))?.policy
       if (toolPolicyEpoch !== epoch || refreshTokens.get(agent) !== token || liveScope(agent) === undefined || signal?.aborted) return false
       const enabled = policy?.collaborationEnabled === true
       if (policy === undefined) toolWorkspace.delete(agent)
@@ -2218,6 +2278,10 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     }
     const ports: HostPorts = {
       controlsStorage, instrumentStorage, windowStorage, resourceStorage, ...identity, readSessionPolicy,
+      async readPreparedOwnerCut(agent, signal) {
+        const cut = await checkPreparedOwnerCut(agent, signal)
+        return cut == null ? cut : cut.workspaceCurrent() ? cut.view : null
+      },
       captureWindowStorage: () => windowOpened === undefined ? { opening: openWindows() } : { opened: windowOpened },
       captureResourceStorage: () => resourceOpened === undefined ? { opening: openResources() } : { opened: resourceOpened },
       capabilities: freeze({ ...HOST_CAPABILITIES,
@@ -2783,7 +2847,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const observed = assembledAdmission.get(agent)
       assembledAdmission.delete(agent)
       const assembled = observed?.signal === signal ? observed : undefined
-      const allowedNow = await refreshToolVisibility(agent, signal)
+      const allowedNow = await refreshToolVisibility(agent, signal, readPreStepPolicy)
       signal.throwIfAborted()
       const allowedAtAssembly = assembled?.allowed ?? allowedNow
       // Only silent assemblies rebase: an already assembled ON step may complete
@@ -2811,10 +2875,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // Admission is pinned, but generating a new plugin observation or snapshot
       // remains an effect and requires current permission both before and after it.
       const noNewEffects = () => assembled === undefined ? silentDecision() : withoutOwned()
-      if (!await collaborationForAgent(agent, signal) || agent.session !== session) return noNewEffects()
+      if ((await readPreStepPolicy(agent, signal))?.policy.collaborationEnabled !== true || agent.session !== session) return noNewEffects()
       const messages = await track(() => active.preStep(agentCaller(ctx, agent), signal, decision.messages, admittedStep))
       signal.throwIfAborted()
-      if (!await collaborationForAgent(agent, signal) || agent.session !== session) return noNewEffects()
+      const publication = await readPreStepPolicy(agent, signal)
+      if (publication?.policy.collaborationEnabled !== true || agent.session !== session || publication.workspaceCurrent?.() === false) return noNewEffects()
       signal.throwIfAborted()
       // Drop only unproved plugin candidates still queued by an old version. Preserve a
       // freshly revalidated exact candidate, its identity and order relative to peer input.
@@ -2829,7 +2894,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const entries = [...accepted, ...additions]
       const owned = new Set(retained ? accepted.filter(isOwnedSnapshot) : additions)
       const visible = (message: UserMessage) => !owned.has(message) || (!closing && !signal.aborted && agent.session === session
-        && active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
+        && publication.workspaceCurrent?.() !== false && active.snapshotAdmissible?.(agent, admittedStep, message) !== false)
       // A surrounding listener and the native request preparation may both await
       // after our return. Snapshot candidates in the intact proposal are fenced again
       // when native copies the decision, and when it iterates to append messages.

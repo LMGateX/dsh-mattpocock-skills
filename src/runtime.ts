@@ -533,13 +533,16 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const ensureSession=(principal:string,sessionId:string,signal?:AbortSignal)=>ports.readSessionPolicy===undefined?controls.ensureSession(principal,sessionId):associationAdmission.run({sessionId,...(signal===undefined?{}:{signal})},()=>controls.ensureSession(principal,sessionId))
   const policyView=(read:SessionControlsView):SessionControlsView=>read.policy.configurationRevision<savedPolicy.revision?{...read,policy:resolvePolicy(savedPolicy,read.instance.controlWorkspaceId,read.policy.workspaceVerified)}:read
+  const rememberView=(sessionId:string,view:SessionControlsView):void=>{
+    cachedSessions.set(sessionId,view);nativeWindows.set(sessionId,view.policy.extensionEnabled&&view.policy.features.windows.requested)
+  }
   const identity=async(caller:HostCaller,sessionId:string,signal?:AbortSignal,register=true):Promise<SessionControlsView>=>{
     const readIdentity=async()=>{
       await check(caller,sessionId,signal)
       const read=register?await ensureSession(caller.principalId,sessionId,signal):await controls.readSession(caller.principalId,sessionId,signal)
       const view=policyView(read)
       if(ports.readSessionPolicy!==undefined&&(!isCollaborating(view.policy)||!await allowsView(view,sessionId,signal)))throw new ControlsError('feature-disabled','collaboration is unavailable for this session')
-      cachedSessions.set(sessionId,view);nativeWindows.set(sessionId,view.policy.extensionEnabled&&view.policy.features.windows.requested)
+      rememberView(sessionId,view)
       signal?.throwIfAborted();return view
     }
     // Association creation and policy saves share the controls CAS. Serialize their admission;
@@ -1589,6 +1592,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     delete step.approved
     const stillCurrent=()=>!closing&&snapshotSteps.get(agent)===step&&ports.liveAgent(sessionId)===agent&&agent.session===session
     const eligible=()=>allowsCollaboration(sessionId,undefined,signal)
+    const readRegisteredOwner=async():Promise<SessionControlsView|null|undefined>=>{
+      if(ports.readPreparedOwnerCut===undefined||caller.kind!=='agent'||caller.principalId!=='agent:'+sessionId)return undefined
+      if(!stillCurrent())return null
+      const cut=await ports.readPreparedOwnerCut(agent,signal)
+      signal.throwIfAborted()
+      if(!stillCurrent())return null
+      if(cut===undefined||cut===null)return cut
+      const view=policyView(cut)
+      if(cut.association.sessionId!==sessionId||cut.association.parentSessionId!==null||cut.instance.ownerSessionId!==sessionId
+        ||cut.association.instrumentInstanceId!==cut.instance.instrumentInstanceId||cut.policy.controlWorkspaceId!==cut.instance.controlWorkspaceId
+        ||!isCollaborating(cut.policy)||!isCollaborating(view.policy))return null
+      rememberView(sessionId,view);return view
+    }
     const install=(text:string,baselineKey:string,instanceId?:string):readonly UserMessage[]=>{
       signal.throwIfAborted()
       if(!stillCurrent())return []
@@ -1628,15 +1644,20 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(!(nativeRoot||await isVerifiedOwner())||!await eligible())return []
       return install('Instrument context unavailable: '+failureReason(error)+'. Accepted business input is retained; missing facts are not execution capacity or business completion proof.','unavailable|'+identityKey)
     }
-    if(!await eligible()){if(stillCurrent())discardSessionPresentation(sessionId);return []}
     let view:SessionControlsView,permission:InstrumentScope
     try{
-      const saved=await controls.readPolicy(caller.principalId)
-      if(!saved.extensionEnabled&&!cachedSessions.has(sessionId))return []
-      try{view=await identity(caller,sessionId,signal,false)}catch(error){
-        // Only an actual owner needing its initial association may enter the mutation FIFO here.
-        if(!(error instanceof ControlsError)||error.code!=='unknown-session'||!await isVerifiedOwner())throw error
-        view=await identity(caller,sessionId,signal)
+      const registered=await readRegisteredOwner()
+      if(registered===null){if(stillCurrent())discardSessionPresentation(sessionId);return []}
+      if(registered!==undefined)view=registered
+      else{
+        if(!await eligible()){if(stillCurrent())discardSessionPresentation(sessionId);return []}
+        const saved=await controls.readPolicy(caller.principalId)
+        if(!saved.extensionEnabled&&!cachedSessions.has(sessionId))return []
+        try{view=await identity(caller,sessionId,signal,false)}catch(error){
+          // Only an actual owner needing its initial association may enter the mutation FIFO here.
+          if(!(error instanceof ControlsError)||error.code!=='unknown-session'||!await isVerifiedOwner())throw error
+          view=await identity(caller,sessionId,signal)
+        }
       }
       permission=await scope(caller.principalId,sessionId,view,signal)
     }catch(error){signal.throwIfAborted();return deliverOwnerFailure(error)}
@@ -1661,8 +1682,15 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const epoch=snapshotAuthority.epoch(instanceId)
       if(!await allowsView(view,sessionId,signal)){if(stillCurrent())discardSessionPresentation(sessionId);return []}
       if(!failed&&key.sourceToken!==sourceVersion(await readOwnerPolicy(view,signal)))return []
-      const current=(await modelIdentity(caller,sessionId,signal)).identity
-      if(authorityWriting(instanceId)||epoch!==snapshotAuthority.epoch(instanceId)||!stillCurrent()||canonical(current.instance)!==canonical(view.instance)||sourceVersion(current.scope)!==key.scopeFingerprint)return []
+      // Do not use the pre-read cut here: both current authorization and its source
+      // are rechecked after the independent owner-policy observation and any body read.
+      const registered=await readRegisteredOwner()
+      if(registered===null){if(stillCurrent())discardSessionPresentation(sessionId);return []}
+      const current=registered===undefined?await modelIdentity(caller,sessionId,signal)
+        :{view:registered,identity:{scope:await scope(caller.principalId,sessionId,registered,signal)}}
+      if(authorityWriting(instanceId)||epoch!==snapshotAuthority.epoch(instanceId)||!stillCurrent()
+        ||current.view.policy.configurationRevision!==view.policy.configurationRevision
+        ||canonical(current.view.instance)!==canonical(view.instance)||sourceVersion(current.identity.scope)!==key.scopeFingerprint)return []
       // A cache hit is not a refresh: continual steps cannot slide the retry deadline.
       if(result!==null)refresh.record(refreshKey,refreshEpoch,instanceId)
       if(text===null)return []

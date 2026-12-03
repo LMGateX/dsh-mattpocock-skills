@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { core, deferred, loadSDK, mountedFixture, operator, policy, signal } from './fixtures/runtime-host.mjs'
+
+const { Session } = await loadSDK('@deepseek-ai/dsh-session')
+const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
+
+// Real Cordis waterfall, installed native Session and mounted Host + Runtime; only the
+// workspace/storage timing and peer message are controlled, never the authorization outcome.
+async function ready(t) {
+  let checkWorkspace = async () => 'ok'
+  let runtimePorts
+  const fixture = await mountedFixture(t, {
+    futureNativeActivityKnown: true,
+    runtimeCreated(_runtime, ports) { runtimePorts = ports },
+    configureBeforeMount({ ctx, root }) {
+      root.session = Session.create(root.id, [], root.session.header)
+      const row = ctx.workspaceRegistry.get('W')
+      row.status = () => checkWorkspace()
+    },
+  })
+  const { ctx, root } = fixture
+  await fixture.saveEnabledFixturePolicy(policy())
+  const peer = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'retain unrelated native input' }] })
+  const step = (number, next = () => {}) => ctx.waterfall('agent/pre-step', { agent: root, messages: [peer], turn: 1, step: number, signal: signal() }, async () => {
+    await next()
+    return { kind: 'enter', startsRequestSeries: true, messages: [peer] }
+  })
+  const first = await step(1)
+  assert.equal(first.messages[0], peer)
+  assert.equal(first.messages[1]?.source.kind, 'mattpocock-controls')
+  await new Promise(setImmediate)
+  return { ...fixture, first, peer, step, runtimePorts, checkWorkspaceWith(fn) { checkWorkspace = fn } }
+}
+
+test('an unchanged admitted step independently rechecks each Host cut with one control state read', async t => {
+  const f = await ready(t)
+  f.root.session.append('user/message', f.first.messages[1], { surfaceOp: 'append' })
+  const storage = f.mounted.ports.controlsStorage, read = storage.read.bind(storage)
+  let reads = 0, beforeNative, entry, exit
+  storage.read = (...args) => { reads++; return read(...args) }
+  const prepare = f.runtime.preStep.bind(f.runtime)
+  f.runtime.preStep = async (...args) => {
+    entry = reads
+    const result = await prepare(...args)
+    exit = reads
+    return result
+  }
+  const result = await f.step(2, () => { beforeNative = reads })
+  assert.deepEqual(result.messages, [f.peer])
+  assert.equal(result.startsRequestSeries, true)
+  assert.deepEqual([beforeNative, entry - beforeNative, reads - exit], [1, 1, 1], 'each Host fence reads the real source; Runtime fences are independent')
+  t.diagnostic(`hot mounted control state reads: ${reads} (Host ${reads - (exit - entry)}, Runtime ${exit - entry})`)
+  assert(reads <= 16, `expected the mounted Host and Runtime to cut repeated hot reads from 23, got ${reads}`)
+})
+
+for (const loss of ['workspace policy', 'Session identity', 'workspace identity', 'controls source health']) {
+  test(`a hot Host publication cut rejects loss of ${loss} during workspace verification`, async t => {
+    const f = await ready(t), entered = deferred(), release = deferred()
+    const prepare = f.runtime.preStep.bind(f.runtime)
+    f.runtime.preStep = async (...args) => {
+      const result = await prepare(...args)
+      assert.equal(result[0]?.source.kind, 'mattpocock-controls', 'otherwise no candidate would exercise the post-check')
+      f.checkWorkspaceWith(async () => {
+        f.checkWorkspaceWith(async () => 'ok') // Only the original publication check is held.
+        entered.resolve()
+        await release.promise
+        return 'ok'
+      })
+      return result
+    }
+    const pending = f.step(2)
+    await entered.promise
+    try {
+      if (loss === 'workspace policy') {
+        await f.runtime.savePolicy(operator, { ...policy(), workspaceOverrides: { W: { workspace: { enabled: false } } } }, 1, signal())
+      } else if (loss === 'Session identity') {
+        f.root.session = Session.create(f.root.id, [], f.root.session.header)
+      } else if (loss === 'workspace identity') {
+        f.ctx.workspaceRegistry.get = () => undefined
+      } else {
+        f.mounted.ports.controlsStorage.read = async () => { throw new core.ControlsError('storage-uncertain', 'simulated source health loss') }
+      }
+    } finally { release.resolve() }
+    const result = await pending
+    assert.equal(result.messages.length, 1, 'no package snapshot may survive the lost proof')
+    assert.equal(result.messages[0], f.peer)
+    assert.equal(result.startsRequestSeries, true)
+  })
+}
+
+test('native downstream can revoke eligibility before the mounted Runtime is entered', async t => {
+  const f = await ready(t)
+  const prepare = f.runtime.preStep.bind(f.runtime)
+  let entered = false
+  f.runtime.preStep = (...args) => { entered = true; return prepare(...args) }
+  const result = await f.step(2, () => f.runtime.savePolicy(operator, { ...policy(), workspaceOverrides: { W: { workspace: { enabled: false } } } }, 1, signal()))
+  assert.equal(entered, false)
+  assert.deepEqual(result.messages, [f.peer])
+  assert.equal(result.startsRequestSeries, true)
+})
+
+test('Runtime independently rechecks owner authority after observing its policy source', { timeout: 3000 }, async t => {
+  const f = await ready(t), entered = deferred(), release = deferred()
+  const ports = f.runtimePorts, open = ports.openUnitStorage.bind(ports)
+  let ownerPolicyReads = 0, prepared
+  ports.openUnitStorage = async (table, parse) => {
+    if (table.startsWith('owner_decision_policy_') && ++ownerPolicyReads === 2) {
+      entered.resolve()
+      await release.promise
+    }
+    return open(table, parse)
+  }
+  const prepare = f.runtime.preStep.bind(f.runtime)
+  f.runtime.preStep = async (...args) => prepared = await prepare(...args)
+  const pending = f.step(2)
+  await entered.promise
+  f.ctx.workspaceRegistry.get = () => undefined
+  release.resolve()
+  const result = await pending
+  assert.deepEqual(prepared, [], 'the Runtime publication cut must itself lose permission, not rely on the outer Host cut')
+  assert.deepEqual(result.messages, [f.peer])
+})
+
+test('native iteration drops a prepared owner snapshot after the verified workspace is withdrawn', async t => {
+  const f = await ready(t)
+  t.after(f.ctx.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    const before = decision.messages
+    assert.equal(before[1]?.source.kind, 'mattpocock-controls')
+    f.ctx.workspaceRegistry.get = () => undefined
+    assert.deepEqual([...before].map(message => message.source.kind), ['user'], 'the native iterator must reject the withdrawn proof')
+    return decision
+  }, { prepend: true }))
+  const result = await f.step(2)
+  assert.deepEqual(result.messages, [f.peer])
+})
