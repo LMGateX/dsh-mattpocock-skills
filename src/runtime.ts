@@ -297,6 +297,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const storage=await ports.openRuntimeStorage(parseRuntimeDocument)
   const nativeDispatch=new AsyncLocalStorage<Dispatch>()
   const cachedSessions=new Map<string,SessionControlsView>(), nativeWindows=new Map<string,boolean>()
+  const observationFailures=new Map<string,string>(), unattributedObservationFailures=new Map<string,string>()
   // Trusted launch configuration, not a cwd capability inference: the Host tells the runtime
   // whether the optional delegate tool was actually registered.
   let delegateRegistered=false
@@ -577,7 +578,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const ensureSession=(principal:string,sessionId:string,signal?:AbortSignal)=>ports.readSessionPolicy===undefined?controls.ensureSession(principal,sessionId):associationAdmission.run({sessionId,...(signal===undefined?{}:{signal})},()=>controls.ensureSession(principal,sessionId))
   const policyView=(read:SessionControlsView):SessionControlsView=>read.policy.configurationRevision<savedPolicy.revision?{...read,policy:resolvePolicy(savedPolicy,read.instance.controlWorkspaceId,read.policy.workspaceVerified)}:read
   const rememberView=(sessionId:string,view:SessionControlsView):void=>{
+    const formerInstance=cachedSessions.get(sessionId)?.instance.instrumentInstanceId
     cachedSessions.set(sessionId,view);nativeWindows.set(sessionId,view.policy.extensionEnabled&&view.policy.features.windows.requested)
+    // Only authenticated associations can bring a previously unattributed observation
+    // failure into an owner cut. Moving that association also removes its former coverage.
+    if(formerInstance!==view.instance.instrumentInstanceId&&unattributedObservationFailures.has(sessionId)){
+      if(formerInstance!==undefined)touchState(formerInstance)
+      touchState(view.instance.instrumentInstanceId)
+    }
   }
   const identity=async(caller:HostCaller,sessionId:string,signal?:AbortSignal,register=true):Promise<SessionControlsView>=>{
     const readIdentity=async()=>{
@@ -1087,8 +1095,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         // Only sessions that actually recorded a failure are visited: the previous scan built an
         // array over every cached Session on each rebuild even when there was nothing to report.
         const failure=observationFailures.get(view.instance.instrumentInstanceId)
-          ??[...failedObservationSessions].map(sessionId=>[sessionId,observationFailures.get('session:'+sessionId)] as const).find(([sessionId])=>cachedSessions.get(sessionId)?.instance.instrumentInstanceId===view.instance.instrumentInstanceId)?.[1]
-          ??observationFailures.get('session:'+view.association.sessionId)
+          ??[...unattributedObservationFailures].find(([sessionId])=>cachedSessions.get(sessionId)?.instance.instrumentInstanceId===view.instance.instrumentInstanceId)?.[1]
+          ??unattributedObservationFailures.get(view.association.sessionId)
         if(failure!==undefined)health.push({scope:'worktree-observations',status:'unknown',reason:failure})
       }else health.push({scope:'worktree-observations',status:'restricted',reason:'coordinator registry is not assigned-child task data'})
     }catch(error){signal.throwIfAborted();health.push({scope:'worktree-observations',status:'unknown',reason:String(error)})}
@@ -1261,7 +1269,6 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // Failed calls, entries into existing trees and unrecognized results write nothing.
   // An observation failure never replaces the native tool result.
   const observationLifetime=new AbortController()
-  const observationFailures=new Map<string,string>(),failedObservationSessions=new Set<string>()
   const nativeWorktreeKey=(creator:string,path:string)=>JSON.stringify([creator,path])
   const pendingNativeWorktrees=new Map<string,number>()
   // A replay permit is retained for deduplication and revoked on collaboration loss. A
@@ -1305,9 +1312,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       return actualAgent===undefined||live===undefined||live===actualAgent
     },finish:()=>{if(--state.pending===0)lifecycleFlights.delete(sessionId)}}
   }
-  const markObservationFailure=(view:SessionControlsView,error:unknown):void=>{
-    const key=view.instance.instrumentInstanceId,reason=String(error).slice(0,1024)
-    if(observationFailures.get(key)!==reason){observationFailures.set(key,reason);touchState(view.instance.instrumentInstanceId)}
+  const markObservationFailure=(target:{readonly instanceId:string}|{readonly sessionId:string},error:unknown):void=>{
+    const owner='instanceId' in target, failures=owner?observationFailures:unattributedObservationFailures
+    const key=owner?target.instanceId:target.sessionId,reason=String(error).slice(0,1024)
+    if(failures.get(key)!==reason){failures.set(key,reason);touchState(owner?target.instanceId:undefined)}
   }
   const programAuthor:InstrumentAuthor={kind:'user',principalId:ports.operatorPrincipal,sessionId:null}
   // C: native-observed execution facts live in the existing owner runtime document. They are
@@ -1467,7 +1475,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }catch(error){
       if(signal.aborted||!stillCurrent())return
       try{await applyObservationCheck(view,creator,{...generation,kind:'failed',diagnostic:String(error).slice(0,1024)},signal,stillCurrent)}
-      catch(writeError){if(!signal.aborted)markObservationFailure(view,writeError)}
+      catch(writeError){if(!signal.aborted)markObservationFailure({instanceId:view.instance.instrumentInstanceId},writeError)}
     }
   }
   /** E1: append the creation fact with the tool result, then verify asynchronously. The append is
@@ -1496,8 +1504,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       // one is already known, otherwise to the creator session so an owner read can report it.
       if(!observationLifetime.signal.aborted&&await allowsCollaboration(creator)){
         const known=cachedSessions.get(creator)?.instance.instrumentInstanceId
-        failedObservationSessions.add(creator)
-        observationFailures.set(known===undefined?'session:'+creator:known,String(error).slice(0,1024))
+        markObservationFailure(known===undefined?{sessionId:creator}:{instanceId:known},error)
       }
     }finally{
       const remaining=pendingNativeWorktrees.get(pendingKey)!-1
@@ -1557,7 +1564,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
               // A conflicting entry cannot be replayed, but it does not invalidate
               // an independent creation later in the same authorized event suffix.
               if(!(error instanceof ControlsError)||!['operation-conflict','revision-conflict'].includes(error.code))throw error
-              if(await canObserveCreator()&&!signal.aborted)markObservationFailure(view,error)
+               if(await canObserveCreator()&&!signal.aborted)markObservationFailure({instanceId:view.instance.instrumentInstanceId},error)
             }
           })
           if(observation?.recorded){
@@ -1569,7 +1576,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         }
       }
     }catch(error){
-      if(!signal.aborted&&await eligible()&&!signal.aborted)markObservationFailure(view,error)
+      if(!signal.aborted&&await eligible()&&!signal.aborted)markObservationFailure({instanceId:view.instance.instrumentInstanceId},error)
     }
   }
   const directParentMessage=(exec:ToolExecution):boolean=>{
@@ -2066,8 +2073,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         // index so a long-lived runtime does not retain every child it ever observed.
         const id=event.actualAgent.id
         discardSessionPresentation(id)
+        if(unattributedObservationFailures.delete(id))touchState(cachedSessions.get(id)?.instance.instrumentInstanceId)
         cachedSessions.delete(id);nativeWindows.delete(id)
-        if(failedObservationSessions.delete(id))observationFailures.delete('session:'+id)
         if(!eligible){nativeExecutionOwners.delete(id);clearNativeExecutionFailure(id)}
       }
       const actual=event.actualAgent,attached=actual&&(exactExecutions.get(actual)??reattached.get(actual))

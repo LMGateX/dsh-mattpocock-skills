@@ -66,6 +66,51 @@ test('proven unchanged mounted model sources do not rebuild at elapsed deadlines
   }
 })
 
+test('a native worktree observation identity fault reaches the warm owner as redacted health', installedHost, async t => {
+  let failure, failed = 0
+  const f = await ownerFixture(t, ports => {
+    const authorize = ports.authorizeCaller.bind(ports)
+    ports.authorizeCaller = (...args) => {
+      if (failure && args[1] === 'root') {
+        const error = failure; failure = undefined; failed++
+        throw error
+      }
+      return authorize(...args)
+    }
+  })
+  await f.next(); await setImmediate(); await f.next()
+  const before = f.reads()
+  failure = new Error('private fixture failing before tracked observation')
+  await f.runtime.postExecute(caller('root'), { agent: f.root, name: 'create_worktree', callId: 'obs-fault', rootCallId: 'obs-fault' },
+    { isError: false, value: { path: '/fixture/new-observation', branch: 'pending', baseCommit: 'a'.repeat(40), repositoryRoot: '/fixture/repo' } }, '1:2')
+  assert.equal(failed, 1, 'composing the identity fault must not require a durable CAS or native change')
+  const [text] = await f.next()
+  assert.match(text, /worktree-observations-unavailable/)
+  assert.doesNotMatch(text, /private fixture|new-observation/)
+  assert(f.reads() > before, 'the new owner health reaches a real model projection in the same elapsed interval')
+})
+
+test('an unattributed observation failure enters the owner cut only after its creator is verified', installedHost, async t => {
+  let failCreator = false
+  const f = await ownerFixture(t, ports => {
+    const authorize = ports.authorizeCaller.bind(ports)
+    ports.authorizeCaller = (...args) => {
+      if (failCreator && args[1] === 'child') { failCreator = false; throw new Error('private attribution fixture') }
+      return authorize(...args)
+    }
+  })
+  await f.next(); await setImmediate(); await f.next()
+  failCreator = true
+  await f.runtime.postExecute(caller('child'), { agent: f.child, name: 'create_worktree', callId: 'unattributed', rootCallId: 'unattributed' },
+    { isError: false, value: { path: '/fixture/unattributed', branch: 'pending', baseCommit: 'a'.repeat(40), repositoryRoot: '/fixture/repo' } }, '1:2')
+  assert.equal(failCreator, false)
+  assert.deepEqual(await f.next(), [], 'the owner cannot claim failure coverage from an unrelated source hint')
+  await f.runtime.readSession(caller('child'), 'child', signal())
+  const [text] = await f.next()
+  assert.match(text, /worktree-observations-unavailable/)
+  assert.doesNotMatch(text, /private attribution fixture/)
+})
+
 test('a different owner registering and writing does not dirty the current model proof', installedHost, async t => {
   const f = await ownerFixture(t)
   await f.next(); await setImmediate(); await f.next()
