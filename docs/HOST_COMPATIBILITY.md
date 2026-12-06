@@ -1,5 +1,14 @@
 # DSH 宿主版本兼容性核对
 
+## 0.24.0-alpha.12：精确适配 DSH 0.2.3-alpha.4
+
+[上游发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.4)的固定源码为 [`da0d9842537f4ce472691d53ad9467eaa5a0b0a8`](https://github.com/deepseek-ai/deepseek-harness/commit/da0d9842537f4ce472691d53ad9467eaa5a0b0a8)。要求精确 `engines.dsh: 0.2.3-alpha.4`；Node `^24.22.3 || >=26.13.1` 不变，兼容验收使用 Node 24.22.3。alpha.3 用户应继续使用此前兼容的插件版本，不替换稳定版。
+
+- [Session Store](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/upgrade-guide/v0.2.3-alpha.3/session-store-package/guide.zh.md) 与 [Session Data](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/upgrade-guide/v0.2.3-alpha.3/session-data-package/guide.zh.md)：运行时 `Session` 类从 Store 导入，公开接口仍来自 Session 包；保留真实实例、会话注册与授权判断。既有 `ctx.sessions.flush(session)` 检查点语义不变。官方 [Base 组合](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/bundle/base/cordis.patch.yml) 已挂 Store 与持久化数据 provider，插件不新增组合行。隔离夹具按 [Session Data 构造](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/upgrade-guide/v0.2.3-alpha.3/session-construction-data/guide.zh.md) 调整。
+- [嵌套工具执行](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/upgrade-guide/v0.2.3-alpha.3/tool-call-parent/guide.zh.md)的 parent 现携带 token 和执行环境；接入原生 PTC 的测试按宿主形状传递，原有 OFF、旧调用重验及回放边界不变。插件工具仍为[宿主本地执行](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/tools/src/contracts.ts#L108-L139)，不支持实验性 SSH 执行环境，也不将环境或 header 路径当作工作树强绑定的证明。
+- Cordis/Schemastery/Loader 对齐 alpha.4 的公开包版本。本包不依赖 [emit 的首错或已注销监听器继续执行](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/upgrade-guide/v0.2.3-alpha.3/cordis-emit-error-isolation/guide.zh.md)，不改事件或持久化协议。Web 继续使用宿主 [ui-react provider](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/client/ui-react/README.zh.md) 提供的共享 React 19.3；没有使用移除的面板 indicator 或变更的 chat node presentation hook。
+- Skills 仍从本地归档按原渠道与优先级分发；不修改 vendor、业务数据或现有 Profile。隔离客户端和 Headless 验证不是生产 Web 页面验收。
+
 ## 0.24.0-alpha.3：精确适配 DSH 0.2.3-alpha.3
 
 [上游发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.3)，固定源码 `841f76d3c51966375ebed9b25512ebce4ac02079`。要求精确 `engines.dsh: 0.2.3-alpha.3`，Node 门槛仍是 `^24.22.3 || >=26.13.1`；实测以 Node 24.22.3 为准，不放宽到其他 DSH 预发行。

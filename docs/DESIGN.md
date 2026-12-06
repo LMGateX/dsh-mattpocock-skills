@@ -12,6 +12,10 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 0.24.0-alpha.12：DSH 0.2.3-alpha.4 兼容发版（2026-12-06）
+
+按所有者要求，从[官方固定发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.4)核对源码，在隔离工作树迁移本包使用的公开 Host／Client 接口，并仅声明精确的 DSH `0.2.3-alpha.4`；Node 门槛不变。迁移 Session 运行时归属时保留原生实例边界，不用模拟对象获得持久化或授权资格。保持业务数据、持久格式、vendor、channel 与 provider 优先级不变。通过[发版门禁](IMPLEMENTATION_PLAN.md#dsh-alpha4-gates)后非强制推送并发布 GitHub 预发布；不安装到本机现有 DSH/Profile、不变更生产数据、不重启服务、不 npm publish。
+
 ## 模型工具诊断与窄读（2026-12-03，alpha.11）
 
 [工具契约和门禁](<MODEL_TOOL_DIAGNOSTICS.md>)固定插件负责的修复：可执行注入、可操作且不泄露的输入诊断，以及在现行授权顺序内验证后按来源选择读取。保持模型工具、输出界限、源事实、关闭状态与授权/持久语义；不修补 DSH 或以宿主错误计数代替插件错误。所有者授权隔离实施、推送、发版及同一归档本机安装，不包含自动重启、生产迁移或 npm 发布。

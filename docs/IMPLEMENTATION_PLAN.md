@@ -4,6 +4,15 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="dsh-alpha4-gates"></a>
+
+## DSH 0.2.3-alpha.4：隔离适配与发版门禁
+
+1. 核对官方标签与公开 SDK 的 Session Store／Data、Cordis、工具执行、客户端模块接口；只迁移有实际使用的接口，记录未涉及的范围。
+2. 在独立工作树固定 SDK 及包门禁；迁移夹具到真实的 Session 数据与工具注册接口，保持原有业务断言；跑精确 Host／Client 类型、全量源码、锁定 vendor 与生成物校验。
+3. 冻结候选源码，用同一归档跑严格制品与本地临时 profile 上的 stable／beta 原生 Headless，核对源码与归档的 registry；测试不需要生产 profile 或模型凭据。
+4. 全绿后非强制原子推送主线与新 annotated tag，创建不替换稳定 latest 的 GitHub 预发布，下载五资产逐件回验。未授权本机/profile 安装、服务重启或生产迁移。
+
 ## alpha.11 模型工具诊断与窄读
 
 按[固定契约](<MODEL_TOOL_DIAGNOSTICS.md>)分三条独立源码验收：模型可见引导、挂载工具诊断与宿主 schema、受权选择读取与性能。各以已有公开 seam 做 RED→GREEN；应用后合并验证有效输入/续读、授权与取消、模型 SDK、全量测试和严格输出。精确归档和离线/无凭据 Host 门禁通过后，先 push/tag 与 GitHub 预发布，下载同一归档回验，最后本机安装核实，不中断现有服务。

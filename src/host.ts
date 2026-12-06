@@ -17,8 +17,9 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { Session as NativeSession } from '@deepseek-ai/dsh-session-store'
+import type { Session, SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { DomainSpec, Domain } from '@deepseek-ai/dsh-storage-domain'
@@ -1697,7 +1698,7 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
       // descriptor is authoritative. Only a successfully folded positive fact survives
       // later appends on that exact host Session. Session-like adapters, absence and
       // unsupported descriptors retain the exact-generation fallback below.
-      if (Number.isSafeInteger(seq) && seq >= 0 && cached?.session.deref() === live && (cached.agent === undefined ? agent === undefined : agent !== undefined && cached.agent.deref() === agent) && (cached.seq === seq || live instanceof Session && cached.facts.hasDescriptor && seq > cached.seq) && cached.fingerprint === key) return cached.facts
+      if (Number.isSafeInteger(seq) && seq >= 0 && cached?.session.deref() === live && (cached.agent === undefined ? agent === undefined : agent !== undefined && cached.agent.deref() === agent) && (cached.seq === seq || live instanceof NativeSession && cached.facts.hasDescriptor && seq > cached.seq) && cached.fingerprint === key) return cached.facts
       liveIdentities.delete(sessionId)
       const facts = Object.freeze({ header, hasDescriptor: header.origin === 'subagent' && !!header.parentSession && foldSubagentDescriptor(live.ownEvents()) !== undefined })
       if (Number.isSafeInteger(seq) && seq >= 0) {
@@ -2284,7 +2285,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // This is a workspace *locator*, not a remembered workspace check or permission.
       // Only a registered live owner can use it to do the workspace IO before the
       // one fresh state read that proves both retained ownership and current policy.
-      if (hint?.session.deref() !== session || !(session instanceof Session) || session.header.origin === 'subagent') return undefined
+      if (hint?.session.deref() !== session || !(session instanceof NativeSession) || session.header.origin === 'subagent') return undefined
       const nativeIdentity = sessionStillRegistered(agent, session)
       const control = signal === undefined ? lifetime.signal : AbortSignal.any([signal, lifetime.signal])
       try {
@@ -2334,7 +2335,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
       if (!proofCurrent()) return undefined
       const { policy } = fallback
-      if (session instanceof Session && session.header.origin !== 'subagent') stepWorkspaceHints.set(agent, { session: new WeakRef(session), workspaceId: policy.controlWorkspaceId })
+      if (session instanceof NativeSession && session.header.origin !== 'subagent') stepWorkspaceHints.set(agent, { session: new WeakRef(session), workspaceId: policy.controlWorkspaceId })
       return { policy, proofCurrent }
     }
     const collaborationForAgent = async (agent: Agent | undefined, signal?: AbortSignal): Promise<boolean> => {
@@ -2494,7 +2495,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           const session = actualAgent.session
           // SDK SessionSurface generations advance on replacements and content projections,
           // but a pure append cannot remove or rewrite an already visible frozen message.
-          const surface = session instanceof Session && immutableSnapshots.has(message) ? session.surface : undefined
+          const surface = session instanceof NativeSession && immutableSnapshots.has(message) ? session.surface : undefined
           const generation = surface?.contentGeneration, size = surface?.nodes.length
           const proof = surface === undefined ? undefined : snapshotProofs.get(message)
           if (proof?.agent === actualAgent && proof.session === session && proof.generation === generation
@@ -3051,7 +3052,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // nested dispatches); all of them share the same turn:step identity, which is the delivery step.
     const warnedReplay = new WeakMap<Session, Set<string>>()
     const reconcileSilentReplay = (agent: Agent, turn: number, step: number): boolean => {
-      if (!(agent.session instanceof Session)) return false
+      if (!(agent.session instanceof NativeSession)) return false
       const warn = (reason: string) => {
         let warned = warnedReplay.get(agent.session)
         if (warned === undefined) { warned = new Set(); warnedReplay.set(agent.session, warned) }
