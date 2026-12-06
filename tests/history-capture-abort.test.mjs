@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { actualAgent, caller, deferred, fixture, loadSDK, mountedFixture, policy, signal, ticket, workflow } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
 const propose = (f, agent, control, messages, step) => f.ctx.waterfall('agent/pre-step', {
   agent, messages, turn: 1, step, signal: control,
@@ -80,7 +80,7 @@ test('mounted pre-step abort frees the FIFO while an open worktree registry quer
   const f = await mountedFixture(t, { futureNativeActivityKnown: true, runtimeCreated(_, runtimePorts) { ports = runtimePorts }, configureBeforeMount({ root, agents }) {
     const other = actualAgent('other')
     agents.set(other.id, other)
-    for (const agent of [root, other]) agent.session = Session.create(agent.id, [], agent.session.header)
+    for (const agent of [root, other]) agent.session = createTestSession(agent.id, [], agent.session.header)
   } })
   const otherAgent = f.agents.get('other'), other = caller('other')
   const open = ports.openUnitStorage.bind(ports)
@@ -149,7 +149,7 @@ test('mounted pre-step abort frees the FIFO while an open worktree registry quer
 test('mounted capture does not start an unsubmitted history CAS after the owner policy is no longer current', { timeout: 8000 }, async t => {
   const f = await mountedFixture(t, { enabledNativeCounter: true, configureBeforeMount({ root, agents }) {
     const parent = actualAgent('other')
-    for (const agent of [root, parent]) agent.session = Session.create(agent.id, [], agent.session.header)
+    for (const agent of [root, parent]) agent.session = createTestSession(agent.id, [], agent.session.header)
     agents.set(parent.id, parent)
   } })
   const ports = f.mounted.ports, open = ports.openUnitStorage.bind(ports)
@@ -187,7 +187,7 @@ test('mounted capture does not start an unsubmitted history CAS after the owner 
   try {
     await entered.promise
     const replacement = actualAgent(f.root.id, { parent: 'other', managed: true })
-    replacement.session = Session.create(replacement.id, [], replacement.session.header)
+    replacement.session = createTestSession(replacement.id, [], replacement.session.header)
     replacement.session.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'fixture' })
     f.agents.set(replacement.id, replacement)
     assert.equal(await ports.readSessionPolicy(f.root.id, signal()), undefined)

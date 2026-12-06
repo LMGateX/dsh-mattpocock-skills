@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { actualAgent, caller, deferred, loadSDK, mountedFixture, policy, signal } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
 
 async function mounted(t) {
@@ -11,7 +11,7 @@ async function mounted(t) {
   const f = await mountedFixture(t, {
     enabledNativeCounter: true,
     configureBeforeMount({ root, agents }) {
-      for (const agent of [root, other]) agent.session = Session.create(agent.id, [], agent.session.header)
+      for (const agent of [root, other]) agent.session = createTestSession(agent.id, [], agent.session.header)
       agents.set(other.id, other)
     },
   })
@@ -128,7 +128,7 @@ test('a completed worktree query cannot publish when the owner lineage changes d
   try {
     await entered.promise
     const replacement = actualAgent(f.root.id, { parent: f.other.id, managed: true })
-    replacement.session = Session.create(replacement.id, [], replacement.session.header)
+    replacement.session = createTestSession(replacement.id, [], replacement.session.header)
     replacement.session.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'fixture' })
     f.agents.set(replacement.id, replacement)
   } finally { release.resolve(); await rejected }

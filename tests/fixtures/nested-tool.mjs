@@ -1,5 +1,6 @@
-// Test-only adapter: model-direct calls go through the selected root. For mechanical
-// nested probes that supply a real parent token, use the public staged pipeline.
+// Model-direct calls go through the selected root. Synthetic nested probes use
+// the public staged pipeline with the real outer { token, environment }; they
+// exercise SDK dispatch but do not run the PTC registry or interpreter.
 export async function executeRegistryTool(ctx, input, load) {
   if (input.parent === undefined) {
     const batch = await ctx.tools.execute({

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fixture, operator, signal, caller, actualAgent, policy, deferred, loadSDK, host } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const descriptorData = { version: 3, mode: 'continuable', provider: 'spawn', label: 'synthetic' }
 function realSession(id = 'old-child', options = {}) {
-  return Session.create(id, options.seed ?? [], { id, version: 4, createdAt: 0, cwd: '/fixture',
+  return createTestSession(id, options.seed ?? [], { id, version: 4, createdAt: 0, cwd: '/fixture',
     isSeeded: options.inheritedEventCount !== undefined, origin: 'subagent', parentSession: 'root', delegationDepth: 1,
     ...options.header }, options.inheritedEventCount)
 }
@@ -98,8 +98,8 @@ for (const count of [1000, 4000]) test('trusted RC1 live first descriptor surviv
     assert.equal((await read(first.version)).status, 'unchanged')
   }
   assert.equal(work.reads, 1, 'ordinary appends cannot replace the first owned descriptor')
-  assert.equal(work.slots, count + 1, 'only the first verification materializes the owned range, including seed marker')
-  t.diagnostic(JSON.stringify({ initialEvents: count + 1, appendReadPairs: 5, materializations: work.reads, slots: work.slots }))
+  assert.equal(work.slots, count, 'only the first verification materializes the entire owned range')
+  t.diagnostic(JSON.stringify({ initialEvents: count, appendReadPairs: 5, materializations: work.reads, slots: work.slots }))
 })
 
 test('RC1 Session snapshots descriptor input and later descriptors cannot rewrite the first', async t => {
@@ -114,9 +114,9 @@ test('RC1 Session snapshots descriptor input and later descriptors cannot rewrit
   assert.deepEqual(await f.ports.authority.resolveSession(session.id), { kind: 'managed-child', parentSessionId: 'root' })
   assert.equal(work.reads, 1, 'supported first descriptor remains authoritative')
   const facts = await f.ports.sessionFacts(session.id, signal())
-  assert.equal(facts.events.length, 3, 'public sessionFacts still returns the complete owned log')
-  assert.equal(facts.events[1].data.mode, 'continuable', 'append detached and froze the establishing payload')
-  assert.equal(Object.isFrozen(facts.events[1].data), true)
+  assert.equal(facts.events.length, 2, 'public sessionFacts still returns the complete owned log')
+  assert.equal(facts.events[0].data.mode, 'continuable', 'append detached and froze the establishing payload')
+  assert.equal(Object.isFrozen(facts.events[0].data), true)
   assert.equal(host.classifySession(facts).kind, 'managed-child', 'fresh fold agrees with the positive fast path')
 })
 
@@ -427,15 +427,16 @@ test('deep cold lineage reuses facts but never removes the cycle/excessive-depth
 test('public SessionQuery and JSONL handle provide a real cold source proof, not a claimed host version', { skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'set DSH_CONTROLS_HOST_ROOT for isolated installed-host JSONL probe' }, async t => {
   const { mkdtemp } = await import('node:fs/promises'), { tmpdir } = await import('node:os'), { join } = await import('node:path')
   const { Context } = await loadSDK('@deepseek-ai/cordis')
-  const { Session, SessionStore } = await loadSDK('@deepseek-ai/dsh-session')
+  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
   const { SessionQueryEngine } = await loadSDK('@deepseek-ai/dsh-session-query')
   const jsonl = await loadSDK('@deepseek-ai/dsh-session-persistence-jsonl')
   const ctx = new Context(), store = new SessionStore(ctx)
   const directory = await mkdtemp(join(tmpdir(), 'performance-host-identity-jsonl-'))
   const backend = ctx.plugin(typeof jsonl.apply === 'function' ? jsonl : jsonl.default, { root: directory, compression: 'none' }); await backend
   t.after(() => backend.dispose())
+  await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
   const query = new SessionQueryEngine(ctx)
-  const source = Session.create('old-child', [], { id: 'old-child', version: 4, createdAt: 0, cwd: '/fixture', isSeeded: false, origin: 'subagent', parentSession: 'root', delegationDepth: 1 })
+  const source = createTestSession('old-child', [], { id: 'old-child', version: 4, createdAt: 0, cwd: '/fixture', isSeeded: false, origin: 'subagent', parentSession: 'root', delegationDepth: 1 })
   source.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'fixture' })
   for (let turn = 1; turn <= 2000; turn++) { source.append('turn/start', { turn }); source.append('turn/end', { turn, reason: 'completed' }) }
   const persistence = ctx.sessionPersistence, writer = await persistence.create(source.header)

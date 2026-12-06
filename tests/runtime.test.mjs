@@ -165,11 +165,11 @@ test('actual installed host runs the native subagent directly; no execute wrappe
   assert.equal(snap.windows.runtimeKnowledge.known, false)
 })
 
-test('PTC nested native subagent dispatch is observed once and injects the current state', async t => {
+test('synthetic nested native subagent dispatch is observed once; the next step injects current state', async t => {
   const f = await mountedFixture(t, { futureNativeActivityKnown: true })
   await f.runtime.savePolicy(operator, policy(), 0, signal())
-  let nestedParent, created = 0
-  f.ctx.tools.register(sdk.defineTool({ name: 'subagent', description: 'mechanical PTC native target', parameters: {},
+  let parent, nestedParent, created = 0
+  f.ctx.tools.register(sdk.defineTool({ name: 'subagent', description: 'mechanical nested native target', parameters: {},
     output: { schema: { type: 'null' }, render: () => [] }, async execute(_, exec) {
       nestedParent = exec.parent
       created += 1
@@ -178,14 +178,16 @@ test('PTC nested native subagent dispatch is observed once and injects the curre
       await f.runtime.created(caller(child.id), exec.signal, child)
       return null
     } }))
-  f.ctx.tools.register(sdk.defineTool({ name: 'ptc_outer', description: 'mechanical PTC outer tool', parameters: {},
+  f.ctx.tools.register(sdk.defineTool({ name: 'ptc_outer', description: 'mechanical outer tool for a synthetic nested call', parameters: {},
     output: { schema: { type: 'json' }, render: () => [] }, async execute(_, exec) {
+      parent = { token: exec.token, environment: exec.environment }
       return executeRegistryTool(f.ctx, { name: 'subagent', arguments: {}, callId: 'ptc-nested-native',
-        rootCallId: exec.rootCallId, parent: exec.token, agent: exec.agent, signal: exec.signal }, loadSDK)
+        rootCallId: exec.rootCallId, parent, agent: exec.agent, signal: exec.signal }, loadSDK)
     } }))
   const result = await f.execute('ptc_outer')
   assert.equal(result.isError, false)
-  assert(nestedParent, 'the nested call keeps the outer PTC token as its parent')
+  assert.equal(nestedParent?.token, parent.token, 'the nested call keeps the outer execution token')
+  assert.equal(nestedParent.environment, parent.environment, 'the nested call carries the outer target')
   assert.equal(created, 1, 'one nested native dispatch creates one child')
   const snap = await f.runtime.readSession(caller('root'), 'root', signal())
   assert.equal(snap.windows.S.used, 1)

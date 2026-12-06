@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { test } from 'node:test'
 import { fixture, mountedFixture, loadSDK, caller, policy, signal, actualAgent } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
-const sessionSdk = await loadSDK('@deepseek-ai/dsh-session')
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const waitFor = async (predicate, what = 'condition') => {
@@ -21,7 +21,7 @@ const child = (id, status, parent = 'root') => {
 const catalogRow = id => ({ kind: 'child', id, mode: 'continuable', activity: 'running', hasChildren: false })
 /** Real SDK Session events: append/validate/freeze produce the published turn/end shape. */
 const turnLog = (turn, reason, openOnly = false) => {
-  const session = sessionSdk.Session.create('log-' + turn)
+  const session = createTestSession('log-' + turn)
   session.append('turn/start', { turn })
   if (!openOnly) session.append('turn/end', { turn, reason })
   return session.snapshotEvents()
@@ -83,7 +83,7 @@ test('an error turn/end on a lost counted child opens one item with the publishe
 test('plugin-owned model health and admitted snapshots omit raw native failures, not native input', async t => {
   const code = 'SYNTHETIC-NATIVE-CODE', message = 'SYNTHETIC-NATIVE-BACKEND-TEXT'
   const { f, notices, read } = await outcomeFixture(t, { logs: new Map([['worker', errorLog(3, code, message)]]) })
-  f.root.session = sessionSdk.Session.create(f.root.id, [], f.root.session.header)
+  f.root.session = createTestSession(f.root.id, [], f.root.session.header)
   lose(f)
   await waitFor(() => notices.length === 1, 'native failure was observed')
   const remote = await read()
@@ -290,7 +290,7 @@ test('a readable log with no turn/end reports unobservable with the last observe
 
 for (const reason of [{ kind: 'completed' }, { kind: 'error', error: { code: 'PREVIOUS', message: 'previous turn failed' } }]) {
   test('a lost counted child with an open turn never borrows its earlier ' + reason.kind + ' outcome', async t => {
-    const session = sessionSdk.Session.create('worker')
+    const session = createTestSession('worker')
     session.append('turn/start', { turn: 1 })
     session.append('turn/end', { turn: 1, reason })
     const start = session.append('turn/start', { turn: 2 })
@@ -314,7 +314,7 @@ for (const reason of [{ kind: 'completed' }, { kind: 'error', error: { code: 'PR
 test('a native end keeps the exact run outcome but never enriches it from an earlier run', async t => {
   const { f, notices, read } = await outcomeFixture(t)
   const worker = f.agents.get('worker')
-  const session = sessionSdk.Session.create(worker.id, [], worker.session.header)
+  const session = createTestSession(worker.id, [], worker.session.header)
   session.append('subagent/descriptor', worker.session.ownEvents()[0].data)
   worker.session = session
   session.append('turn/start', { turn: 1 })

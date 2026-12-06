@@ -7,6 +7,7 @@ import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { operatorPeer } from './fixtures/peer.mjs'
+import { mountTestSession } from './fixtures/session-sdk.mjs'
 import { executeModelTool, executeRegistryTool } from './fixtures/nested-tool.mjs'
 
 // Explicit installed-SDK probes: no profile, GUI, server, AgentLoop or model.
@@ -30,7 +31,7 @@ if (hostRoot) {
   })
   api = await import('../src/host.ts')
   load = name => import(pathToFileURL(hostRequire.resolve(name)).href)
-  sdk = { ...await load('@deepseek-ai/cordis'), ...await load('@deepseek-ai/dsh-typert-registry'), ...await load('@deepseek-ai/dsh-api-gateway'), ...await load('@deepseek-ai/dsh-storage-domain'), ...await load('@deepseek-ai/dsh-tools'), ...await load('@deepseek-ai/dsh-session'), ...await load('@deepseek-ai/dsh-util-values'), ...await load('@deepseek-ai/dsh-system-prompt'), ...await load('@deepseek-ai/dsh-llm') }
+  sdk = { ...await load('@deepseek-ai/cordis'), ...await load('@deepseek-ai/dsh-typert-registry'), ...await load('@deepseek-ai/dsh-api-gateway'), ...await load('@deepseek-ai/dsh-storage-domain'), ...await load('@deepseek-ai/dsh-tools'), ...await load('@deepseek-ai/dsh-session-store'), ...await load('@deepseek-ai/dsh-util-values'), ...await load('@deepseek-ai/dsh-system-prompt'), ...await load('@deepseek-ai/dsh-llm') }
 }
 const signal = () => new AbortController().signal
 function agent(id = 'owner', origin, parentSession) {
@@ -170,9 +171,11 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
     async created() {}, async observe(event) { events.push(event) }, async preStep() { return [owned] },
     async postExecute() {}, context() { return '' }, async dispose() { events.push({ kind: 'runtime-dispose' }) }, ...runtimeExtras,
   }
-  const mounted = await api.mountHost(ctx, { createRuntime: async ports => { factorySetup?.(ports, runtime, ctx, f.owner); return runtime } })
+  const mounted = await api.mountHost(ctx, { createRuntime: async ports => { await factorySetup?.(ports, runtime, ctx, f.owner); return runtime } })
   const gateway = new sdk.TypertGatewayService(ctx, {})
-  t.after(async () => { await mounted.dispose(); await domainFacility.closeAll() })
+  t.after(async () => {
+    try { await mounted.dispose(); await domainFacility.closeAll() } finally { await ctx.fiber.dispose() }
+  })
   const invoke = (method, args = {}, peer = operator) => gateway.invoke({ namespace: 'mattpocockControls', method, args, peer, signal: signal() })
   return { ctx, mounted, gateway, invoke, calls, events, owner: f.owner, owned, units, runtime }
 }
@@ -621,7 +624,7 @@ test('owned notifications never activate cold owners and accepted attempts have 
 })
 test('notification acknowledgement waits for real native SessionStore durable checkpoint after user/message append', options, async t => {
   const f = await collaborationAssembly(t), inbox = [], acknowledgements = [], buffered = [], persisted = []
-  const store = new sdk.SessionStore(f.ctx), session = store.create('owner', { meta: { cwd: '/fixture' } })
+  const session = await mountTestSession(f.ctx, new sdk.SessionStore(f.ctx), 'owner', { cwd: '/fixture' })
   f.owner.session = session; f.owner.steer = message => inbox.push(message)
   f.runtime.notificationCommitted = async (...args) => { assert.equal(persisted.length, 1); acknowledgements.push(args) }
   let startedResolve, release, ackResolve
@@ -643,7 +646,7 @@ test('notification acknowledgement waits for real native SessionStore durable ch
 })
 test('append without a persistence participant is not a notification acknowledgement', options, async t => {
   const f = await collaborationAssembly(t), inbox = [], acknowledgements = []
-  const store = new sdk.SessionStore(f.ctx), session = store.create('owner', { meta: { cwd: '/fixture' } })
+  const session = await mountTestSession(f.ctx, new sdk.SessionStore(f.ctx), 'owner', { cwd: '/fixture' })
   f.owner.session = session; f.owner.steer = message => inbox.push(message)
   f.runtime.notificationCommitted = async (...args) => acknowledgements.push(args)
   await f.mounted.ports.notifyOwner(notificationInput, signal())
@@ -654,7 +657,7 @@ test('append without a persistence participant is not a notification acknowledge
 
 test('durability rejection or a model-owned receipt claim never acknowledges an owned notice', options, async t => {
   const f = await collaborationAssembly(t), inbox = [], acknowledgements = []
-  const store = new sdk.SessionStore(f.ctx), session = store.create('owner', { meta: { cwd: '/fixture' } })
+  const session = await mountTestSession(f.ctx, new sdk.SessionStore(f.ctx), 'owner', { cwd: '/fixture' })
   f.owner.session = session; f.owner.steer = message => inbox.push(message)
   f.runtime.notificationCommitted = async (...args) => acknowledgements.push(args)
   let checkpoints = 0
@@ -820,8 +823,8 @@ test('startup background notification waits for real receipt registration before
   const acknowledgements = [], ack = new Promise(resolve => { ackResolve = resolve })
   const f = await collaborationAssembly(t, {
     async notificationCommitted(...args) { acknowledgements.push(args); ackResolve() },
-  }, (ports, _runtime, ctx, owner) => {
-    const store = new sdk.SessionStore(ctx), session = store.create('owner', { meta: { cwd: '/fixture' } })
+  }, async (ports, _runtime, ctx, owner) => {
+    const session = await mountTestSession(ctx, new sdk.SessionStore(ctx), 'owner', { cwd: '/fixture' })
     owner.session = session
     ctx.on('session/flush', async actual => { assert.equal(actual, session) })
     owner.steer = message => { assert.equal(ready, true); session.append('user/message', message, { surfaceOp: 'append' }) }

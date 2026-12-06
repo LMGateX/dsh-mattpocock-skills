@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate as nextImmediate } from 'node:timers/promises'
-import { caller, deferred, loadSDK, mountedFixture, operator, policy, signal, workflow } from './fixtures/runtime-host.mjs'
+import { caller, deferred, mountedFixture, operator, policy, signal, workflow } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const decision = {
   action: 'put-decision', operationId: 'decision-write', expectedRevision: 1, workflowId: 'flow', decisionId: 'D',
@@ -212,10 +213,9 @@ for (const outcome of ['committed', 'receipt lost', 'conflict']) {
 }
 
 test('settled record replay and revision rejection keep a proven model cut warm without issuing a CAS', async t => {
-  const { Session } = await loadSDK('@deepseek-ai/dsh-session')
   const timings = []
   const f = await mountedRecords(t, workflow, {
-    configureBeforeMount({ root }) { root.session = Session.create(root.id, [], root.session.header) },
+    configureBeforeMount({ root }) { root.session = createTestSession(root.id, [], root.session.header) },
     runtimeCreated(_runtime, ports) { ports.reportConsumptionTiming = sample => { timings.push(sample) } },
   })
   const apply = command => f.runtime.applyInstrument(caller('root'), 'root', command, signal())

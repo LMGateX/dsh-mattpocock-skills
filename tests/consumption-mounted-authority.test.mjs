@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { caller, core, deferred, loadSDK, mountedFixture, operator, policy, sdk, signal, ticket, workflow } from './fixtures/runtime-host.mjs'
+import { createTestSession, mountTestSession } from './fixtures/session-sdk.mjs'
 
-const { Session, SessionStore } = await loadSDK('@deepseek-ai/dsh-session')
+const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
 const { WorkspaceRegistry } = await loadSDK('@deepseek-ai/dsh-workspace')
 
@@ -14,9 +15,9 @@ async function ready(t, { nativeRegistration = false, scopedWorkspaceService = f
   const fixture = await mountedFixture(t, {
     futureNativeActivityKnown: true,
     runtimeCreated(_runtime, ports) { runtimePorts = ports },
-    configureBeforeMount({ ctx, root }) {
-      root.session = nativeRegistration ? new SessionStore(ctx).create(root.id, { meta: { cwd: '/fixture' } })
-        : Session.create(root.id, [], root.session.header)
+    async configureBeforeMount({ ctx, root }) {
+      root.session = nativeRegistration ? await mountTestSession(ctx, new SessionStore(ctx), root.id, { cwd: '/fixture' })
+        : createTestSession(root.id, [], root.session.header)
       if (coldParent) ctx.provide('sessionPersistence', { identity: Symbol('fixture-current'),
         async stat(id) { return id === root.id ? { header: root.session.header, revision: 'fixture-parent-revision' } : undefined } })
       const row = ctx.workspaceRegistry.get('W')
@@ -97,7 +98,7 @@ for (const loss of ['workspace policy', 'Session identity', 'workspace identity'
       if (loss === 'workspace policy') {
         await f.runtime.savePolicy(operator, { ...policy(), workspaceOverrides: { W: { workspace: { enabled: false } } } }, 1, signal())
       } else if (loss === 'Session identity') {
-        f.root.session = Session.create(f.root.id, [], f.root.session.header)
+        f.root.session = createTestSession(f.root.id, [], f.root.session.header)
       } else if (loss === 'workspace identity') {
         f.ctx.workspaceRegistry.get = () => undefined
       } else {
@@ -168,7 +169,7 @@ for (const lost of ['the native registration', 'the exact registered Session', '
       if (lost === 'the mounted controls source') await f.ctx.storageDomain.get('mattpocock_controls').close()
       else {
         const get = f.ctx.sessions.get.bind(f.ctx.sessions)
-        const nextSession = lost === 'the native registration' ? undefined : Session.create(f.root.id, [], f.root.session.header)
+        const nextSession = lost === 'the native registration' ? undefined : createTestSession(f.root.id, [], f.root.session.header)
         t.mock.method(f.ctx.sessions, 'get', id => id === f.root.id ? nextSession : get(id))
       }
       assert.deepEqual([...before], [f.peer], 'retaining the copied proposal must not authorize stale facts')
@@ -186,7 +187,7 @@ for (const lost of ['owner workspace', 'registered parent Session', 'cold parent
     const f = await ready(t, { nativeRegistration: !coldParent, coldParent })
     const { runtime, child } = f
     const descriptor = child.session.ownEvents()[0]
-    child.session = Session.create(child.id, [], child.session.header)
+    child.session = createTestSession(child.id, [], child.session.header)
     child.session.append(descriptor.type, descriptor.data)
     let sequence = 0
     const apply = async command => {
@@ -204,7 +205,7 @@ for (const lost of ['owner workspace', 'registered parent Session', 'cold parent
       if (lost === 'owner workspace') f.ctx.workspaceRegistry.get = () => undefined
       else if (coldParent) f.ctx.sessionPersistence = { identity: Symbol('fixture-replacement'), async stat() { return undefined } }
       else {
-        const replacement = Session.create(f.root.id, [], f.root.session.header)
+        const replacement = createTestSession(f.root.id, [], f.root.session.header)
         const get = f.ctx.sessions.get.bind(f.ctx.sessions)
         t.mock.method(f.ctx.sessions, 'get', id => id === f.root.id ? replacement : get(id))
       }

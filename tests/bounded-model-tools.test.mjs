@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { createHash } from 'node:crypto'
 import { actualAgent, caller, mountedFixture, operator, policy, signal, workflow, sdk, loadSDK, deferred } from './fixtures/runtime-host.mjs'
 import { executeModelTool, executeRegistryTool } from './fixtures/nested-tool.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const enableWorkspace = (f, features = {}) => f.saveEnabledFixturePolicy({ extensionEnabled: true, defaults: {}, workspaceOverrides: { W: { workspace: { enabled: true }, ...features } } })
 
@@ -49,13 +50,16 @@ test('actual mounted decision receipts retain exact candidate and historical ado
   assert.deepEqual(replay.recommendation, adopted.recommendation)
   assert.equal(replay.currentRecommendationSupport.status, 'not-eligible')
   assert.equal((await f.runtime.readSession(operator, 'root', signal())).records.decisions[0].value.result, 'Human correction')
-  let nestedParent
+  let parent, nestedParent
   f.ctx.on('tools/post-execute', async (exec, result, next) => { if (exec.name === 'mattpocock_record' && exec.parent !== undefined) nestedParent = exec.parent; return next() })
   f.ctx.tools.register(sdk.defineTool({ name: 'recommendation_nested', description: 'mechanical actual nested recommendation receipt probe', parameters: {}, output: { schema: { type: 'json' }, render: () => [] }, async execute(_, exec) {
-    return value(await executeRegistryTool(f.ctx, { name: 'mattpocock_record', arguments: { request: { action: 'apply', command } }, callId: 'nested-adopt', rootCallId: exec.rootCallId, parent: exec.token, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK))
+    parent = { token: exec.token, environment: exec.environment }
+    return value(await executeRegistryTool(f.ctx, { name: 'mattpocock_record', arguments: { request: { action: 'apply', command } }, callId: 'nested-adopt', rootCallId: exec.rootCallId, parent, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK))
   } }))
   const nested = await f.execute('recommendation_nested')
-  assert.notEqual(nested.isError, true); assert.ok(nestedParent)
+  assert.notEqual(nested.isError, true)
+  assert.equal(nestedParent?.token, parent.token)
+  assert.equal(nestedParent.environment, parent.environment)
   assert.deepEqual(nested.value.recommendation, adopted.recommendation)
   assert.equal(nested.value.currentRecommendationSupport.status, 'not-eligible')
   assert.equal(writes, 2, 'only original adoption and real human correction write; replays/projection failure never reexecute business effects')
@@ -341,8 +345,7 @@ test('long status-count dimensions are recoverable as exact authorized stable cu
 })
 
 test('resource failure detail is redacted in current, historical and admitted model projections only', async t => {
-  const {Session}=await loadSDK('@deepseek-ai/dsh-session')
-  const f=await mountedFixture(t,{configureBeforeMount({root}){root.session=Session.create(root.id,[],root.session.header)}})
+  const f=await mountedFixture(t,{configureBeforeMount({root}){root.session=createTestSession(root.id,[],root.session.header)}})
   await enableWorkspace(f)
   const who=await f.runtime.readModelIdentity(caller('root'),'root',signal())
   const {createResourceModule}=await import('../src/controls/resources.ts')
@@ -410,13 +413,13 @@ test('all seven tools plus optional delegate and standalone audit bound direct a
   assert.deepEqual(direct.get('mattpocock_audit').coverage.summary,{persistence:'memory-only',status:'current'})
   assert.deepEqual(direct.get('mattpocock_audit').coverage.episodes,{persistence:'durable',status:'current',retained:0})
   const observed=new Map()
-  let outerToken,rootCall
+  let parent,rootCall
   f.ctx.on('tools/post-execute',async(exec,result,next)=>{if(requests.some(([name])=>name===exec.name)&&exec.parent!==undefined)observed.set(exec.name,{parent:exec.parent,rootCallId:exec.rootCallId});return next()})
   f.ctx.tools.register(sdk.defineTool({name:'bounded_public_outer',description:'mechanical nested pipeline probe',parameters:{},output:{schema:{type:'json'},render:()=>[]},async execute(_,exec){
-    outerToken=exec.token;rootCall=exec.rootCallId
+    parent={token:exec.token,environment:exec.environment};rootCall=exec.rootCallId
     const results=[]
     for(const [name,request] of requests){
-      const result=await executeRegistryTool(f.ctx,{name,arguments:{request},callId:'nested-'+name,rootCallId:exec.rootCallId,parent:exec.token,agent:exec.agent,signal:exec.signal,toolStep:exec.toolStep},loadSDK)
+      const result=await executeRegistryTool(f.ctx,{name,arguments:{request},callId:'nested-'+name,rootCallId:exec.rootCallId,parent,agent:exec.agent,signal:exec.signal,toolStep:exec.toolStep},loadSDK)
       results.push({name,value:value(result)})
     }
     return results
@@ -424,7 +427,12 @@ test('all seven tools plus optional delegate and standalone audit bound direct a
   const outer=await f.execute('bounded_public_outer')
   assert.equal(outer.isError,false,outer.error?.message)
   assert.equal(outer.value.length,requests.length)
-  for(const [name] of requests){assert.equal(observed.get(name)?.parent,outerToken,name+' must preserve the real outer execution token');assert.equal(observed.get(name)?.rootCallId,rootCall)}
+  for(const [name] of requests){
+    const child=observed.get(name)
+    assert.equal(child?.parent.token,parent.token,name+' must preserve the real outer execution token')
+    assert.equal(child.parent.environment,parent.environment,name+' must carry the outer target')
+    assert.equal(child.rootCallId,rootCall)
+  }
   assert.equal(creations,1,'nested delegate retry still reuses the single accepted child')
 })
 
@@ -615,8 +623,7 @@ test('binding update receipts resolve exact current header provenance without em
 })
 
 test('legacy failed binding diagnostics are not replayed through model snapshot or detail', async t => {
-  const {Session}=await loadSDK('@deepseek-ai/dsh-session')
-  const f=await mountedFixture(t,{configureBeforeMount({root}){root.session=Session.create(root.id,[],root.session.header)}})
+  const f=await mountedFixture(t,{configureBeforeMount({root}){root.session=createTestSession(root.id,[],root.session.header)}})
   await enableWorkspace(f)
   const {instance}=await f.runtime.readModelIdentity(caller('root'),'root',signal())
   const {createWorktreeBindings,parseWorktreeBindingsDocument}=await import('../src/controls/worktree-bindings.ts')

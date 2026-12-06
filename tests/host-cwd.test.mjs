@@ -35,7 +35,7 @@ if (hostRoot) {
   })
   ;({ mountHost } = await import('../src/host.ts'))
   sdk = { ...await load('@deepseek-ai/cordis'), ...await load('@deepseek-ai/dsh-agent'),
-    ...await load('@deepseek-ai/dsh-session'), ...await load('@deepseek-ai/dsh-agent-loop'),
+    ...await load('@deepseek-ai/dsh-session-store'), ...await load('@deepseek-ai/dsh-agent-loop'),
     ...await load('@deepseek-ai/dsh-session-projection'), ...await load('@deepseek-ai/dsh-system-prompt'),
     ...await load('@deepseek-ai/dsh-tools'), ...await load('@deepseek-ai/dsh-typert-registry'),
     ...await load('@deepseek-ai/dsh-storage-domain'), ...await load('@deepseek-ai/dsh-sandbox-policy'),
@@ -70,6 +70,7 @@ async function fixture(t, { prepare = async () => ({}), mounted = false } = {}) 
   })
   await ctx.plugin(sdk.TypertRegistry)
   await ctx.plugin(sdk.SessionStore)
+  await ctx.plugin((await load('@deepseek-ai/dsh-session-data-persisted')).default)
   await ctx.plugin(sdk.AgentRegistry)
   await ctx.plugin(sdk.SessionProjectionRegistry)
   await ctx.plugin(sdk.SystemPrompt, {})

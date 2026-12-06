@@ -3,17 +3,18 @@ import { createRequire, registerHooks } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { createTestSession, mountTestSession } from './fixtures/session-sdk.mjs'
 
 const root = process.env.DSH_CONTROLS_HOST_ROOT
 const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for installed-host replay tests' }
-let replay, Session, SessionId, sdk, renderToolsSdk, load
+let replay, sdk, renderToolsSdk, load
 if (root) {
   assert(isAbsolute(root))
   const require = createRequire(join(root, 'package.json'))
   load = name => import(pathToFileURL(require.resolve(name)).href)
-  assert.equal(require('./package.json').version, '0.2.3-alpha.3')
-  for (const name of ['@deepseek-ai/dsh-session', '@deepseek-ai/dsh-llm']) {
-    assert.equal(require(name + '/package.json').version, '0.2.3-alpha.3')
+  assert.equal(require('./package.json').version, '0.2.3-alpha.4')
+  for (const name of ['dsh-session', 'dsh-session-store', 'dsh-session-data', 'dsh-session-projection', 'dsh-llm', 'dsh-system-prompt', 'dsh-tool-registry-ptc']) {
+    assert.equal(require(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.4')
   }
   const source = new URL('../src/', import.meta.url).href
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -25,9 +26,7 @@ if (root) {
   } })
   try {
     replay = await import('../src/silent-replay.ts')
-    ;({ Session, SessionId } = await load('@deepseek-ai/dsh-session'))
     sdk = await load('@deepseek-ai/dsh-llm')
-    assert.equal(require('@deepseek-ai/dsh-tool-registry-ptc/package.json').version, '0.2.3-alpha.3')
     ;({ renderToolsSdk } = await load('@deepseek-ai/dsh-tool-registry-ptc'))
   } finally { hook.deregister() }
 }
@@ -38,7 +37,7 @@ const user = (session, text, source = { kind: 'user' }) =>
 const visible = session => session.deriveMessages().map(message => message.content[0]?.text)
 
 test('shadow exact standalone collaboration context without deleting or rewriting the raw chat, including cold replay', options, () => {
-  const session = Session.create(SessionId('owner'))
+  const session = createTestSession('owner')
   user(session, 'A human discusses mattpocock-controls.')
   const owned = [
     user(session, 'OWNED_SNAPSHOT', { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text: 'OWNED_SNAPSHOT' }] }),
@@ -53,7 +52,7 @@ test('shadow exact standalone collaboration context without deleting or rewritin
   assert.equal(replay.stripOwnedCollaborationReplay(session).startsRequestSeries, true)
   assert.deepEqual(visible(session), ['A human discusses mattpocock-controls.', 'unknown source form', 'ordinary other source'])
   assert.deepEqual(session.snapshotEvents().slice(0, raw.length), raw, 'old raw events retained byte for byte')
-  const cold = Session.create(SessionId('cold'), session.snapshotEvents())
+  const cold = createTestSession('cold', session.snapshotEvents())
   assert.deepEqual(visible(cold), visible(session))
   const position = cold.seq
   assert.equal(replay.stripOwnedCollaborationReplay(cold).startsRequestSeries, false)
@@ -61,7 +60,7 @@ test('shadow exact standalone collaboration context without deleting or rewritin
 })
 
 test('a structured runtime-context node keeps its unrelated sections and unknown formats remain untouched', options, () => {
-  const session = Session.create(SessionId('mixed'))
+  const session = createTestSession('mixed')
   const retained = { name: 'workspace', text: 'Root: /example; says mattpocock_record is a historical subject.' }
   const owned = { name: 'mattpocock-controls', text: 'OWNED_POINTER' }
   const next = { name: 'other', text: 'OTHER FACT' }
@@ -77,7 +76,7 @@ test('a structured runtime-context node keeps its unrelated sections and unknown
   assert.deepEqual(session.eventAt(mixed.seq), mixed)
   assert.deepEqual(session.eventAt(unknown.seq), unknown)
   assert.deepEqual(session.snapshotEvents().slice(0, raw.length), raw)
-  const cold = Session.create(SessionId('cold-mixed'), session.snapshotEvents())
+  const cold = createTestSession('cold-mixed', session.snapshotEvents())
   assert.deepEqual(visible(cold), visible(session))
   assert.deepEqual(replay.stripOwnedCollaborationReplay(cold), { startsRequestSeries: false, unsupported: ['runtime-context-format'] })
 })
@@ -87,7 +86,7 @@ test('shadowing an attributed PTC section preserves other already projected syst
     const target = context.events[event.data.target - context.baseSeq].data.message
     return new Map([[event.data.target, { ...target, content: [...blocks('Native content after redaction.'), target.content[1]] }]])
   } }
-  const session = Session.create(SessionId('projected-ptc'), undefined, undefined, undefined, [projection])
+  const session = createTestSession('projected-ptc', undefined, undefined, undefined, [projection])
   const parameters = { type: 'object', properties: {} }, output = { type: 'string' }
   const sdkText = renderToolsSdk([
     { name: 'read', description: 'Native tool', parameters, output },
@@ -110,7 +109,7 @@ test('shadowing an attributed PTC section preserves other already projected syst
 })
 
 test('detect historical native declarations in a cold addition series, then stop asking for a reset', options, () => {
-  const session = Session.create(SessionId('history'))
+  const session = createTestSession('history')
   const schema = name => ({ name, description: `definition for ${name}`, parameters: { type: 'object', properties: {} } })
   const config = { provider: 'fake', model: 'fake' }
   const unrelated = [schema('bash'), schema('mattpocock_other_extension')]
@@ -120,7 +119,7 @@ test('detect historical native declarations in a cold addition series, then stop
   update([{ type: 'tool-addition', toolName: 'mattpocock_delegate' }], addition.seq)
   session.append('request/header', { reason: 'change', header: { config, tools: unrelated } })
   update([{ type: 'tool-removal', toolName: 'mattpocock_delegate' }])
-  const cold = Session.create(SessionId('cold-tools'), session.snapshotEvents())
+  const cold = createTestSession('cold-tools', session.snapshotEvents())
   const visibleTools = () => sdk.projectToolUpdates(cold.deriveMessages(), unrelated, 'in-history', cold.toolHistory()).tools.map(tool => tool.name)
   assert.deepEqual(visibleTools(), ['bash', 'mattpocock_other_extension', 'mattpocock_delegate'], 'a normal removal still exposes its historical schema to this route')
   const seq = cold.seq
@@ -132,7 +131,7 @@ test('detect historical native declarations in a cold addition series, then stop
 })
 
 test('a mixed historical system prompt shadows only supported collaboration bindings in its attributed PTC SDK block', options, () => {
-  const session = Session.create(SessionId('ptc'))
+  const session = createTestSession('ptc')
   const params = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
   const native = { name: 'read', description: 'Read a selected path; a human could mention mattpocock_record here.', parameters: params, output: { type: 'string' } }
   const owned = { name: 'mattpocock_record', description: 'OWNED PTC DOC', parameters: params, output: { type: 'string' } }
@@ -159,14 +158,14 @@ test('a mixed historical system prompt shadows only supported collaboration bind
   assert.deepEqual(revised.content.flatMap(block => block.text), [userNote, 'Native notice.', nativeSdk])
   assert.deepEqual(session.eventAt(old.seq), old)
   assert.deepEqual(session.snapshotEvents().slice(0, raw.length), raw)
-  const cold = Session.create(SessionId('cold-ptc'), session.snapshotEvents())
+  const cold = createTestSession('cold-ptc', session.snapshotEvents())
   assert.deepEqual(cold.deriveMessages(), session.deriveMessages())
   assert.deepEqual(replay.stripOwnedCollaborationReplay(cold), { startsRequestSeries: false, unsupported: ['ptc-sdk-format'] })
 })
 
 test('historical PTC replacement does not rewind real SystemPrompt admissions', options, async t => {
   const [{ Context }, { SessionStore }, { SessionProjectionRegistry }, { SystemPrompt }] = await Promise.all([
-    load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-session'),
+    load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-session-store'),
     load('@deepseek-ai/dsh-session-projection'), load('@deepseek-ai/dsh-system-prompt'),
   ])
   const ctx = new Context()
@@ -174,7 +173,7 @@ test('historical PTC replacement does not rewind real SystemPrompt admissions', 
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
-  const session = ctx.sessions.create(SessionId('mounted-ptc'), { meta: { cwd: '/synthetic' } })
+  const session = await mountTestSession(ctx, ctx.sessions, 'mounted-ptc', { cwd: '/synthetic' })
   const sdkText = renderToolsSdk([{ name: 'mattpocock_record', description: 'Historical SDK', parameters: { type: 'object' }, output: { type: 'string' } }])
   let current = 'OLDER native policy'
   ctx.systemPrompt.section({ name: 'native', order: 10, text: () => current })

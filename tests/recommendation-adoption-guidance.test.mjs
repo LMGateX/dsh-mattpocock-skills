@@ -74,16 +74,18 @@ test('mounted guidance adopts the same path explicitly without re-confirmation o
 
   // PTC uses this same typed nested dispatch boundary. This is an explicit test invocation,
   // not an automatic adopter, scanner, or a claim that a full PTC program/model ran.
-  let nestedParent
+  let parent, nestedParent
   f.ctx.on('tools/post-execute', async (exec, result, next) => {
     if (exec.name === 'mattpocock_record' && exec.parent !== undefined) nestedParent = exec.parent
     return next()
   })
   f.ctx.tools.register(sdk.defineTool({ name: 'fixture_adopt_path', description: 'explicit nested adoption probe', parameters: {}, output: { schema: { type: 'json' }, render: (_, result) => [{ type: 'text', text: JSON.stringify(result) }] }, async execute(_, exec) {
-    return value(await executeRegistryTool(f.ctx, { name: 'mattpocock_record', arguments: { request: { action: 'apply', command } }, callId: 'nested-path-adopt', rootCallId: exec.rootCallId, parent: exec.token, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK))
+    parent = { token: exec.token, environment: exec.environment }
+    return value(await executeRegistryTool(f.ctx, { name: 'mattpocock_record', arguments: { request: { action: 'apply', command } }, callId: 'nested-path-adopt', rootCallId: exec.rootCallId, parent, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK))
   } }))
   const adopted = value(await f.execute('fixture_adopt_path'))
-  assert.ok(nestedParent)
+  assert.equal(nestedParent?.token, parent.token)
+  assert.equal(nestedParent.environment, parent.environment)
   assert.equal(adopted.kind, 'receipt')
   assert.equal(adopted.appliedRevision, progressed.businessRevision + 1)
   assert.equal(adopted.replayed, false)

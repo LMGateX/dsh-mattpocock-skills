@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { actualAgent, caller, core, deferred, fixture, loadSDK, mountedFixture, operator, policy, signal } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 test('an ordinary legacy resource lookup failure does not claim a failed durability commit', async t => {
   const f = await fixture(t, { initialPolicy: policy(), known: true })
@@ -89,7 +90,6 @@ test('aborting a history query cannot release an already-issued backfill CAS', {
   assert.equal(writes, 1)
 })
 
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
 
 async function warmMounted(t) {
@@ -99,7 +99,7 @@ async function warmMounted(t) {
     futureNativeActivityKnown: true,
     runtimeCreated(_runtime, ports) { ports.reportConsumptionTiming = sample => samples.push(sample) },
     configureBeforeMount({ root, agents }) {
-      root.session = Session.create(root.id, [], root.session.header)
+      root.session = createTestSession(root.id, [], root.session.header)
       agents.set(other.id, other)
     },
   })

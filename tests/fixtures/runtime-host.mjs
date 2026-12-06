@@ -238,7 +238,7 @@ export async function mountedFixture(t, { futureNativeActivityKnown = false, del
   ctx.provide('storage', { backend: { get: () => backend } })
   const domain = new sdk.DomainFacility(ctx, { backend: 'fixture' }); ctx.provide('storageDomain', domain)
   let runtime, runtimeStorage
-  configureBeforeMount?.({ ctx, root, child, agents })
+  await configureBeforeMount?.({ ctx, root, child, agents })
   // The opt-in mechanical simulator asserts known activity and a catalog over live fixture
   // children, so the host's event-driven counter stays the one S source. Tests that configure
   // their own subagents provider keep it.
@@ -268,7 +268,9 @@ export async function mountedFixture(t, { futureNativeActivityKnown = false, del
     }
     return await observe(event)
   }
-  t.after(async () => { await mounted.dispose(); await domain.closeAll() })
+  t.after(async () => {
+    try { await mounted.dispose(); await domain.closeAll() } finally { await ctx.fiber.dispose() }
+  })
   // Opt-in setup for probes that model already-registered live fixture sessions but
   // cannot run a real pre-step (e.g. bounded reads without automatic injection).
   async function saveEnabledFixturePolicy(intent, revision = 0) {

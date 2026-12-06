@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mountedFixture, fixture, core, operator, caller, policy, signal } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const { InstrumentConsumption } = await import('../src/controls/consumption.ts')
 const identity = { principalId: 'agent:root', sessionId: 'root', instrumentInstanceId: 'I', ownerSessionId: 'root' }
@@ -147,10 +148,9 @@ test('current ticket ordering computes bounded key work per row without caching 
 
 test('mounted preStep keeps native input, single-step delivery and compaction recovery with the partitioned snapshot', async t => {
   const { loadSDK } = await import('./fixtures/runtime-host.mjs')
-  const { Session } = await loadSDK('@deepseek-ai/dsh-session')
   const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
   const f = await mountedFixture(t, { futureNativeActivityKnown: true })
-  f.root.session = Session.create(f.root.id, [], f.root.session.header)
+  f.root.session = createTestSession(f.root.id, [], f.root.session.header)
   await f.runtime.savePolicy(operator, policy(), 0, signal())
   const native = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep native business input.' }] })
   const propose = step => f.ctx.waterfall('agent/pre-step', { agent: f.root, messages: [native], turn: 1, step, signal: signal() },

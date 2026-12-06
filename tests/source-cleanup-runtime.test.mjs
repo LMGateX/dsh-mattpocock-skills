@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
 import {fixture,policy,workflow,ticket,caller,signal,mountedFixture,loadSDK} from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 test('explicit source history cleanup removes old record bodies and derived copies without changing current progress or replay safety',async t=>{
  const f=await fixture(t,{initialPolicy:policy()})
@@ -53,10 +54,9 @@ test('lossless compact and latest-only purge acknowledge both stages without cla
 })
 
 test('mounted cleanup receipt distinguishes actual removal and leaves the native conversation unchanged',async t=>{
- const {Session}=await loadSDK('@deepseek-ai/dsh-session')
  const {createUserMessage}=await loadSDK('@deepseek-ai/dsh-llm')
  const f=await mountedFixture(t,{configureBeforeMount({root}){
-  root.session=Session.create(root.id,[],root.session.header)
+  root.session=createTestSession(root.id,[],root.session.header)
   root.session.append('user/message',createUserMessage({content:[{type:'text',text:'shared old wording'}],source:{kind:'user'}}),{surfaceOp:'append'})
  }})
  await f.saveEnabledFixturePolicy(policy())

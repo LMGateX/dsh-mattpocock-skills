@@ -3,6 +3,7 @@ import { createRequire, registerHooks } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { mountTestSession } from './fixtures/session-sdk.mjs'
 
 const root = process.env.DSH_CONTROLS_HOST_ROOT
 const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for the exact-host limitation probe' }
@@ -10,13 +11,13 @@ const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for the exact-host 
 // This records a host limitation, not silent-mode acceptance. The actual native
 // compactor runs on a disposable, in-memory Session. A fake LLM captures the
 // request and stops at the LLM boundary; no Profile, external service or network is used.
-test('DSH alpha.3 diagnostic: observe native compactRegion declarations after shadowing the owned body', options, async t => {
+test('DSH alpha.4 diagnostic: observe native compactRegion declarations after shadowing the owned body', options, async t => {
   assert(isAbsolute(root))
   const require = createRequire(join(root, 'package.json'))
   const load = name => import(pathToFileURL(require.resolve(name)).href)
-  assert.equal(require('./package.json').version, '0.2.3-alpha.3')
-  for (const name of ['@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-session', '@deepseek-ai/dsh-session-projection', '@deepseek-ai/dsh-llm']) {
-    assert.equal(require(name + '/package.json').version, '0.2.3-alpha.3')
+  assert.equal(require('./package.json').version, '0.2.3-alpha.4')
+  for (const name of ['@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session-data', '@deepseek-ai/dsh-session-projection', '@deepseek-ai/dsh-llm']) {
+    assert.equal(require(name + '/package.json').version, '0.2.3-alpha.4')
   }
   const source = new URL('../src/', import.meta.url).href
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -30,8 +31,8 @@ test('DSH alpha.3 diagnostic: observe native compactRegion declarations after sh
   try {
     ;({ stripOwnedCollaborationReplay } = await import('../src/silent-replay.ts'))
   } finally { hook.deregister() }
-  const [{ Context }, { SessionStore, SessionId }, { SessionProjectionRegistry }, { BasicCompactionEngine }, { createUserMessage }] = await Promise.all([
-    load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-session'), load('@deepseek-ai/dsh-session-projection'),
+  const [{ Context }, { SessionStore }, { SessionProjectionRegistry }, { BasicCompactionEngine }, { createUserMessage }] = await Promise.all([
+    load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-session-store'), load('@deepseek-ai/dsh-session-projection'),
     load('@deepseek-ai/dsh-compaction-basic'), load('@deepseek-ai/dsh-llm'),
   ])
 
@@ -46,7 +47,7 @@ test('DSH alpha.3 diagnostic: observe native compactRegion declarations after sh
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(BasicCompactionEngine, { auto: false })
-  const session = ctx.sessions.create(SessionId('silent-compaction-limitation'), { meta: { cwd: '/synthetic' } })
+  const session = await mountTestSession(ctx, ctx.sessions, 'silent-compaction-limitation', { cwd: '/synthetic' })
   const config = { provider: 'offline-fake', model: 'offline-fake' }
   const schema = { name: 'mattpocock_record', description: 'HISTORICAL_COLLABORATION_TOOL_SCHEMA', parameters: { type: 'object' } }
   session.append('request/header', { reason: 'initial', header: { config, tools: [schema] } })

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fixture, operator, actualAgent, deferred, caller, signal, policy, mountedFixture, loadSDK, core } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 // Public Runtime callers, real createHostAuthority closure and controlled source ports.
 // Metadata doubles are not SDK Agents or running models; leases belong to observeSession.
@@ -194,8 +195,7 @@ for (const method of ['readSession', 'readModelCurrent']) test(method + ' stops 
 
 test('real RC1 Session own descriptor uses the same cancellable authority and balances leases', async t => {
   const f = await coldFixture(t)
-  const { Session } = await loadSDK('@deepseek-ai/dsh-session')
-  const source = Session.create(f.child.id, [], { ...f.child.session.header, delegationDepth: 1 })
+  const source = createTestSession(f.child.id, [], { ...f.child.session.header, delegationDepth: 1 })
   source.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'real-session' })
   f.child.session = source
   f.onStat(async count => { if (count === 5) f.control.abort(f.reason) })

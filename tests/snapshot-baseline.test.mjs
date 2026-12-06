@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { actualAgent, fixture, mountedFixture, loadSDK, caller, operator, signal, policy, workflow, ticket } from './fixtures/runtime-host.mjs'
+import { createTestSession, mountTestSession } from './fixtures/session-sdk.mjs'
 
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
 async function ready(t, configure = () => {}, runtimeCreated) {
   const f = await mountedFixture(t, { futureNativeActivityKnown: true, runtimeCreated,
-    configureBeforeMount(state) {
-      state.root.session = Session.create(state.root.id, [], state.root.session.header)
-      configure(state)
+    async configureBeforeMount(state) {
+      state.root.session = createTestSession(state.root.id, [], state.root.session.header)
+      await configure(state)
     },
   })
   await f.saveEnabledFixturePolicy(policy())
@@ -196,7 +196,7 @@ test('Agent replacement and native Session replacement reinstall even when copie
   f.root.session.append('user/message', replacement[0], { surfaceOp: 'append' })
   assert.equal(snapshots(await propose(f, signal(), [], 2)).length, 0)
   const formerSession = f.root.session
-  f.root.session = Session.create(f.root.id, formerSession.ownEvents(), formerSession.header)
+  f.root.session = createTestSession(f.root.id, formerSession.ownEvents(), formerSession.header)
   assert.ok(f.root.session.deriveMessages().some(message => message.id === replacement[0].id))
   const restored = snapshots(await propose(f, signal(), [], 3))
   assert.equal(restored.length, 1, 'a replacement Session cannot reuse the old live-session proof')
@@ -227,7 +227,7 @@ test('a source read failure retries a short redacted warning after preparation i
 test('missing or failing trustworthy visibility conservatively reinstalls freshly consumed state', async t => {
   const f = await fixture(t, { initialPolicy: policy(), known: true })
   const agent = f.agents.get('root')
-  agent.session = Session.create(agent.id, [], agent.session.header)
+  agent.session = createTestSession(agent.id, [], agent.session.header)
   const first = await f.runtime.preStep(caller('root'), signal())
   agent.session.append('user/message', first[0], { surfaceOp: 'append' })
   assert.equal(f.ports.snapshotVisible, undefined)
@@ -243,7 +243,7 @@ test('missing or failing trustworthy visibility conservatively reinstalls freshl
 test('fresh child snapshots never reuse owner payload and assignment changes replace the child baseline', async t => {
   const f = await ready(t)
   const descriptor = f.child.session.ownEvents()[0]
-  f.child.session = Session.create(f.child.id, [], f.child.session.header)
+  f.child.session = createTestSession(f.child.id, [], f.child.session.header)
   f.child.session.append(descriptor.type, descriptor.data)
   let operation = 0
   const apply = async fields => {
@@ -278,7 +278,7 @@ test('a committed native message projection keeping the id but changing content 
     const original = context.events.find(item => item.seq === event.data.seq).data
     return new Map([[event.data.seq, { ...original, content: [{ type: 'text', text: 'synthetic projected body' }] }]])
   } }
-  const f = await ready(t, ({ root }) => { root.session = Session.create(root.id, [], root.session.header, 0, [projection]) })
+  const f = await ready(t, ({ root }) => { root.session = createTestSession(root.id, [], root.session.header, 0, [projection]) })
   const first = snapshots(await propose(f))[0]
   const event = f.root.session.append('user/message', first, { surfaceOp: 'append' })
   assert.equal(snapshots(await propose(f)).length, 0)
@@ -420,7 +420,7 @@ test('cold or compacted visibility does not turn a timeout into a model message'
   session.append('user/message', summary, { surfaceOp: { op: 'replace', startSeq: event.seq, endSeq: event.seq }, sourceEventSeqs: [event.seq] })
   await source(false)
   assert.deepEqual(await step(3), [], 'compacted baseline')
-  f.root.session = Session.create(f.root.id, session.ownEvents(), session.header)
+  f.root.session = createTestSession(f.root.id, session.ownEvents(), session.header)
   await source(false)
   assert.deepEqual(await step(4), [], 'replacement native session')
   await source(true)
@@ -447,11 +447,11 @@ test('a new obligation is sent on the first successful read after timeout', asyn
 })
 
 test('a transport ACK does not supersede the visible actionable decision snapshot', async t => {
-  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session')
+  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
   const notices = []
-  const f = await ready(t, ({ ctx, root }) => {
+  const f = await ready(t, async ({ ctx, root }) => {
     const sessions = new SessionStore(ctx)
-    root.session = sessions.create(root.id, { meta: { cwd: '/fixture' } })
+    root.session = await mountTestSession(ctx, sessions, root.id, { cwd: '/fixture' })
     t.mock.method(sessions, 'flush', async session => { assert.equal(session, root.session); return true })
     root.steer = message => notices.push(message)
   })
@@ -539,9 +539,9 @@ test('a restored assigned child is silent on its first timed-out read', async t 
   await write(1, { action: 'put-ticket', operationId: 'cold-child-A', localTicketId: 'A', value: ticket('partial', 'COLD-ASSIGNED-DETAIL') })
   await f.runtime.assign(root, { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
   const descriptor = f.child.session.ownEvents()[0]
-  const former = Session.create(f.child.id, [], f.child.session.header)
+  const former = createTestSession(f.child.id, [], f.child.session.header)
   former.append(descriptor.type, descriptor.data)
-  f.child.session = Session.create(f.child.id, former.ownEvents(), former.header)
+  f.child.session = createTestSession(f.child.id, former.ownEvents(), former.header)
   const target = { ...f, root: f.child }
   t.mock.timers.enable({ apis: ['setTimeout'] })
   await source(false)
@@ -566,7 +566,7 @@ test('inherited visible history never replaces a fresh assigned-child baseline',
   const inherited = f.root.session.append('user/message', parent, { surfaceOp: 'append' })
   const descriptor = f.child.session.ownEvents()[0]
   const parentEvents = f.root.session.ownEvents()
-  f.child.session = Session.create(f.child.id, parentEvents, { ...f.child.session.header, isSeeded: true }, parentEvents.length)
+  f.child.session = createTestSession(f.child.id, parentEvents, { ...f.child.session.header, isSeeded: true }, parentEvents.length)
   f.child.session.append(descriptor.type, descriptor.data)
   assert.equal(f.child.session.isOwnSeq(inherited.seq), false)
   assert.equal(f.child.session.deriveMessages()[0].id, parent.id)
@@ -583,7 +583,7 @@ test('same-author ticket re-observation is silent for both owner and assigned ch
   const f = await ready(t)
   const root = caller('root'), child = { ...f, root: f.child }
   const descriptor = f.child.session.ownEvents()[0]
-  f.child.session = Session.create(f.child.id, [], f.child.session.header)
+  f.child.session = createTestSession(f.child.id, [], f.child.session.header)
   f.child.session.append(descriptor.type, descriptor.data)
   const write = (who, expectedRevision, command) => f.runtime.applyInstrument(who, 'root', { expectedRevision, workflowId: 'flow', ...command }, signal())
   const report = (who, previous, operationId, value) => write(who, previous, { action: 'put-ticket', localTicketId: 'A', operationId, value })
@@ -644,7 +644,7 @@ test('a different pending decision is actionable even when the count stays at on
 test('a rejected recovery in another presentation scope retains the admitted fact-free owner warning', async t => {
   const f = await fixture(t, { initialPolicy: policy(), known: true })
   const root = caller('root'), agent = f.agents.get('root')
-  agent.session = Session.create(agent.id, [], agent.session.header)
+  agent.session = createTestSession(agent.id, [], agent.session.header)
   const trusted = (await f.read()).policy
   f.ports.readSessionPolicy = async () => trusted
   f.ports.snapshotVisible = (_caller, exact, message) => exact.session.deriveMessages().some(row => row.id === message.id)

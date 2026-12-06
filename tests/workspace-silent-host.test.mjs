@@ -49,25 +49,28 @@ for (const { executor, held } of requestProbes) test(
     ? 'next step admitted after OFF is silent even when an ON step was in flight'
     : 'existing session drops owned replay on its next model request without erasing history'}`,
   { ...installedHost, timeout: 10000 }, async t => {
-  const [{ AgentRegistry }, { AgentLoop }, { SessionStore }] = await Promise.all([
-    loadSDK('@deepseek-ai/dsh-agent'), loadSDK('@deepseek-ai/dsh-agent-loop'), loadSDK('@deepseek-ai/dsh-session'),
+  const [{ AgentRegistry }, { AgentLoop }, { SessionStore }, { PersistedSessionDataService }] = await Promise.all([
+    loadSDK('@deepseek-ai/dsh-agent'), loadSDK('@deepseek-ai/dsh-agent-loop'), loadSDK('@deepseek-ai/dsh-session-store'),
+    loadSDK('@deepseek-ai/dsh-session-data-persisted'),
   ])
   const ctx = new sdk.Context(), requests = []
   const handoffEntered = Promise.withResolvers(), handoffReleased = Promise.withResolvers()
   let heldHandoff = false
   await ctx.plugin(sdk.TypertRegistry)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(sdk.SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(sdk.SystemPrompt, {})
   await ctx.plugin(sdk.ToolRuntime, {})
   // The genuine PTC root builds the SDK, pins bindings and runs its dispatch
-  // pipeline; this inert interpreter invokes only two explicit fixture bindings.
+  // pipeline; this inert, stateless interpreter invokes only two fixture bindings.
   let invokeProgramBindings
   if (executor === 'ptc') {
     ctx.provide('workingDirectory', { async ensure(_agent, control) { control?.throwIfAborted(); return '/fixture' } })
     ctx.provide('ptcRuntime', {
       language: 'typescript', programFormat: 'function-body',
+      retainsState: false,
       resolve: request => ({ ...request, timeoutMs: 60000 }),
       async run(request) { await invokeProgramBindings(request.bindings[0].functions); return { output: [] } },
       async release() {},
@@ -178,6 +181,12 @@ for (const { executor, held } of requestProbes) test(
       if (executor === 'ptc') {
         const settings = { request: { action: 'read' } }
         assert(capturedStep?.declarations.some(tool => tool.name === 'run_code'))
+        let outer, nested
+        ctx.on('tools/pre-execute', (exec, next) => {
+          if (exec.callId === 'stale-ptc') outer = exec
+          else if (exec.rootCallId === 'stale-ptc' && exec.name === 'unrelated_host_tool') nested = exec
+          return next()
+        })
         let attempted = false, rejected = false, otherRan = false
         invokeProgramBindings = async functions => {
           attempted = true
@@ -192,6 +201,10 @@ for (const { executor, held } of requestProbes) test(
         const result = await executeRegistryTool(ctx, { name: 'run_code', arguments: { code: '/* inert fixture */', description: 'Run stale program bindings' }, callId: 'stale-ptc', agent, signal: signal(), toolStep: capturedStep }, loadSDK)
         assert.equal(result.isError, false, JSON.stringify(result))
         assert.deepEqual({ attempted, rejected, otherRan, nativeCalls }, { attempted: true, rejected: true, otherRan: true, nativeCalls: 1 })
+        assert.equal(typeof outer?.token, 'symbol', 'the model-direct run_code has an SDK execution token')
+        assert.equal(outer.parent, undefined)
+        assert.equal(nested?.parent?.token, outer.token, 'the real PTC dispatch preserves its enclosing execution token')
+        assert.equal(nested.parent.environment, outer.environment, 'the PTC parent carries its enclosing target')
       }
     } finally { handoffReleased.resolve() }
     await pending

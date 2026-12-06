@@ -19,7 +19,7 @@ const until = async predicate => {
 // cold wake. The only execution gate is public agent/pre-step; no model adapter is run.
 test('native cold creators, cold wake and Host remount keep the exact runtime-root runner', options, async t => {
   const sdk = { ...baseSDK, ...await loadSDK('@deepseek-ai/dsh-agent'),
-    ...await loadSDK('@deepseek-ai/dsh-session'), ...await loadSDK('@deepseek-ai/dsh-agent-loop'),
+    ...await loadSDK('@deepseek-ai/dsh-session-store'), ...await loadSDK('@deepseek-ai/dsh-agent-loop'),
     Subagents: (await loadSDK('@deepseek-ai/dsh-subagent')).default,
     jsonl: await loadSDK('@deepseek-ai/dsh-session-persistence-jsonl'),
     Query: (await loadSDK('@deepseek-ai/dsh-session-query-sqlite')).default,
@@ -39,6 +39,7 @@ test('native cold creators, cold wake and Host remount keep the exact runtime-ro
     await rm(temp, { recursive: true, force: true })
   })
   await ctx.plugin(sdk.TypertRegistry); await ctx.plugin(sdk.SessionStore)
+  await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
   await ctx.plugin(sdk.AgentRegistry); await ctx.plugin(sdk.SessionProjectionRegistry)
   await ctx.plugin(sdk.SystemPrompt, {}); await ctx.plugin(sdk.ToolRuntime, {})
   await ctx.plugin(await loadSDK('@deepseek-ai/dsh-tool-registry-native'))

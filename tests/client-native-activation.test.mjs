@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import React from 'react'
@@ -16,8 +17,7 @@ const native = { timeout: 5000, skip: !hostRoot ? 'Set DSH_CONTROLS_HOST_ROOT fo
 const local = createRequire(import.meta.url)
 let sdkBaseline
 
-async function shellBaseline() {
-  if (sdkBaseline) return sdkBaseline
+async function withShell(run) {
   const shell = new Window({ url: 'http://activation-fixture.test/' })
   shell.document.write('<!doctype html><html><head></head><body><div id="root"></div></body></html>')
   const globals = new Map()
@@ -25,15 +25,25 @@ async function shellBaseline() {
     globals.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === 'window' ? shell : shell[key] })
   }
-  try { return sdkBaseline = await readShellModules(hostRequire) }
+  try { return await run(shell) }
   finally {
-    await shell.happyDOM.close()
-    for (const [key, value] of globals) {
-      if (value) Object.defineProperty(globalThis, key, value)
-      else delete globalThis[key]
+    try { await shell.happyDOM.close() }
+    finally {
+      for (const [key, value] of globals) {
+        if (value) Object.defineProperty(globalThis, key, value)
+        else delete globalThis[key]
+      }
     }
   }
 }
+
+async function shellBaseline() {
+  return sdkBaseline ??= await withShell(() => readShellModules(hostRequire))
+}
+
+const pluginId = '@lmgatex/dsh-mattpocock-skills'
+const clientSource = async () => process.env.DSH_CONTROLS_CLIENT_BUNDLE
+  ? readFile(process.env.DSH_CONTROLS_CLIENT_BUNDLE, 'utf8') : (await buildClient()).code
 
 function assertUnmounted(f) {
   for (const namespace of ['remote.mattpocockControls', 'remote.mattpocockRecommendationSupport'])
@@ -76,7 +86,7 @@ async function assembly(t) {
   ctx.provide('sidebarRight', { mounted: { getSnapshot: () => null }, openTab() { throw new Error('Activation must not open a tab') } })
   ctx.provide('sidebarRightTabs', { register: definition => { tabs.push(definition); return () => { tabs.splice(tabs.indexOf(definition), 1) } } })
   await ctx.plugin(gateway)
-  const source = process.env.DSH_CONTROLS_CLIENT_BUNDLE ? await readFile(process.env.DSH_CONTROLS_CLIENT_BUNDLE, 'utf8') : (await buildClient()).code
+  const source = await clientSource()
   const registration = clientRegistration(source, 'native-client.bundle.js')
   const primitives = clientPrimitives(React)
   const plugin = registration.factory(name => { if (name === 'react') return React; if (name === PRIMITIVES_ID) return primitives; throw new Error('Unexpected request ' + name) })
@@ -125,6 +135,66 @@ test('native Client dependent setup errors fail startup instead of reporting a f
   assertUnmounted(f)
 })
 
+test('published Client loader shares the immediate React provider between the bundle and native primitives', native, async () => {
+  const seed = await shellBaseline()
+  const reactProvider = '@deepseek-ai/dsh-client-ui-react'
+  assert(!seed.some(row => row.id === 'react'), 'the exact SDK shell does not seed a second React')
+  const bootstrapPath = hostRequire.resolve('@deepseek-ai/dsh-client-modules/client')
+  const bootstrap = clientRegistration(await readFile(bootstrapPath, 'utf8'), bootstrapPath)
+  const bootstrapExports = bootstrap.factory(staticModules(seed).get)
+  const sdkRows = [reactProvider, PRIMITIVES_ID].map(id => {
+    const entry = hostRequire.resolve(id + '/client')
+    const { immediately } = hostRequire(id + '/package.json').dsh.client
+    assert.equal(immediately, true, id)
+    return { id, entry, immediately, url: '/plugins/??' + id + '/client.js&rev=1', rev: '1' }
+  })
+  const bundleRow = { id: pluginId, url: '/fixture-client.js', rev: '1', immediately: false }
+  const entries = [...sdkRows.map(({ entry: _entry, ...row }) => row), bundleRow]
+  const source = await clientSource()
+  await withShell(async shell => {
+    const target = { mode: 'queue', pendingQueue: [], load(row) { this.pendingQueue.push(row) } }
+    shell.__ModuleLoader__ = target
+    const modules = bootstrapExports.createClientModuleSystem(target, { id: bootstrap.id, exports: bootstrapExports }, {
+      boot: { rev: 'shared-react', entries, batches: entries.map(row => ({ phase: row.immediately ? 'bootstrap' : 'application', url: row.url, rev: row.rev, entries: [row.id] })) },
+      staticModules: seed, loadBundle: async url => {
+        let code = url === bundleRow.url ? source : undefined
+        for (const row of sdkRows) {
+          if (url === row.url) code = await readFile(row.entry, 'utf8')
+          const prefix = '/plugins/' + row.id + '/'
+          if (url.startsWith(prefix)) {
+            const chunk = /^(client[.][a-zA-Z0-9_.-]+[.]js)[?]rev=1$/u.exec(url.slice(prefix.length))?.[1]
+            assert(chunk, 'unexpected SDK chunk URL: ' + url)
+            code = await readFile(join(dirname(row.entry), chunk), 'utf8')
+          }
+        }
+        assert(code !== undefined, 'unexpected Client URL: ' + url)
+        vm.runInThisContext(code, { filename: url })
+      },
+    })
+    let root
+    try {
+      await Promise.all(sdkRows.map(row => modules.prefetch(row.id)))
+      const client = await modules.import(bundleRow.id)
+      const react = await modules.import('react')
+      const reactDOM = await modules.import('react-dom')
+      const reactDOMClient = await modules.import('react-dom/client')
+      assert.match(react.version, /^19[.]3[.]/u)
+      assert.equal(modules.loadCache.get('react').ownerId, reactProvider)
+      assert.equal(modules.loadCache.get('react-dom/client').ownerId, reactProvider)
+      assert.deepEqual([...modules.loadCache.get(bundleRow.id).edges].sort(), [PRIMITIVES_ID, 'react'].sort())
+      assert(modules.loadCache.get(PRIMITIVES_ID).edges.has('react'))
+      const container = shell.document.getElementById('root')
+      root = reactDOMClient.createRoot(container)
+      const unknown = { status: 'unknown' }, noop = () => {}
+      reactDOM.flushSync(() => root.render(react.createElement(client.SourceCard, { toolName: 'mattpocock_record', phase: 'preparing', block: { time: 1 }, callId: 'fixture',
+        summary: { sessionId: 'fixture', getSnapshot: () => unknown, retain: () => noop, subscribe: () => noop }, useDisclosure: () => ({ expanded: false, toggle: noop }) })))
+      assert.match(container.querySelector('[data-tool="mattpocock_record"]')?.textContent ?? '', /mattpocock_record/u)
+    } finally {
+      try { root?.unmount() } finally { await modules.dispose() }
+    }
+  })
+})
+
 async function browserBoot(f) {
   const { default: Loader } = await f.load('@deepseek-ai/cordis-plugin-loader')
   await f.ctx.plugin(Loader, { baseUrl: import.meta.url })
@@ -132,7 +202,7 @@ async function browserBoot(f) {
   const bootstrapPath = hostRequire.resolve('@deepseek-ai/dsh-client-modules/client')
   const bootstrap = clientRegistration(await readFile(bootstrapPath, 'utf8'), bootstrapPath)
   const moduleExports = bootstrap.factory(f.modules.get)
-  const id = '@lmgatex/dsh-mattpocock-skills'
+  const id = pluginId
   const graph = { rev: 'synthetic-boot', entries: [{ id, url: '/synthetic-client.js', rev: 'synthetic-client' }],
     batches: [{ phase: 'application', url: '/synthetic-client.js', rev: 'synthetic-client', entries: [id] }] }
   const modules = moduleExports.createClientModuleSystem(target, { id: bootstrap.id, exports: moduleExports }, {

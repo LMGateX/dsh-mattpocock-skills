@@ -3,6 +3,7 @@ import { createRequire, registerHooks } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { mountTestSession } from './fixtures/session-sdk.mjs'
 
 const root = process.env.DSH_CONTROLS_HOST_ROOT
 const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for exact-host compaction tests' }
@@ -11,9 +12,9 @@ if (root) {
   assert(isAbsolute(root))
   const require = createRequire(join(root, 'package.json'))
   load = name => import(pathToFileURL(require.resolve(name)).href)
-  assert.equal(require('./package.json').version, '0.2.3-alpha.3')
-  for (const name of ['dsh-compaction-basic', 'dsh-session', 'dsh-session-projection', 'dsh-llm', 'dsh-tool-registry-ptc']) {
-    assert.equal(require(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.3')
+  assert.equal(require('./package.json').version, '0.2.3-alpha.4')
+  for (const name of ['dsh-compaction-basic', 'dsh-session', 'dsh-session-store', 'dsh-session-data', 'dsh-session-projection', 'dsh-llm', 'dsh-tool-registry-ptc']) {
+    assert.equal(require(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.4')
   }
   const source = new URL('../src/', import.meta.url).href
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -37,8 +38,8 @@ const update = (type, toolName) => ({ type, toolName })
 const developerBlocks = options => options.messages.filter(message => message.role === 'developer').flatMap(message => message.content)
 
 async function startNativeCompactor(t, { send } = {}) {
-  const [{ Context }, { SessionStore, SessionId }, { SessionProjectionRegistry }, { BasicCompactionEngine }, sdk] = await Promise.all([
-    'cordis', 'dsh-session', 'dsh-session-projection', 'dsh-compaction-basic', 'dsh-llm',
+  const [{ Context }, { SessionStore }, { SessionProjectionRegistry }, { BasicCompactionEngine }, sdk] = await Promise.all([
+    'cordis', 'dsh-session-store', 'dsh-session-projection', 'dsh-compaction-basic', 'dsh-llm',
   ].map(name => load(`@deepseek-ai/${name}`)))
   const ctx = new Context()
   t.after(() => ctx.fiber.dispose())
@@ -79,7 +80,7 @@ async function startNativeCompactor(t, { send } = {}) {
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(BasicCompactionEngine, { auto: false })
-  const session = ctx.sessions.create(SessionId(sessionId), { meta: { cwd: '/synthetic' } })
+  const session = await mountTestSession(ctx, ctx.sessions, sessionId, { cwd: '/synthetic' })
   const header = (reason, ...names) => session.append('request/header', { reason, header: { config, tools: names.map(schema) } })
   const user = (text, source = { kind: 'user' }) => session.append('user/message', sdk.createUserMessage({ source, content: [{ type: 'text', text }] }), { surfaceOp: 'append' })
   const developer = (content, headerSeq) => session.append('developer/message', {

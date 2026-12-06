@@ -93,7 +93,8 @@ test('42 MB legacy projection cannot amplify 300 unchanged mounted model reads, 
     if (expectedNested.has(exec.callId)) {
       const expected = expectedNested.get(exec.callId)
       assert.equal(exec.name, 'mattpocock_record')
-      assert.equal(exec.parent, expected.parent, 'actual SDK nested execution retains its outer parent token')
+      assert.equal(exec.parent?.token, expected.parent.token, 'actual SDK nested execution retains its outer parent token')
+      assert.equal(exec.parent.environment, expected.parent.environment, 'actual SDK nested execution carries its outer target')
       assert.equal(exec.rootCallId, expected.rootCallId, 'actual SDK nested execution retains its root call identity')
       nestedExecutions.push(exec.callId)
     }
@@ -102,8 +103,9 @@ test('42 MB legacy projection cannot amplify 300 unchanged mounted model reads, 
   large.ctx.tools.register(sdk.defineTool({ name: 'bounded_scale_outer', description: 'Controlled nested-pipeline budget probe', parameters: {},
     output: { schema: { type: 'json' }, render: () => [] }, async execute(_, exec) {
       outerTokens.push(exec.token)
-      expectedNested.set(exec.callId + ':record', { parent: exec.token, rootCallId: exec.rootCallId })
-      return executeRegistryTool(large.ctx, { name: 'mattpocock_record', arguments: args, callId: exec.callId + ':record', rootCallId: exec.rootCallId, parent: exec.token, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK)
+      const parent = { token: exec.token, environment: exec.environment }
+      expectedNested.set(exec.callId + ':record', { parent, rootCallId: exec.rootCallId })
+      return executeRegistryTool(large.ctx, { name: 'mattpocock_record', arguments: args, callId: exec.callId + ':record', rootCallId: exec.rootCallId, parent, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK)
     } }))
   for (let index = 0; index < CALLS; index++) {
     if (index > 0) {

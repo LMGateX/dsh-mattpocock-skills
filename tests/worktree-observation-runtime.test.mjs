@@ -296,7 +296,7 @@ test('a PTC sub-dispatch keeps its own call identity inside the outer call', asy
   const f = await fixture(t, { initialPolicy: policy() })
   const child = actualAgent('ptc-child', { parent: 'root', managed: true })
   await f.created(child)
-  const ptc = worktreeExec(f.agents.get(child.id), 'outer-call:ptc:1', { rootCallId: 'outer-call', parent: {} })
+  const ptc = worktreeExec(f.agents.get(child.id), 'outer-call:ptc:1', { rootCallId: 'outer-call', parent: { token: Symbol(), environment: undefined } })
   await f.runtime.postExecute(caller(child.id), ptc, success({ path: '/trees/P', branch: 'worktree-P' }), '5:1')
   const rows = (await f.read()).worktreeObservations
   assert.equal(rows.length, 1)

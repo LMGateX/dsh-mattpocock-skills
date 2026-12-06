@@ -11,7 +11,7 @@ const options = { skip: !native && 'set DSH_CONTROLS_HOST_ROOT for real native c
 test('unknown S storage cannot make serial observation reject an ordinary native child creation', options, async t => {
   const sdk = {
     ...await loadSDK('@deepseek-ai/cordis'), ...await loadSDK('@deepseek-ai/dsh-agent'),
-    ...await loadSDK('@deepseek-ai/dsh-session'), ...await loadSDK('@deepseek-ai/dsh-agent-loop'),
+    ...await loadSDK('@deepseek-ai/dsh-session-store'), ...await loadSDK('@deepseek-ai/dsh-agent-loop'),
     ...await loadSDK('@deepseek-ai/dsh-session-projection'), ...await loadSDK('@deepseek-ai/dsh-system-prompt'),
     ...await loadSDK('@deepseek-ai/dsh-tools'), ...await loadSDK('@deepseek-ai/dsh-typert-registry'),
   }
@@ -20,6 +20,7 @@ test('unknown S storage cannot make serial observation reject an ordinary native
   t.after(async () => { await ctx.fiber.dispose(); assert.equal(modelCalls, 0, 'the probe must never call a model') })
   new sdk.TypertRegistry(ctx)
   new sdk.SessionStore(ctx)
+  await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
   new sdk.SessionProjectionRegistry(ctx)
   new sdk.SystemPrompt(ctx, {})
   new sdk.ToolsService(ctx)

@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
-import { actualAgent, caller, core, loadSDK, mountedFixture, policy, signal, workflow } from './fixtures/runtime-host.mjs'
+import { actualAgent, caller, core, mountedFixture, policy, signal, workflow } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const installedHost = { skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'set DSH_CONTROLS_HOST_ROOT for installed-host probes' }
-const { Session } = await loadSDK('@deepseek-ai/dsh-session')
 
 async function ownerFixture(t, configurePorts = () => {}, configureHost = () => {}) {
   let elapsed = 0, reads = 0
   t.mock.method(performance, 'now', () => elapsed)
   const f = await mountedFixture(t, {
     configureBeforeMount({ ctx, root, child }) {
-      root.session = Session.create(root.id, [], root.session.header)
+      root.session = createTestSession(root.id, [], root.session.header)
       configureHost(ctx)
       child.status = 'idle'
       ctx.provide('subagents', { async listChildren(owner) {
