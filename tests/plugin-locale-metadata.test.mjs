@@ -62,7 +62,7 @@ test('actual disabled Loader rows retain localized metadata without evaluating p
     await ctx.plugin(Loader, { baseUrl: pathToFileURL(join(scratch, 'package.json')).href })
     await ctx.loader.create({ id: 'locale-root', name: fixtureName, disabled: true })
     await ctx.loader.await()
-    const { entries: rows } = await readPluginInventory(ctx)
+    const { entries: rows } = await readPluginInventory(ctx, (specifier, base) => ctx.pluginPackages.metaOf(specifier, base))
     const root = rows.find(row => row.moduleName === fixtureName)
     assert(root, 'actual disabled entries remain in the SDK inventory')
     assert.equal(root.enabled, false)

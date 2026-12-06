@@ -4,6 +4,7 @@
 
 - Use this prerelease only with exactly DSH `0.2.3-alpha.4`; keep the prior compatible bundle on DSH `0.2.3-alpha.3`. The Node.js requirement is unchanged (`^24.22.3 || >=26.13.1`).
 - The stock DSH compositions already provide Session Store and Session Data. If you maintain a custom composition that mounts the old Session plugin directly, follow the [official Store migration](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.4/docs/upgrade-guide/v0.2.3-alpha.3/session-store-package/guide.md) and [Session Data provider instructions](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.4/docs/upgrade-guide/v0.2.3-alpha.3/session-data-package/guide.md). Do not replace the package’s own bundle patch.
+- A fully custom Web composition must include one [shared `ui-react` provider](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.4/packages/client/ui-react/README.md); the stock Web bundle already does. Do not bundle a separate copy of React.
 - No plugin-owned storage migration, policy activation, or changes to the existing DSH installation or profile were requested. Remote execution environments are outside this compatibility scope.
 
 ## Plugin 0.24.0-alpha.9 model delivery and reliability

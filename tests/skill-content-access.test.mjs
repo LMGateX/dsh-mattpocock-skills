@@ -132,7 +132,10 @@ if (hostRoot) {
     fibers.push(delivery)
     // Mount the public loader with its own dependency declaration; no agent
     // factory, live AgentLoop, model or working-directory effects are needed.
-    ctx.provide('workingDirectory', { async ensure(agent, signal) { signal?.throwIfAborted(); return agent.cwd } })
+    ctx.provide('workingDirectory', {
+      async ensure(agent, signal) { signal?.throwIfAborted(); return agent.cwd },
+      environment() { return undefined }, // This fixture models a local checkout only.
+    })
     const loader = ctx.plugin(nativeSkill)
     await loader
     fibers.push(loader)

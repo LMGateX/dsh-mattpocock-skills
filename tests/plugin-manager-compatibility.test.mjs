@@ -114,7 +114,7 @@ async function worker(scenario, tarball) {
   assert(defaultRows.some(row => row.id === 'webserver'), 'actual default Web layer participates')
   const retainedRows = new Set([
     'subagent', 'dsh-mattpocock-skills', 'workspace', 'storage', 'storage-json', 'storage-domain',
-    'session', 'session-persistence-jsonl', 'session-query-sqlite', 'agent', 'agent-loop',
+    'session', 'session-data-persisted', 'session-persistence-jsonl', 'session-query-sqlite', 'agent', 'agent-loop',
     'session-projection', 'system-prompt', 'tools',
   ])
   const overlays = defaultRows.filter(row => !retainedRows.has(row.id))
