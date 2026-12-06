@@ -2,6 +2,13 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.12：DSH 0.2.3-alpha.4 兼容发版（2026-12-06，UTC+08:00）
+
+- [兼容范围](HOST_COMPATIBILITY.md)与[实施门禁](IMPLEMENTATION_PLAN.md#dsh-alpha4-gates)以[官方上游源码](https://github.com/deepseek-ai/deepseek-harness/tree/da0d9842537f4ce472691d53ad9467eaa5a0b0a8)和发布的精确 DSH `0.2.3-alpha.4` 为准。Node `24.22.3`、pnpm `11.8.0`；未在生产 Web 或 Node 26 验收。Host 使用原生 Session Store 类；验证真实 Session 读、发布与检查点、嵌套 PTC、原生 Skill 策略和 Client 共享 React。静默准入专门门禁 **11/11**。
+- 最终冻结源码 `3e5db58b3679a2460dae93c42c0cfb8262860e9e`；严格 Host／Client 类型、生成物与锁定 vendor 全部通过。全量源码 **1,738/1,738**，同一归档模块／真实 PluginManager 矩阵 **991/991**，均无失败、取消或跳过。初次候选暴露了旧 PluginManager、Skill cwd 和 locale fixture API，迁移后重新执行全量门禁；初次候选未发布。vendor 字节未变；锁定源核验在临时 Git 副本中核实并采用官方 Skills `v1.3.2` tag，避免分发仓库同名标签指向不同对象，不修改任何远端来源。
+- [预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.12)使用非强制原子推送的 `main` 与新 annotated tag，不替换稳定 latest `v0.23.0`。归档 **663752 B**、**183** 个常规文件；SHA-256 `fb1434ce04bd1a043e6ae37f8c5a988d7f677fa7c12897b39fc5d4148aede46f`。五个资产均下载，下载件与上传原件、GitHub 的大小及 SHA-256 逐项一致；对下载归档再过严格校验和 stable／beta 隔离 Headless，各 27 个技能且每个渠道的 checkout／tarball registry 按字节一致。
+- **未安装到现有本机 DSH/Profile**，未重启服务、修改生产业务数据或发起真实模型请求。Web Loader 与 React 为隔离 DOM 证据，不是登录态 GUI 验收；不支持实验性 SSH 工具环境或显式工作树强绑定。
+
 ## 0.24.0-alpha.11：模型工具纠错和选择性恢复（2026-12-03，UTC+08:00）
 
 - [固定契约](MODEL_TOOL_DIAGNOSTICS.md)通过 Standards／Spec 独立复审。真实 DSH PTC／原生挂载的合成夹具有意调用两个旧错误 kind，验证给出正确入口、不回显无关输入、随后能执行合法调用。另验严格选择器、提前拒绝坏游标、续页重新验权与源版本、截断范围定位、取消原始原因、有证结局的缺失附加信息与可续页，以及必需来源故障不被伪装成空结果。
