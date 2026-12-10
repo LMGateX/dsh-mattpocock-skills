@@ -118,7 +118,11 @@ test('unavailable compact progress offers only an explicit full read while the i
   await React.act(async () => full().click())
   assert.equal(f.initial.fullCalls.length, 1)
   assert.ok(f.container.querySelector('[aria-label="查看待你裁决事项"]'))
-  const off = structuredClone(f.initial.view); off.policy.display.inputSummary = false
+  const next = structuredClone(f.initial.view); next.caller.principalId = 'new fixture reader'; next.policy.configurationRevision++
+  f.initial.view = next; await f.refreshSummary()
+  assert.equal(f.initial.fullCalls.length, 1, 'an explicit full read never carries over to a different reader')
+  assert.ok(full(), 'the new reader can make their own explicit choice')
+  const off = structuredClone(next); off.policy.display.inputSummary = false; off.policy.configurationRevision++
   f.initial.view = off; await f.refreshSummary()
   assert.equal(full(), null, 'OFF exposes no fallback or old reading')
   assert.equal(f.container.querySelector('[aria-label="协作进度摘要"]'), null)

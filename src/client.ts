@@ -174,8 +174,13 @@ export class SessionObserver {
     }
   }
   /** Joined by authorized input seats; all lazy handles for this Session share the target. */
-  watchInput(summary: SummaryObserver): () => void {
-    const witness = () => verifiedInputTarget(summary, this.sessionId)
+  watchInput(summary: SummaryObserver, identity: string, version: string | undefined): () => void {
+    const witness = (): InputReadTarget | undefined => {
+      const target = verifiedInputTarget(summary, this.sessionId)
+      // Only a still-mounted seat for this precise presentation can request
+      // a full read. An old reader must not start one for its replacement.
+      return target?.identity === identity && (version === undefined || summary.getCurrentVersion() === version) ? target : undefined
+    }
     const update = () => this.reconcileInput()
     const unsubscribe = summary.subscribe(update)
     this.inputWitnesses.set(witness, unsubscribe)
@@ -194,7 +199,9 @@ export class SessionObserver {
       // Losing only input display does not revoke an otherwise authorized
       // reading already shared by independently gated seats such as Header.
       if (this.inputGoal !== undefined && !this.currentGoal(this.inputGoal)) {
-        this.inputGoal = undefined; this.cancelRead(); this.publish(FULL_INPUT_UNVERIFIED); this.arm()
+        // This call was superseded before a new seat bound its witness; it is
+        // not a rejected response for the newly verified reader.
+        this.inputGoal = undefined; this.cancelRead(); this.publish(SESSION_UNKNOWN); this.arm()
       }
       return
     }
@@ -369,7 +376,7 @@ const FULL_INPUT_UNVERIFIED: Observation<ClientSessionSnapshot> = Object.freeze(
 // Sessions nor add a second handle cache; each handle still reacquires the live entry.
 const observationDomains = new WeakMap<object, object>()
 const inputNotPending = (): undefined => undefined
-const inputObservationPorts = new WeakMap<SessionObservation, { watch(summary: SummaryObserver): () => void; pending(): InputReadIdentity | undefined }>()
+const inputObservationPorts = new WeakMap<SessionObservation, { watch(summary: SummaryObserver, identity: string, version: string | undefined): () => void; pending(): InputReadIdentity | undefined }>()
 interface FullCacheEntry { readonly observer: SessionObserver; active: number; idleSince: number }
 /** Faces carry lazy handles, never bare evictable observers. A render-to-effect gap and
  * even a previously evicted native face can reacquire the single current Session entry.
@@ -423,7 +430,7 @@ export class SessionObserverCache {
       refresh: async () => { await this.entries.get(sessionId)?.observer.refresh() },
     }
     observationDomains.set(handle, this)
-    inputObservationPorts.set(handle, { watch: summary => acquire(observer => observer.watchInput(summary)),
+    inputObservationPorts.set(handle, { watch: (summary, identity, version) => acquire(observer => observer.watchInput(summary, identity, version)),
       pending: () => this.entries.get(sessionId)?.observer.pendingInput() })
     return handle
   }
@@ -1145,8 +1152,8 @@ function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryF
   const [prior] = useState(() => recheck ? new WeakSet([observer.getSnapshot()]) : undefined)
   useLayoutEffect(() => {
     if (recheck) void observer.refresh()
-    return port?.watch(props.summary)
-  }, [observer, port, props.summary, recheck])
+    return port?.watch(props.summary, props.summaryIdentity, props.assignedProof)
+  }, [observer, port, props.summary, props.summaryIdentity, props.assignedProof, recheck])
   const pending = useSyncExternalStore(observer.subscribe, port?.pending ?? inputNotPending, inputNotPending)
   const proof = pending === undefined ? undefined : verifiedInputTarget(props.summary, props.sessionId)
   return h(ObservedInputSummary, { ...props, prior, inputPending: proof !== undefined && provesInputTarget(pending, proof) })
@@ -1531,8 +1538,10 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const allowed = view !== null ? shown : observation.status === 'unknown' && same && permit.allowed && currentSummaryPermits('inputSummary')
   if (!same || view !== null && permit.allowed !== shown) setPermit({ observer, sessionId, key: permitKey, allowed: shown })
   // The verified current lightweight result can show a noninteractive loading
-  // shell without a previous holder's display vote, but only while actually pending.
-  const loading = (superseded || props.inputPending === true || observation.status === 'unknown' && observation.error === null) && props.summaryAvailable === true
+  // shell while the authorized new input witness takes over from an old full
+  // result. Keep the same DOM through the render-to-layout-effect handoff.
+  const handingOff = view === null && target !== undefined && observation.status === 'ready'
+  const loading = (handingOff || superseded || props.inputPending === true || observation.status === 'unknown' && observation.error === null) && props.summaryAvailable === true
     && observer.sessionId === props.sessionId && currentSummaryPermits('inputSummary')
   const currentInput = useCallback((expected: ClientSessionSnapshot): boolean => {
     if (summary === undefined) return true

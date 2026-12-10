@@ -196,7 +196,7 @@ nativeTest('native full handoff coalesces two inputs and fences parked A and B w
     const now = f.container.querySelectorAll(sectionSelector)
     assert.equal(now.length, sectionNodes.length)
     sectionNodes.forEach((section, i) => {
-      assert.strictEqual(now[i], section, 'the native section survives a pending handoff')
+      assert.ok(now[i] === section, 'the native section survives a pending handoff')
       assert.match(section.textContent, /正在加载/)
       assert.equal(section.querySelector('button,a'), null)
       assert.doesNotMatch(section.textContent, /待你裁决 1|Question for /)
@@ -218,7 +218,7 @@ nativeTest('native full handoff coalesces two inputs and fences parked A and B w
   assert.ok(pendingC && !pendingC.signal.aborted, 'one C starts right when the parked A slot settles')
   assertNeutral()
   await React.act(async () => { pendingC.resolve(ok(readerC)); await settle() })
-  assert.strictEqual(f.container.querySelector(sectionSelector), sectionNodes[0], 'C content arrives in the original section')
+  assert.ok(f.container.querySelector(sectionSelector) === sectionNodes[0], 'C content arrives in the original section')
   assert.equal(f.container.querySelector(regionSelector), null, 'selection cannot cross an identity boundary')
   await React.act(async () => { pendingB.resolve(ok(nativeReader('reader B'))); await settle() })
   assert.equal(f.initial.fullCalls.length, 4)
