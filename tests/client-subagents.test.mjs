@@ -39,6 +39,7 @@ async function mount(t, initial = snapshot(), catalog = { child: catalogRow('Nat
   const remote = new Proxy({}, { get: (_, method) => async (...args) => {
     calls.push(String(method))
     if (method === 'readSession') return { ok: true, value: structuredClone(current) }
+    if (method === 'readObservedSession') return { ok: false, error: { code: 'gateway/method-unavailable' } }
     if (method === 'readPolicy') return { ok: false, error: new Error('fixture policy unavailable') }
     assert.fail('No writes/history/model/extra RPC: ' + String(method))
   } })
