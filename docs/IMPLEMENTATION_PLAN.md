@@ -10,6 +10,7 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 - 以[已接受合同](SUMMARY_READING_PERFORMANCE.md)为准，使用原生输入席位、真实挂载 Remote 与已约定 Runtime/Host 公开读接缝；隔离故障与规模探针，先 RED 后 GREEN，再以冻结源码独立审查行为及规范。
 - 浏览器按连续故障次数、切换身份、真实撤销、同域重注入、用户关闭和迟到结果收齐；宿主按 FIFO 排队、取消、source token、64/65/96、3,000 历史版本与热模型步骤收齐。分别量观测次数、重建、读取和传输字节；不把合成时间当生产 SLA。
+- 推荐标记验证生成后真正的模型可见工具说明，并用实际客户端 DOM 对照唯一 key、自由建议、重复或碰撞；不把 prompt 测试当成模型输出概率保证。现场会话仅进行必要只读核查，不公开或改写原文。
 - 精确 DSH `0.2.3-alpha.4` 严格 Host/Client、锁定 vendor 与生成字节、全量源码、同一冻结归档的严格门禁与 stable/beta 隔离 Headless。通过后非强制原子 push、GitHub 预发布不替换 stable latest、下载五件资产逐字节回验、官方管理器安装同一归档并核实应用与现有 Web 服务，不重启。
 
 <a id="dsh-alpha4-gates"></a>

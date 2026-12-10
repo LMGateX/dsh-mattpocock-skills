@@ -16,6 +16,8 @@ This document is the authoritative implementation contract. A later implementati
 
 所有者已认可[续读与读取性能合同](SUMMARY_READING_PERFORMANCE.md)及[交付门禁](IMPLEMENTATION_PLAN.md#summary-reading-performance-gates)。本节替代旧的「任何失读恢复均清空阅读选择」行为：同一席位的可恢复短暂失读后，重新证明同一授权可按新正文恢复阅读位置；当前许可未知、真实撤权、不同阅读身份时不展示旧正文或动作。保持原授权期限、持久格式和模型语义。授权隔离实施、复核、非强制推送、`v0.24.0-alpha.13` GitHub 预发布及回验原包本机原位安装；不重启、改宿主、迁移业务数据或 npm publish。旧 alpha.12 记录中的未授权安装是该批历史边界，不改写。
 
+追加「待你裁决」推荐标记稳定性：明确推荐一项时，普通待裁决写入和已授权预采用均使用不歧义的原 `options[].key`，理由另记；没有可明确推荐项时不编造。界面只标记唯一明确匹配，旧自由文本/冲突原样保留并说明为何未标记；不猜、不重写旧记录、不改变推荐支持预授权和采用的来源、CAS 或真实裁决语义。公开验证只记录脱敏字段模式和合成对照。
+
 ## 0.24.0-alpha.12：DSH 0.2.3-alpha.4 兼容发版（2026-12-06）
 
 按所有者要求，从[官方固定发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.4)核对源码，在隔离工作树迁移本包使用的公开 Host／Client 接口，并仅声明精确的 DSH `0.2.3-alpha.4`；Node 门槛不变。迁移 Session 运行时归属时保留原生实例边界，不用模拟对象获得持久化或授权资格。保持业务数据、持久格式、vendor、channel 与 provider 优先级不变。通过[发版门禁](IMPLEMENTATION_PLAN.md#dsh-alpha4-gates)后非强制推送并发布 GitHub 预发布；不安装到本机现有 DSH/Profile、不变更生产数据、不重启服务、不 npm publish。

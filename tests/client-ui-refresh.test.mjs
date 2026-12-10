@@ -194,6 +194,7 @@ for (const recommendation of ['建议选择 B，因为更安全', 'duplicate', '
   assert.deepEqual([...region(ui.container, 'pending').querySelectorAll('[data-decision-option]')].map(node => node.dataset.decisionOption), ['A', 'B', 'C'])
   assert.match(ui.container.textContent, new RegExp('建议：' + recommendation))
   assert.doesNotMatch([...ui.container.querySelectorAll('[data-decision-option]')].map(node => node.textContent).join(''), /推荐 ·/)
+  assert.match(region(ui.container, 'pending').textContent, /未指向唯一选项.*未标记推荐/)
 })
 
 test('summary deadline withdraws the collaboration section without verified eligibility', async t => {

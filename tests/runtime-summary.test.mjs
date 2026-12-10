@@ -211,6 +211,22 @@ test('summary known-version lookup waits for queued assignment revocation and ha
   assert.notEqual(sameCountNewScope.version, after.version, 'different permissions are not an unchanged count-only cache hit')
 })
 
+test('unknown records do not hide a change in the summary permission version', async t => {
+  const f = await fixture(t, { initialPolicy: policy() }); await pendingMatter(f, ['A', 'B'])
+  const source = f.instrumentStorage.read.bind(f.instrumentStorage)
+  let missing = false
+  f.instrumentStorage.read = async (...args) => { if (missing) throw new Error('fixture records offline'); return source(...args) }
+  await f.assign('old-child', 'flow', ['A'])
+  missing = true
+  const before = (await read(f, 'old-child')).rows[0]
+  assert.equal(before.status, 'current'); assert.equal(before.summary.records, null)
+  missing = false; await f.assign('old-child', 'flow', ['B']); missing = true
+  const next = (await read(f, 'old-child', before.version)).rows[0]
+  assert.equal(next.status, 'current', 'an equal unavailable records body must not confirm a different scope')
+  assert.notEqual(next.version, before.version)
+  assert.deepEqual(next.summary, before.summary, 'the opaque version is the only change; the old wire reveals no actual grant')
+})
+
 test('each summary item reauthorizes after a queued permission-effect and yields to already queued writers', async t => {
   const f = await fixture(t, { initialPolicy: policy() }), { ControlsError } = await import('../src/controls/validation.ts')
   const before = (await read(f)).rows[0], authorize = f.ports.authorizeCaller.bind(f.ports), entered = deferred(), permit = deferred()

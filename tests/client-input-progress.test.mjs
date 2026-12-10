@@ -133,6 +133,17 @@ test('a client proxy for a missing narrow Host method falls back to the existing
   assert.ok(f.container.querySelector('[aria-label="查看待你裁决事项"]'))
 })
 
+test('a narrow missing-method reply delivered after its deadline cannot start a full poll', { skip: !hostRoot }, async t => {
+  const pending = Promise.withResolvers()
+  let wall = Date.now()
+  t.mock.method(Date, 'now', () => wall)
+  const f = await mount(t, { components: [0], readInputProgress: () => pending.promise })
+  assert.equal(f.initial.fullCalls.length, 0)
+  wall += 10_100 // The suspended browser has not delivered the timeout callback yet.
+  await React.act(async () => pending.resolve({ ok: false, error: { code: 'gateway/invocation-unavailable', message: 'fixture late' } }))
+  assert.equal(f.initial.fullCalls.length, 0)
+})
+
 test('keyboard focus follows explicit input-detail open and returns to the compact entrance on close', { skip: !hostRoot }, async t => {
   const view = snapshot()
   const f = await mount(t, { view, components: [0], readInputProgress: async () => ok(progress(view)) })
@@ -147,6 +158,10 @@ test('keyboard focus follows explicit input-detail open and returns to the compa
   const close = region.querySelector('[aria-label="关闭详情"]')
   close.focus(); await React.act(async () => close.click())
   assert.strictEqual(window.document.activeElement, entrance())
+  await React.act(async () => entrance().click())
+  const toggle = entrance(); toggle.focus()
+  await React.act(async () => toggle.click())
+  assert.strictEqual(window.document.activeElement, entrance(), 'same-category keyboard toggle returns to its compact entrance')
 })
 
 test('a continuously ready assigned summary fences the prior assignment before the full reply', { skip: !hostRoot }, async t => {

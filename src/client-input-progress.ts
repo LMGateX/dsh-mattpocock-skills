@@ -41,12 +41,12 @@ export function useInputProgress(read: ReadInputProgress | undefined, sessionId:
         return read!(sessionId, current.signal)
       }).then(result => {
         if (!live || current.signal.aborted) return
+        if (Date.now() >= expires) { fail(); return }
         if (!result.ok) {
           if (result.error.code === 'gateway/invocation-unavailable') setUnsupported({ read: read! })
           else fail()
           return
         }
-        if (Date.now() >= expires) { fail(); return }
         const value = parseInputProgress(result.value)
         if (Date.now() >= expires || value.sessionId !== sessionId) { fail(); return }
         setSample({ cut, status: { state: 'ready', value } })

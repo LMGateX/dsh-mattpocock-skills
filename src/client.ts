@@ -1059,18 +1059,23 @@ function isTemporaryInputSummaryLoss(observation: Observation<SessionSummary>): 
   return observation === SUMMARY_EXPIRED || observation === SUMMARY_TIMEOUT
     || observation.status === 'unknown' && observation.error === 'summary-policy-unavailable'
 }
+function fullInputDisplayKey(value: SessionSummary, version: string | undefined): string {
+  return JSON.stringify([summaryReadingIdentity(value), value.records?.summary.countingScope === 'instance' ? null : version])
+}
 function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation; readonly observation: Observation<SessionSummary> }): ReactElement | null {
   const { summary, observer, sessionId, observation } = props
   const [reading, setReading] = useState<InputReadingPosition | null>(null)
   const [opening, setOpening] = useState<InputOpening | null>(null)
   const clearOpening = useCallback(() => setOpening(null), [])
-  const [explicitFull, setExplicitFull] = useState(false)
+  const [explicitFullKey, setExplicitFullKey] = useState<string | null>(null)
   const [regionId] = useState(() => 'mattpocock-input-details-' + ++nextInputDisclosureId)
   const compactFocus = useRef<InputDisclosure | null>(null)
   const [recheck, setRecheck] = useState(0)
   const eligible = summary.sessionId === sessionId && observer.sessionId === sessionId && permitsSummaryDisplay(observation, sessionId, 'inputSummary')
   const wasAuthorized = useRef(eligible)
   const progressProof = eligible ? summary.getCurrentVersion() ?? null : null
+  const displayKey = eligible ? fullInputDisplayKey(observation.value, progressProof ?? undefined) : null
+  const explicitFull = explicitFullKey !== null && explicitFullKey === displayKey
   const compact = props.readProgress !== undefined && reading === null && opening === null && !explicitFull
   const progress = useInputProgress(props.readProgress, sessionId, progressProof, compact)
   // Subscribe to the gate itself: an explicit invalidation followed quickly by
@@ -1081,11 +1086,13 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
       if (wasAuthorized.current) setRecheck(epoch => epoch + 1)
       wasAuthorized.current = false
       clearOpening()
-      setExplicitFull(false); compactFocus.current = null
+      setExplicitFullKey(null); compactFocus.current = null
       setReading(position => isTemporaryInputSummaryLoss(evidence) && position?.cut != null ? position : null)
     } else {
       wasAuthorized.current = true
       const reader = summaryReadingIdentity(evidence.value)
+      const currentKey = fullInputDisplayKey(evidence.value, summary.getCurrentVersion())
+      setExplicitFullKey(previous => previous === currentKey ? previous : null)
       setOpening(request => request?.reader === reader ? request : null)
       setReading(position => position?.reader === reader ? position : null)
     }
@@ -1109,7 +1116,7 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
     return h(CompactInputProgress, { status: progress, authorized, labels: INPUT_DISCLOSURES, style: inputSummaryStyle,
       buttonStyle: inputTextButtonStyle, regionId, openDetails: props.openDetails,
       rightPanel: observation.value.policy.display.rightPanel && progress.state === 'ready' && progress.value.policy.display.rightPanel,
-      showFull: () => { if (stillPermits()) setExplicitFull(true) },
+      showFull: () => { if (stillPermits()) setExplicitFullKey(displayKey) },
       restoreFocus: section => {
         const category = compactFocus.current
         if (category === null) return
@@ -1126,7 +1133,7 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
   return h(InputSnapshot, { ...props, key: JSON.stringify([recheck, assignedProof]), recheck: recheck > 0 || opening !== null || explicitFull || assignedProof !== undefined,
     summaryAvailable: true, summaryIdentity: identity, assignedProof,
     readingControl: { reading, setReading, regionId, opening, clearOpening,
-      ...(explicitFull ? { returnToCompact: () => { setReading(null); setExplicitFull(false) } } : {}),
+      ...(explicitFull ? { returnToCompact: () => { setReading(null); setExplicitFullKey(null) } } : {}),
       ...(props.readProgress !== undefined && progress.state !== 'unsupported' && !explicitFull ? { saveCompactFocus: (category: InputDisclosure) => { compactFocus.current = category } } : {}) } })
 }
 function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation; readonly summaryAvailable: boolean; readonly summaryIdentity: string; readonly assignedProof: string | undefined; readonly recheck: boolean; readonly readingControl: InputReadingControl }): ReactElement | null {
@@ -1289,12 +1296,15 @@ function decisionTime(label: string, value: number | undefined, unknown: string)
 }
 /** Template placeholders are one line; authored reading text remains untouched. */
 function templateLine(value: string): string { return value.replace(/\r\n|[\n\r\u0085\u2028\u2029]/g, ' ') }
+function markedDecisionOption(value: DecisionRecord['value']) {
+  const recommendation = value.recommendation?.trim()
+  const matches = recommendation ? (value.options ?? []).filter(option => option.key === recommendation || option.label === recommendation) : []
+  return matches.length === 1 ? matches[0] : undefined
+}
 function DecisionOptions(props: { readonly decision: DecisionRecord; readonly access?: DecisionTemplateAccess | undefined }): ReactElement {
   const { decision: row, access } = props, value = row.value
   const [message, setMessage] = useState<string | null>(null)
-  const options = value.options ?? [], recommendation = value.recommendation?.trim()
-  const matches = recommendation ? options.filter(option => option.key === recommendation || option.label === recommendation) : []
-  const recommended = matches.length === 1 ? matches[0] : undefined
+  const options = value.options ?? [], recommended = markedDecisionOption(value)
   const ordered = recommended === undefined ? options : [recommended, ...options.filter(option => option !== recommended)]
   const available = access?.actions !== null && access?.actions !== undefined && isPendingUserDecision(row)
   const insert = (label: string | null): void => {
@@ -1336,6 +1346,8 @@ function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; rea
       h(DecisionRecommendationProvenance, { row }),
       h(DecisionOptions, { key: row.revision, decision: row, access: props.template }),
       value.recommendation ? h('p', { style: decisionBodyStyle }, '建议：' + value.recommendation) : null,
+      value.recommendation?.trim() && (value.options?.length ?? 0) > 0 && markedDecisionOption(value) === undefined
+        ? h('small', { style: { color: decisionSecondary } }, '这条建议未指向唯一选项，未标记推荐。') : null,
       value.impact ? h('p', { style: decisionBodyStyle }, '影响：' + value.impact) : null,
       value.ticketIds?.length ? h('p', { style: decisionBodyStyle }, '关联任务（引用 / 旧票报告）：' + value.ticketIds.map(id => ticketIdentity(props.records, row.workflowId, id)).join('；')) : null,
       decisionLongText('背景', value.context), decisionLongText('已记录结果', decisionResultText(value.result)),
@@ -1562,13 +1574,21 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const selection = reading !== null && shown && view !== null && reading.identity === identity && reading.cut === inputResumeCut(view, reading.category) ? reading : null
   const selected = selection?.category ?? null
   const temporary = isTemporaryFullRead(observation)
-  const fullReadFailed = observation === FULL_READ_INVALIDATED || observation.status === 'unknown' && observation.error !== null && !temporary
+  const hardFullLoss = (snapshot: Observation<ClientSessionSnapshot>): boolean => snapshot === FULL_READ_INVALIDATED
+    || snapshot.status === 'unknown' && snapshot.error !== null && !isTemporaryFullRead(snapshot)
+  const fullReadFailed = hardFullLoss(observation)
   const mayResume = reading?.cut != null && currentSummaryPermits('inputSummary', reading.reader)
   const select = (category: InputDisclosure): void => {
     if (view !== null && currentInput(view)) setReading({ identity, cut: inputResumeCut(view, category), reader: summaryReadingIdentity(view), category, expandedKeys: [], scrollTop: 0,
       decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
   }
   const { opening, clearOpening } = props.readingControl ?? {}
+  // A hard rejection and a succeeding fetch may be batched into a single render.
+  // Revoke inert intent at the publication seam rather than relying on that render.
+  useLayoutEffect(() => observer.subscribe(() => {
+    if (!hardFullLoss(observer.getSnapshot())) return
+    setReading(null); clearOpening?.()
+  }), [observer, setReading, clearOpening])
   const recoveringOpening = temporary && opening != null && currentSummaryPermits('inputSummary', opening.reader)
   const retryingOpening = useRef(false)
   const [retrying, setRetrying] = useState(false)
@@ -1634,9 +1654,12 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const close = (): void => {
     if (view !== null && !currentInput(view)) return
     const region = root.current?.querySelector('[role="region"]')
-    if (selected !== null && region?.contains(root.current?.ownerDocument.activeElement ?? null)) {
-      if (props.readingControl?.saveCompactFocus) props.readingControl.saveCompactFocus(selected)
-      else closeFocus.current = { identity, category: selected }
+    const activeElement = root.current?.ownerDocument.activeElement ?? null
+    if (selected !== null) {
+      const inside = region?.contains(activeElement) === true
+      const toggle = root.current?.contains(activeElement) === true && activeElement?.getAttribute('data-input-entrance') === selected
+      if ((inside || toggle) && props.readingControl?.saveCompactFocus) props.readingControl.saveCompactFocus(selected)
+      else if (inside) closeFocus.current = { identity, category: selected }
     }
     setReading(null)
   }
