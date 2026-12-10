@@ -4,7 +4,7 @@
 
 **当前状态：核心插件与历史 Phase 4 制品验证已完成；Phase 5 行为评估已关闭，但未通过。** 三次试验为 2 次通过、1 次硬失败，总体失败。当前协作实现与复审修复已通过机械源码／构建／测试验收；结果及单独保存的 clean-source 制品门禁见[公开验证摘要](<docs/VERIFICATION.md>)。源码公开不授权安装、启用、部署或 npm 发布。
 
-**0.24.0-alpha.12 — DSH 预发行适配：** 要求精确 **DSH 0.2.3-alpha.4**、Node.js **^24.22.3 或 >=26.13.1**。可选协作 Host 接入原生 Session Store，保留既有授权和会话校验。此包不支持远程工具执行环境或显式 `mattpocock_delegate.worktree` 强绑定，也不替代稳定版。详见[宿主兼容性说明](<docs/HOST_COMPATIBILITY.md>)。
+**0.24.0-alpha.13 — 输入摘要续读与读取性能：** 短暂失读后，经相同授权重新确认可续读原展开项；折叠态读取当前进度，不传完整历史。要求精确 **DSH 0.2.3-alpha.4**、Node.js **^24.22.3 或 >=26.13.1**。此预发布不替代稳定版。详见[续读合同](<docs/SUMMARY_READING_PERFORMANCE.md>)和[宿主兼容性说明](<docs/HOST_COMPATIBILITY.md>)。不支持远程工具执行环境或显式 `mattpocock_delegate.worktree` 强绑定。
 
 **历史 0.23.0 — 模型上下文精简：** 已认可范围减少工具说明重复与自动注入的明细转述，采用紧凑当前摘要＋显式受权详情／审计恢复；保留精确类型、既有义务、未知覆盖、权限和baseline／持久消费机制，不改工具envelope与V5存储契约。见[精简契约](<docs/CONTEXT_COMPACTION_CONTRACT.md>)和[实测门禁](<docs/VERIFICATION.md>)。授权隔离开发、push和新Release，**不为现有本机DSH/Profile安装、激活或重启服务**。
 

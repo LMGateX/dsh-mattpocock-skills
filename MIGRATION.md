@@ -1,5 +1,9 @@
 # Migrating an existing repository across Skills v1.3
 
+## Plugin 0.24.0-alpha.13 — input summary reading
+
+- No plugin-owned data migration is required. Install only on DSH `0.2.3-alpha.4`. The bundle does not enable collaboration, trigger model work, or restart the Web service. Any browser reading position is temporary and cannot be restored by an installation or rollback.
+
 ## Plugin 0.24.0-alpha.12 — DSH 0.2.3-alpha.4
 
 - Use this prerelease only with exactly DSH `0.2.3-alpha.4`; keep the prior compatible bundle on DSH `0.2.3-alpha.3`. The Node.js requirement is unchanged (`^24.22.3 || >=26.13.1`).
