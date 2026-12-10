@@ -819,6 +819,15 @@ export class SessionWindows {
     const native = await this.#nativeCount(context.controls.instance.ownerSessionId, signal)
     return this.#snapshot(await this.#load(context.controls.instance, signal), context, native)
   }
+  /** @internal Runtime owns both authorization barriers. This read never projects
+   * a ticket, execution or window history row. */
+  async readUsageAtCut(view: SessionControlsView, signal: AbortSignal): Promise<{ T: WindowUsage; S: WindowUsage & { countKnown: boolean; depth: Pick<NativeRunningDepth, 'direct' | 'deeper' | 'unknown'> | null } }> {
+    const native = await this.#nativeCount(view.instance.ownerSessionId, signal)
+    const document = await this.#load(view.instance, signal)
+    const { T, S } = this.#usage(document, view.policy, native)
+    const depth = S.depth === null ? null : { direct: S.depth.direct, deeper: S.depth.deeper, unknown: S.depth.unknown }
+    return { T, S: { ...S, depth } }
+  }
   async #readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows> {
     const { controls: { instance }, scope } = await this.#context(principal, sessionId, 'read', signal)
     const document = await this.#load(instance, signal)
@@ -1060,6 +1069,18 @@ export class SessionWindows {
     try { const native = await this.#nativeActivity(ownerSessionId, signal); signal?.throwIfAborted(); return parseNativeActivity(native) }
     catch { signal?.throwIfAborted(); return { known: false, running: 0, total: 0, reason: 'native-subagent-activity-unreadable', depth: null } }
   }
+  #usage(document: WindowDocument, policy: SessionControlsView['policy'], native: NativeSubagentActivity) {
+    const requested = policy.extensionEnabled && policy.features.windows.requested && policy.workspaceVerified
+    const usage = (capacity: number | null, used: number): WindowUsage => ({ capacity, used,
+      available: !requested || capacity === null ? null : Math.max(0, capacity - used),
+      overcommitted: capacity !== null && used > capacity,
+      overage: capacity === null ? null : Math.max(0, used - capacity),
+      gap: capacity === null ? null : capacity - used })
+    let held = 0
+    for (const ticket of document.tickets) if (ticket.held) held++
+    return { T: usage(policy.windows.ticketWindowSize, held),
+      S: { ...usage(policy.windows.runningSubagentLimit, native.running), countKnown: native.known, depth: native.depth } }
+  }
   #snapshot(document: WindowDocument, context: Context, native: NativeSubagentActivity): WindowSnapshot {
     const policy = context.controls.policy; const feature = policy.features.windows
     const executions = document.executions.map(row => projectExecution(row, this.#runtimeId))
@@ -1072,17 +1093,9 @@ export class SessionWindows {
       ?? (document.knowledge.runtimeId !== null && document.knowledge.runtimeId !== this.#runtimeId ? document.knowledge.runtimeId : null)
     const nativeBaseline: NativeCountBaseline = { reestablished: previousRuntimeId !== null, runtimeId: this.#runtimeId, previousRuntimeId }
     const unknown = byState.unknown > 0 || knowledgeUnknown
-    const ticketConfigured = policy.extensionEnabled && feature.requested && policy.workspaceVerified && policy.windows.ticketWindowSize !== null
-    const usage = (capacity: number | null, used: number, configured: boolean): WindowUsage => ({ capacity, used,
-      available: !configured || capacity === null ? null : Math.max(0, capacity - used),
-      overcommitted: capacity !== null && used > capacity,
-      overage: capacity === null ? null : Math.max(0, used - capacity),
-      gap: capacity === null ? null : capacity - used })
-    const T = usage(policy.windows.ticketWindowSize, document.tickets.filter(row => row.held).length, ticketConfigured)
+    const { T, S: { depth, ...running } } = this.#usage(document, policy, native)
     // The running count is the host's live-run fact (idle resident children excluded); reservations and re-admission never feed it.
-    const S = { ...usage(policy.windows.runningSubagentLimit, native.running,
-      policy.extensionEnabled && feature.requested && policy.workspaceVerified && policy.windows.runningSubagentLimit !== null),
-      countKnown: native.known, countReason: native.known ? null : native.reason, byState, depth: native.depth }
+    const S = { ...running, countReason: native.known ? null : native.reason, byState, depth }
     const status = unknown ? 'reconciling' : feature.status === 'disabled' ? 'disabled' : feature.status === 'unsupported' || this.#capability === 'unsupported' ? 'unsupported' : T.overcommitted || S.overcommitted ? 'overcommitted' : 'ready'
     return freeze({ instance: { instrumentInstanceId: document.instrumentInstanceId, ownerSessionId: document.ownerSessionId, controlWorkspaceId: document.controlWorkspaceId },
       revision: document.revision, configurationRevision: policy.configurationRevision, capability: this.#capability, status,

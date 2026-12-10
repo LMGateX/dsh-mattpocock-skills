@@ -28,8 +28,8 @@ import { INITIAL_RUNTIME_DOCUMENT, parseRuntimeDocument } from './controls/runti
 import type { RuntimeDocument, RuntimeStorage, TaskAssignment } from './controls/runtime-state.js'
 import { applyNativeExecutionEvent, latestNativeExecutions, nativeChildrenForObservation, projectNativeExecution } from './controls/native-executions.js'
 import type { NativeExecutionEvent } from './controls/native-executions.js'
-import { parseHostJson, parseResourceAction, parseSessionSummaryRequest, SUMMARY_RESPONSE_LIMIT } from './controls/remote-contract.js'
-import type { HostCaller, HostJson, ResourceAction, RuntimeSnapshot, SessionSummary, SessionSummaryRequest, SessionSummaryResult, SessionSummaryBatch } from './controls/remote-contract.js'
+import { parseHostJson, parseResourceAction, parseSessionSummaryRequest, SUMMARY_RESPONSE_LIMIT, parseInputProgress } from './controls/remote-contract.js'
+import type { HostCaller, HostJson, ResourceAction, RuntimeSnapshot, SessionSummary, SessionSummaryRequest, SessionSummaryResult, SessionSummaryBatch, InputProgress } from './controls/remote-contract.js'
 import type { InstrumentAuthor, InstrumentCommand, InstrumentCompactInput, InstrumentPurgeHistoryInput } from './controls/instrument-state.js'
 import type { TicketWindowCommand } from './controls/windows.js'
 import type { EffectivePolicy, PolicyIntent } from './controls/policy.js'
@@ -959,6 +959,52 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     signal.throwIfAborted()
     return freeze({rows})
   }
+  // This route has its own authorization barriers and never enters snapshot(), history,
+  // native replay, resource inspection or the model-consumption frontier.
+  const inputProgress=(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<InputProgress>=>queue.read(signal,async()=>{
+    const readCut=async()=>{
+      await check(caller,sessionId,signal,false)
+      const view=policyView(await controls.readSession(caller.principalId,sessionId,signal))
+      const p=ports.readSessionPolicy===undefined?view.policy:await readSessionPolicy(sessionId,signal)
+      if(p===undefined||!p.workspaceVerified)throw new ControlsError('unknown-workspace','input-progress-policy-unavailable')
+      if(p.controlWorkspaceId!==view.instance.controlWorkspaceId)throw new ControlsError('association-conflict','input progress policy workspace does not match the association')
+      if(!p.collaborationEnabled||!p.display.inputSummary)throw new ControlsError('feature-disabled','input progress display is disabled')
+      if(!view.policy.workspaceVerified)throw new ControlsError('unknown-workspace','input-progress-association-unverified')
+      const permission=await scope(caller.principalId,sessionId,view,signal)
+      const grants=await waitForAbort(signal,()=>ports.readPolicyGrants())
+      signal.throwIfAborted()
+      const live=caller.kind==='agent'?ports.liveAgent(sessionId):undefined
+      if(caller.kind==='agent'&&live===undefined)denied('input progress requires the actual live reader')
+      return {view,p,permission,grantRevision:grants.revision,live}
+    }
+    const before=await readCut(), {view,p,permission}=before
+    const health:InputProgress['health'][number][]=[]
+    const covered=async<T>(source:'records'|'windows',read:()=>Promise<T>):Promise<T|null>=>{
+      try{const value=await read();signal.throwIfAborted();return value}catch(error){
+        signal.throwIfAborted()
+        if(error instanceof ControlsError&&['access-denied','unknown-session','unknown-workspace','association-conflict','revision-conflict','feature-disabled','deadline-exceeded'].includes(error.code))throw error
+        health.push({scope:source,status:'unknown',reason:source+'-unavailable'})
+        return null
+      }
+    }
+    const author:InstrumentAuthor=caller.kind==='user'?{kind:'user',principalId:caller.principalId,sessionId:null}:{kind:'agent',principalId:caller.principalId,sessionId}
+    const records=await covered('records',()=>instruments.readInputProgressAtCut(view.instance,{author,scope:permission},signal))
+    const windowUsage=await covered('windows',async()=>{
+      await ports.prepareConsumptionStorage?.('windows')
+      signal.throwIfAborted()
+      return windows.readUsageAtCut({...view,policy:p},signal)
+    })
+    const {status,expiresAt}=await readOwnerPolicy({...view,policy:p},signal)
+    const after=await readCut()
+    const key=(cut:typeof before)=>canonical([cut.view.instance,cut.view.association,cut.view.documentRevision,cut.p,cut.permission,cut.grantRevision])
+    if(before.live!==after.live||key(before)!==key(after))throw new ControlsError('revision-conflict','input progress authorization changed during read')
+    signal.throwIfAborted()
+    const policy={configurationRevision:p.configurationRevision,controlWorkspaceId:p.controlWorkspaceId,workspaceVerified:p.workspaceVerified,
+      extensionEnabled:p.extensionEnabled,workspaceEnabled:p.workspaceEnabled,collaborationEnabled:p.collaborationEnabled,display:p.display}
+    return parseInputProgress({sessionId,caller,instance:view.instance,policy,policyGrants:{revision:before.grantRevision},scope:permission,
+      records,windows:windowUsage,ownerDecisionPolicy:{status,expiresAt},health})
+  }).catch(error=>{signal.throwIfAborted();throw error})
+
   /** Model recovery is deliberately separate from snapshot(): no historical projection/capture. */
   const modelIdentity = async(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<{identity:ModelIdentity;view:SessionControlsView}>=>{
     const view=await identity(caller,sessionId,signal,false)
@@ -2228,6 +2274,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     })},
     async readSession(caller,sessionId,signal){return snapshot(caller,id(sessionId,'sessionId'),signal)},
     async readSummaries(caller,request,signal){return summaries(caller,request,signal)},
+    async readInputProgress(caller,sessionId,signal){return inputProgress(caller,id(sessionId,'sessionId'),signal)},
     async withSupervisionOwner(caller,sessionId,signal,read){return queue.read(signal,async()=>{
       if(caller.kind!=='user'||caller.principalId!==ports.operatorPrincipal||caller.sessionId!==null)denied('supervision history requires the authenticated operator')
       const resolve=async()=>{

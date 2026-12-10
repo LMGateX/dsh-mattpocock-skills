@@ -62,8 +62,8 @@ import { createDomainVersionedStorage, versionedStorageProof, versionedTableProo
 import type { VersionedStorage } from './controls/versioned-storage.js'
 import { RECOMMENDATION_REMOTE_NAMESPACE, RECOMMENDATION_REMOTE_CONTRIBUTION, parseOwnerDecisionPolicySaveRequest, parseOwnerDecisionPolicySnapshot, parseOwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js'
 import type { OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySnapshot, OwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js'
-import { REMOTE_NAMESPACE, REMOTE_CONTRIBUTION, parseHostJson, createHostJsonRepresentation, parsePolicyGrants, parseResourceAction, parseSessionSummaryRequest, parseSessionSummaryBatch } from './controls/remote-contract.js'
-import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch } from './controls/remote-contract.js'
+import { REMOTE_NAMESPACE, REMOTE_CONTRIBUTION, parseHostJson, createHostJsonRepresentation, parsePolicyGrants, parseResourceAction, parseSessionSummaryRequest, parseSessionSummaryBatch, parseInputProgress } from './controls/remote-contract.js'
+import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch, InputProgress } from './controls/remote-contract.js'
 import { boolean, ControlsError, freeze, id, increment, memoized, record, revision } from './controls/validation.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -1428,6 +1428,7 @@ export interface RuntimeFacade {
   saveOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, request: OwnerDecisionPolicySaveRequest, signal: AbortSignal): Promise<OwnerDecisionPolicySaveResult>
   readSession(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<unknown>
   readSummaries(caller: HostCaller, request: SessionSummaryRequest, signal: AbortSignal): Promise<SessionSummaryBatch>
+  readInputProgress?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<InputProgress>
   /** Operator-only audited owner read; callback must only read the audit source. */
   withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>
   applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>
@@ -1873,6 +1874,17 @@ export class MattPocockControlsService extends TypertRemoteService {
       await this.ports.authorizeCaller(caller,undefined,signal);signal.throwIfAborted()
       return parseSessionSummaryBatch(await this.runtime.readSummaries(caller,parsed,signal))
     },suppliedSignal)
+  }
+  readInputProgress(sessionId: unknown, suppliedSignal?: AbortSignal): Promise<InputProgress> {
+    return this.run(async (caller, signal) => {
+      const sid = id(sessionId, 'sessionId')
+      await this.ports.authorizeCaller(caller, sid, signal)
+      signal.throwIfAborted()
+      if (this.runtime.readInputProgress === undefined) throw new ControlsError('feature-disabled', 'input progress unavailable')
+      const progress = await this.runtime.readInputProgress(caller, sid, signal)
+      signal.throwIfAborted()
+      return parseInputProgress(progress)
+    }, suppliedSignal)
   }
   applyInstrument(sessionId: unknown, command: unknown): Promise<HostJson> { return this.run(async (caller, signal) => {
     const sid = id(sessionId, 'sessionId'), parsed = parseInstrumentCommand(command)

@@ -4,6 +4,7 @@ import { evaluateOwnerDecisionPolicy, evaluateRecommendationSupport, parseOwnerD
 import type { WorkspaceControls, SessionControlsView } from './index.js'
 import type { InstrumentInstance } from './state.js'
 import type { InstrumentStorage } from './instrument-storage.js'
+import type { InputProgressRecords } from './remote-contract.js'
 import type { CleanupWriteProgress } from './versioned-storage.js'
 import { initialInstrumentDocument, parseAuthor, parseInstrumentCommand, parseInstrumentDocument, projectInstrumentDocument, upgradeInstrumentDocument, parseInstrumentHistoryTarget, instrumentCommandMetadata } from './instrument-state.js'
 import type { InstrumentAuthor, InstrumentCommand, InstrumentDocument, InstrumentEvent, InstrumentState, WorkflowRecord, TicketRecord, TicketValue, TaskReferenceRecord, DecisionRecord, DecisionViewValue, DecisionValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, InstrumentDocumentV2, InstrumentDocumentV3, InstrumentDocumentV4, InstrumentDocumentV5, InstrumentDedup, InstrumentHistoryTarget, Change } from './instrument-state.js'
@@ -446,6 +447,54 @@ export class SessionInstruments {
     return freeze({ instance, revision: document.revision,
       businessRevision: current.businessRevision, viewerRevision: current.viewerRevisions.get(access.author.principalId) ?? 0,
       scope: access.scope, summary: { countingScope: access.scope.kind === 'coordinator' ? 'instance' : 'assignment', pendingUserDecisionCount } })
+  }
+
+  /** @internal Fresh authorized cut supplied and revalidated by the UI Runtime read.
+   * Do not build registration proofs, decision views, policy support, or retained row histories. */
+  async readInputProgressAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal: AbortSignal): Promise<InputProgressRecords> {
+    const document = await this.load(instance, signal)
+    signal.throwIfAborted()
+    const state = currentIndex(document), { scope } = access
+    const withinWorkflow = (workflowId: string) => scope.kind === 'coordinator' || workflowId === scope.workflowId
+    const assigned = scope.kind === 'assigned' ? new Set(scope.ticketIds) : null
+    const withinTicket = (row: { workflowId: string; localTicketId: string }) => withinWorkflow(row.workflowId) && (assigned === null || assigned.has(row.localTicketId))
+    const workflows = state.workflows.filter(row => withinWorkflow(row.workflowId))
+    const group = new Map(workflows.map(row => [row.workflowId, { definition: row, tickets: [] as InstrumentCurrentTicket[], references: 0, lastActivity: row.revision }]))
+    let totalTickets = 0, totalTaskReferences = 0
+    for (const ticket of state.tickets) {
+      if (!withinTicket(ticket)) continue
+      totalTickets++
+      const lane = group.get(ticket.workflowId)!
+      lane.tickets.push(ticket); lane.lastActivity = Math.max(lane.lastActivity, ticket.revision)
+    }
+    const referenceOrder = new Set<string>()
+    for (const reference of state.taskReferences) {
+      if (!withinTicket(reference)) continue
+      totalTaskReferences++
+      const lane = group.get(reference.workflowId)!
+      lane.references++; lane.lastActivity = Math.max(lane.lastActivity, reference.revision)
+      referenceOrder.add(reference.workflowId)
+    }
+    // Stable ties preserve the existing grouping order: first defined axes, then references-only workflows.
+    const shown = new Set([...workflows.filter(row => row.value.axes.length !== 0).map(row => row.workflowId), ...referenceOrder])
+    const progress = [...shown].map(workflowId => {
+      const lane = group.get(workflowId)!
+      return { workflowId, lastActivity: lane.lastActivity, ticketCount: lane.tickets.length, referenceCount: lane.references,
+        axes: statusCountsFor([lane.definition], lane.tickets).map(({ axisKey, label, counting, unreported, statuses }) =>
+          ({ axisKey, label, counting, unreported, statuses: statuses.map(({ statusKey, label, count }) => ({ statusKey, label, count })) })) }
+    }).sort((left, right) => right.lastActivity - left.lastActivity)
+    let pendingUserDecisionCount = 0, awaitingImplementationCount = 0, needsRecordCheck = false
+    for (const decision of state.decisions) {
+      const value = decision.value
+      if (!decisionAllowed(access, decision.workflowId, value, decision.creator.principalId)) continue
+      if (value.awaitingImplementation === true) { awaitingImplementationCount++; needsRecordCheck = true }
+      if (value.pending === true) {
+        if (value.addressee?.kind === 'user') pendingUserDecisionCount++
+        else needsRecordCheck = true
+      }
+    }
+    return { workflows: progress, needsRecordCheck, summary: { countingScope: scope.kind === 'coordinator' ? 'instance' : 'assignment',
+      totalTickets, totalTaskReferences, pendingUserDecisionCount, awaitingImplementationCount } }
   }
 
   async apply(principal: string, sessionId: string, input: InstrumentCommand, signal?: AbortSignal,
