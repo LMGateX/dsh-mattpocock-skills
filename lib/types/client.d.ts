@@ -331,6 +331,7 @@ export declare function ObservedInputSummary(props: PropsRuntime<'conversation.i
     readonly summaryIdentity?: string;
     readonly summary?: SummaryObserver;
     readonly assignedProof?: string | undefined;
+    readonly awaitingHandoff?: boolean;
     readonly inputPending?: boolean;
     readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined;
     readonly readingControl?: InputReadingControl;
