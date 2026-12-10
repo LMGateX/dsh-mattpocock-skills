@@ -377,6 +377,24 @@ export class SessionInstruments {
     return this.supportSnapshot(this.snapshot(document, context.access, parsedFilter),context.controls,policy)
   }
 
+  private readonly observedRecords = new WeakMap<InstrumentDocument, { readonly key: string; readonly value: WeakRef<InstrumentSnapshot> }>()
+  /** Full observed records: always reauthorize and check the actual source before
+   * reusing a projection of that exact parsed document and current reader/policy. */
+  async readObserved(principal: string, sessionId: string, signal: AbortSignal): Promise<InstrumentSnapshot> {
+    const { controls, access } = await this.context(principal, sessionId, 'read', signal)
+    const document = await this.load(controls.instance, signal)
+    const policy = await this.policyState(controls.instance, signal)
+    signal.throwIfAborted()
+    const now = this.now(), feature = controls.policy.features.pendingDecisions.status === 'configured'
+    const key = JSON.stringify([access, policy, policy === undefined ? null : evaluateOwnerDecisionPolicy(policy, feature, now)])
+    const entry = this.observedRecords.get(document), cached = entry?.key === key ? entry.value.deref() : undefined
+    if (cached !== undefined) return cached
+    const snapshot = this.snapshot(document, access, {})
+    const value = freeze({ ...snapshot, decisions: snapshot.decisions.map(row => ({ ...row, recommendationSupport: evaluateRecommendationSupport(row, policy, feature, now) })) })
+    this.observedRecords.set(document, { key, value: new WeakRef(value) })
+    return value
+  }
+
   private async currentCut(principal: string, sessionId: string, signal?: AbortSignal) {
     const { controls, access } = await this.context(principal, sessionId, 'read', signal)
     const { instance } = controls

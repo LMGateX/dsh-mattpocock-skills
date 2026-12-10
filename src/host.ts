@@ -1,6 +1,6 @@
 import { symbols } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { waitForAbort } from './controls/read-wait.js'
 import { lstat, readlink } from 'node:fs/promises'
 import { isAbsolute, normalize } from 'node:path'
@@ -62,8 +62,8 @@ import { createDomainVersionedStorage, versionedStorageProof, versionedTableProo
 import type { VersionedStorage } from './controls/versioned-storage.js'
 import { RECOMMENDATION_REMOTE_NAMESPACE, RECOMMENDATION_REMOTE_CONTRIBUTION, parseOwnerDecisionPolicySaveRequest, parseOwnerDecisionPolicySnapshot, parseOwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js'
 import type { OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySnapshot, OwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js'
-import { REMOTE_NAMESPACE, REMOTE_CONTRIBUTION, parseHostJson, createHostJsonRepresentation, parsePolicyGrants, parseResourceAction, parseSessionSummaryRequest, parseSessionSummaryBatch, parseInputProgress } from './controls/remote-contract.js'
-import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch, InputProgress } from './controls/remote-contract.js'
+import { REMOTE_NAMESPACE, REMOTE_CONTRIBUTION, parseHostJson, createHostJsonRepresentation, parsePolicyGrants, parseResourceAction, parseSessionSummaryRequest, parseSessionSummaryBatch, parseInputProgress, parseObservedSessionRequest } from './controls/remote-contract.js'
+import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch, InputProgress, ObservedSessionResult } from './controls/remote-contract.js'
 import { boolean, ControlsError, freeze, id, increment, memoized, record, revision } from './controls/validation.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -1427,6 +1427,7 @@ export interface RuntimeFacade {
   readOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<OwnerDecisionPolicySnapshot>
   saveOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, request: OwnerDecisionPolicySaveRequest, signal: AbortSignal): Promise<OwnerDecisionPolicySaveResult>
   readSession(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<unknown>
+  readObservedSession?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<RuntimeSnapshot>
   readSummaries(caller: HostCaller, request: SessionSummaryRequest, signal: AbortSignal): Promise<SessionSummaryBatch>
   readInputProgress?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<InputProgress>
   /** Operator-only audited owner read; callback must only read the audit source. */
@@ -1838,6 +1839,7 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
 /** A source-mode binding plus a strict descriptor contribution; no monkeypatch. */
 export class MattPocockControlsService extends TypertRemoteService {
   private readonly sessionRepresentation = createHostJsonRepresentation()
+  private readonly observationTokens = new WeakMap<object, string>()
   constructor(ctx: Context, private readonly runtime: RuntimeFacade, private readonly ports: HostPorts,
     private readonly grants: VersionedStorage<PolicyGrants>, private readonly supervision: VersionedStorage<SupervisionConfigSnapshot>,
     private readonly lifecycle: { readonly signal: AbortSignal; track<T>(work: () => Promise<T>): Promise<T>; readonly onPolicyChanged?: () => void; readonly onSupervisionChanged?: (snapshot: SupervisionConfigSnapshot) => void }) { super(ctx, REMOTE_NAMESPACE) }
@@ -1901,6 +1903,30 @@ export class MattPocockControlsService extends TypertRemoteService {
     signal.throwIfAborted()
     return this.sessionRepresentation(snapshot)
   }, suppliedSignal) }
+  readObservedSession(request: unknown, suppliedSignal?: AbortSignal): Promise<ObservedSessionResult> {
+    return this.run(async (caller, signal) => {
+      const { sessionId, token: known } = parseObservedSessionRequest(request)
+      await this.ports.authorizeCaller(caller, sessionId, signal); signal.throwIfAborted()
+      const read = this.runtime.readObservedSession
+      if (read === undefined) {
+        const snapshot = await this.runtime.readSession(caller, sessionId, signal)
+        signal.throwIfAborted()
+        return { status: 'current', sessionId, token: null, snapshot: this.sessionRepresentation(snapshot) }
+      }
+      const snapshot = await read.call(this.runtime, caller, sessionId, signal)
+      signal.throwIfAborted()
+      if (snapshot.sessionId !== sessionId || snapshot.caller.kind !== caller.kind || snapshot.caller.principalId !== caller.principalId
+        || snapshot.caller.sessionId !== caller.sessionId) throw new ControlsError('association-conflict', 'full observation belongs to a different reader')
+      // This representation repeats by identity only for the same strictly validated,
+      // deeply immutable Runtime object. A token is never dereferenced to get a body.
+      const wire = this.sessionRepresentation(snapshot)
+      if (wire === null || typeof wire !== 'object') return { status: 'current', sessionId, token: null, snapshot: wire }
+      let token = this.observationTokens.get(wire)
+      if (token !== undefined && token === known) return { status: 'unchanged', sessionId, token }
+      if (token === undefined) { token = randomUUID().replaceAll('-', ''); this.observationTokens.set(wire, token) }
+      return { status: 'current', sessionId, token, snapshot: wire }
+    }, suppliedSignal)
+  }
   readSummaries(request: unknown, suppliedSignal?: AbortSignal): Promise<SessionSummaryBatch> {
     const parsed=parseSessionSummaryRequest(request)
     return this.run(async (caller,signal)=>{

@@ -16,7 +16,7 @@ import { array, boundedArray, boolean, freeze, id, invalid, record, revision } f
 
 /** Shared by Host and Client; no Host SDK or Node imports enter the browser. */
 export const REMOTE_NAMESPACE = 'mattpocockControls' as const
-export const REMOTE_METHODS = ['readPolicy', 'savePolicy', 'readSupervisionConfig', 'saveSupervisionConfig', 'readSupervision', 'listWorkspaces', 'readSession', 'readSummaries', 'readInputProgress', 'applyInstrument', 'applyTicketWindow', 'resourceAction', 'grantPolicy', 'historyAction', 'worktreeAction'] as const
+export const REMOTE_METHODS = ['readPolicy', 'savePolicy', 'readSupervisionConfig', 'saveSupervisionConfig', 'readSupervision', 'listWorkspaces', 'readSession', 'readSummaries', 'readInputProgress', 'applyInstrument', 'applyTicketWindow', 'resourceAction', 'grantPolicy', 'historyAction', 'worktreeAction', 'readObservedSession'] as const
 export type RemoteMethod = typeof REMOTE_METHODS[number]
 export type HostJson = null | boolean | number | string | HostJson[] | { [key: string]: HostJson }
 export interface HostCaller { readonly kind: 'user' | 'agent'; readonly principalId: string; readonly sessionId: string | null }
@@ -292,6 +292,7 @@ export interface ControlsRemote {
   readSupervision(sessionId: string, signal?: AbortSignal): Promise<HostJson>
   listWorkspaces(): Promise<readonly WorkspaceRow[]>
   readSession(sessionId: string, signal?: AbortSignal): Promise<HostJson>
+  readObservedSession(request: ObservedSessionRequest, signal?: AbortSignal): Promise<ObservedSessionResult>
   readSummaries(request: SessionSummaryRequest, signal?: AbortSignal): Promise<SessionSummaryBatch>
   readInputProgress?(sessionId: string, signal?: AbortSignal): Promise<InputProgress>
   applyInstrument(sessionId: string, command: InstrumentCommand): Promise<HostJson>
@@ -300,6 +301,37 @@ export interface ControlsRemote {
   grantPolicy(sessionId: string, enabled: boolean, expectedRevision: number): Promise<PolicyGrants>
   historyAction(sessionId: string, request: HostJson, signal?: AbortSignal): Promise<HostJson>
   worktreeAction(sessionId: string, request: HostJson): Promise<HostJson>
+}
+
+/** A transfer hint only. Neither the request nor receipt grants access or carries a reader identity. */
+export interface ObservedSessionRequest { readonly sessionId: string; readonly token?: string }
+type ObservedSessionEnvelope<T> =
+  | { readonly status: 'current'; readonly sessionId: string; readonly token: string | null; readonly snapshot: T }
+  | { readonly status: 'unchanged'; readonly sessionId: string; readonly token: string }
+export type ObservedSessionResult = ObservedSessionEnvelope<HostJson>
+function observationToken(value: unknown): string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{32}$/u.test(value)) invalid('invalid full observation token')
+  return value
+}
+export function parseObservedSessionRequest(value: unknown): ObservedSessionRequest {
+  const raw = record(value, 'full observation request', ['sessionId', 'token'])
+  return { sessionId: id(raw.sessionId, 'sessionId'), ...(raw.token === undefined ? {} : { token: observationToken(raw.token) }) }
+}
+export function parseObservedSessionEnvelope(value: unknown): ObservedSessionEnvelope<unknown> {
+  const raw = record(value, 'full observation result')
+  const sessionId = id(raw.sessionId, 'sessionId')
+  if (raw.status === 'unchanged') {
+    record(raw, 'unchanged full observation', ['status', 'sessionId', 'token'])
+    return { status: 'unchanged', sessionId, token: observationToken(raw.token) }
+  }
+  if (raw.status !== 'current') invalid('invalid full observation status')
+  record(raw, 'current full observation', ['status', 'sessionId', 'token', 'snapshot'])
+  if (!Object.hasOwn(raw, 'snapshot')) invalid('missing full observation snapshot')
+  return { status: 'current', sessionId, token: raw.token === null ? null : observationToken(raw.token), snapshot: raw.snapshot }
+}
+function parseObservedSessionResult(value: unknown): ObservedSessionResult {
+  const result = parseObservedSessionEnvelope(value)
+  return result.status === 'current' ? Object.freeze({ ...result, snapshot: parseHostJson(result.snapshot) }) : Object.freeze(result)
 }
 
 /** A complete lossless JSON boundary, not JSON.stringify-based repair. */
@@ -400,7 +432,7 @@ const revisionCodec = strict('Revision', value => revision(value, 'expectedRevis
 function descriptor(method: RemoteMethod, parameters: readonly [string, TypertCodec][], result: TypertCodec): InvocationDescriptor {
   return { id: '@lmgatex/dsh-mattpocock-skills#' + REMOTE_NAMESPACE + '/' + method, service: REMOTE_NAMESPACE, namespace: REMOTE_NAMESPACE, method,
     invocation: { kind: 'direct' }, parameters: parameters.map(([name, codec]) => ({ name, wire: name, source: 'json', codec })), result,
-    ...((method === 'readSession' || method === 'readSummaries' || method === 'readInputProgress' || method === 'readSupervision' || method === 'historyAction') ? { cancellation: { parameter: 'signal' as const } } : {}) }
+    ...((method === 'readSession' || method === 'readObservedSession' || method === 'readSummaries' || method === 'readInputProgress' || method === 'readSupervision' || method === 'historyAction') ? { cancellation: { parameter: 'signal' as const } } : {}) }
 }
 /** The same strict contract is registered on Host and selected by Client $mount. */
 export const REMOTE_CONTRIBUTION: TypertRemoteContribution = Object.freeze({
@@ -419,6 +451,7 @@ export const REMOTE_CONTRIBUTION: TypertRemoteContribution = Object.freeze({
     descriptor('resourceAction', [['sessionId', sessionCodec], ['request', strict('ResourceAction', parseResourceAction)]], jsonCodec),
     descriptor('historyAction', [['sessionId', sessionCodec], ['request', jsonCodec]], jsonCodec),
     descriptor('worktreeAction', [['sessionId', sessionCodec], ['request', jsonCodec]], jsonCodec),
+    descriptor('readObservedSession', [['request', strict('ObservedSessionRequest', parseObservedSessionRequest)]], strict('ObservedSessionResult', parseObservedSessionResult)),
     descriptor('grantPolicy', [['sessionId', sessionCodec], ['enabled', strict('Boolean', value => boolean(value, 'enabled'))], ['expectedRevision', revisionCodec]], strict('PolicyGrants', parsePolicyGrants)),
   ]),
 })

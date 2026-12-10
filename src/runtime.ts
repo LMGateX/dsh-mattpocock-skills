@@ -45,6 +45,25 @@ import { SessionHistory, parseHistoryDocument } from './controls/history.js'
 import type { HistoryDocument, HistoryObservation, HistoryObservationInput, HistoryAction, HistoryQuery } from './controls/history.js'
 
 function canonical(value:unknown):string {return value===null||typeof value!=='object'?JSON.stringify(value):Array.isArray(value)?'['+value.map(canonical).join(',')+']':'{'+Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,entry])=>JSON.stringify(key)+':'+canonical(entry)).join(',')+'}'}
+/** Reconcile only independently rebuilt Runtime values. Shared immutable records
+ * need no traversal; a wide or unfamiliar branch is conservatively a new value. */
+function sameObservedBody(previous: unknown, current: unknown): boolean {
+  let budget = 4096
+  const equal = (a: unknown, b: unknown, depth: number): boolean => {
+    if (--budget < 0 || depth > 128) return false
+    if (Object.is(a, b)) return true
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length > budget) return false
+      const left = array(a, 'previous observation'), right = array(b, 'current observation')
+      return left.every((value, index) => equal(value, right[index], depth + 1))
+    }
+    const left = record(a, 'previous observation'), right = record(b, 'current observation')
+    const keys = Object.keys(left)
+    return keys.length === Object.keys(right).length && keys.every(key => Object.hasOwn(right, key) && equal(left[key], right[key], depth + 1))
+  }
+  try { return equal(previous, current, 0) } catch { return false }
+}
 interface DelegationJournal { readonly revision:number; readonly rows:readonly {readonly operationId:string;readonly parentSessionId:string;readonly fingerprint:string;readonly childId:string;readonly result:HostJson|null}[] }
 function parseDelegationJournal(input:unknown):DelegationJournal {
   const d=record(input,'delegation journal',['revision','rows'])
@@ -227,6 +246,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const sameSources=(a:StorageProof,b:StorageProof):boolean=>a.length===b.length&&a.every((proof,i)=>proof===b[i])
   const projectionCache=new Map<string,LiveProjectionProof & {readonly key:string;readonly value:RuntimeReadSnapshot;readonly current?:CurrentProof}>()
+  const observedProjections=new Map<string,LiveProjectionProof & {readonly key:string;readonly value:RuntimeReadSnapshot}>()
   const verifiedCurrentCuts=new WeakMap<ConsumptionSnapshot,CurrentProof>()
   const preparedCuts=new Map<string,CurrentProof & {readonly failure?:true}>()
   const attachCurrentCut=<T extends ConsumptionSnapshot>(value:T,cut:CurrentProof|undefined):T=>{
@@ -1283,9 +1303,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const currentProjectionKey=(view:SessionControlsView,permission:InstrumentScope,ownerPolicy:OwnerDecisionPolicyPublic):string=>
     sourceVersion([view.instance,view.policy,permission,ownerPolicy])
   const yieldToQueuedWrite=Symbol('automatic projection must release its FIFO permit')
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly?:false):Promise<RuntimeSnapshot>
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly:true,timing?:ConsumptionReadTiming,forceProjection?:boolean):Promise<CurrentRuntimeSnapshot>
-  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,currentOnly=false,timing?:ConsumptionReadTiming,forceProjection=false):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,mode?:'full'|'observed'):Promise<RuntimeSnapshot>
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,mode:'current',timing?:ConsumptionReadTiming,forceProjection?:boolean):Promise<CurrentRuntimeSnapshot>
+  function snapshot(caller:HostCaller,sessionId:string,signal:AbortSignal,mode:'full'|'current'|'observed'='full',timing?:ConsumptionReadTiming,forceProjection=false):Promise<RuntimeReadSnapshot>{return queue.run(async()=>{
+    const currentOnly=mode==='current',observed=mode==='observed'
     timing?.enterQueue()
     // Native count establishment/background reconciliation may change its generation mid-read.
     // Rebuild once under this same FIFO permit; never stamp B onto the discarded A body.
@@ -1334,7 +1355,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const projection=projectionCache.get(projectionBase)
     const prior=projection?.current
     const currentProofMatches=prior!==undefined&&epoch===prior.epoch&&!stateWriting(view.instance.instrumentInstanceId)&&!sources.includes(null)&&sameSources(sources,prior.sources)
-    if(openFailures.size===0&&!forceProjection&&projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)
+    if(!observed&&openFailures.size===0&&!forceProjection&&projection!==undefined&&liveCut.reusable&&!historyFailures.has(view.instance.instrumentInstanceId)&&projection.key===projectionKey&&projection.liveToken===liveCut.token(projection.dependencies)
       &&(currentOnly?currentProofMatches&&(prior.eventDriven||performance.now()-prior.observedAt<reconciliationMs):!project.shouldRefresh(projectionBase,view.instance.instrumentInstanceId))){
       await validateProjection(caller,projection.value,permission,signal,currentOnly)
       if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
@@ -1347,7 +1368,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const runtimeDocument=await load()
     signal.throwIfAborted()
     let records:ConsumptionSnapshot['records']=null,windowView:RuntimeSnapshot['windows']=null,resources:RuntimeSnapshot['resources']=[]
-    try{requireOpened('records');records=currentOnly?await instruments.readCurrent(caller.principalId,sessionId,signal):await instruments.read(caller.principalId,sessionId,{},signal)}catch(error){signal.throwIfAborted();health.push({scope:'records',status:'unknown',reason:String(error)})}
+    try{requireOpened('records');records=currentOnly?await instruments.readCurrent(caller.principalId,sessionId,signal):observed?await instruments.readObserved(caller.principalId,sessionId,signal):await instruments.read(caller.principalId,sessionId,{},signal)}catch(error){signal.throwIfAborted();health.push({scope:'records',status:'unknown',reason:String(error)})}
     try{requireOpened('windows');windowView=await windows.read(caller.principalId,sessionId,signal)}catch(error){signal.throwIfAborted();health.push({scope:'windows',status:'unknown',reason:String(error)})}
     try{requireOpened('resources');if(permission.kind==='coordinator'){const registry=resourceModule(caller,view,signal);resources=await (currentOnly?registry.listForConsumption:registry.resources.list)(caller.principalId,signal)}else health.push({scope:'resources',status:'restricted',reason:'coordinator registry is not assigned-child task data'})}catch(error){signal.throwIfAborted();health.push({scope:'resources',status:'unknown',reason:String(error)})}
     let worktreeBindings:NonNullable<RuntimeSnapshot['worktreeBindings']>=[]
@@ -1464,10 +1485,12 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       resources=resources.map(modelBackendDiagnostic)
       worktreeBindings=worktreeBindings.map(row=>({...row,value:modelBackendDiagnostic(row.value)}))
     }
-    const value=freeze({sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),
-      capabilities:Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null})),health})
-    await validateProjection(caller,value,permission,signal,currentOnly)
+    const draft={sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),
+      capabilities:Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null})),health}
+    const value=observed?draft:freeze(draft)
+    await validateProjection(caller,value,permission,signal,currentOnly||observed)
     const dependencies=[...new Set([
+      ...(observed?[sessionId]:[]),
       ...bindingRows.flatMap(row=>[row.value.parentSessionId,row.value.plannedChildSessionId,...(row.value.actualChildSessionId===null?[]:[row.value.actualChildSessionId])]),
       ...observationRows.map(row=>row.value.creatorSessionId),
       ...runtimeDocument.nativeExecutions.filter(row=>row.instrumentInstanceId===view.instance.instrumentInstanceId).flatMap(row=>[row.sessionId,row.parentSessionId]),
@@ -1475,8 +1498,29 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const liveToken=liveCut.token(dependencies)
     if(currentOnly&&stateWriting(view.instance.instrumentInstanceId))throw yieldToQueuedWrite
     if(liveToken!==captureLiveCut(view.instance.ownerSessionId).token(dependencies)
+      ||observed&&epoch!==project.epoch(view.instance.instrumentInstanceId)
       ||currentOnly&&(sources.includes(null)||epoch!==modelEpoch.epoch(view.instance.instrumentInstanceId)||!sameSources(sources,sourceProof(view.instance,permission)))){if(attempt===0)continue;throw new ControlsError('revision-conflict','projection sources changed during construction')}
     signal.throwIfAborted()
+    if(observed){
+      // Always run the full read above, including current native/physical facts,
+      // source health and the normal FIFO. This memo only interns its result.
+      const prior=observedProjections.get(projectionBase)
+      observedProjections.delete(projectionBase)
+      const reusable=liveCut.reusable&&ownerDecisionPolicy.status!=='unknown'&&!health.some(row=>row.status==='unknown')
+      if(reusable&&prior?.key===projectionKey&&prior.liveToken===liveToken&&sameObservedBody(prior.value,value)){
+        observedProjections.set(projectionBase,prior)
+        return prior.value
+      }
+      // The records producer already guarantees a detached, deeply frozen body.
+      const {records,...other}=value
+      const frozen=Object.freeze({...freeze(other),records})
+      if(reusable){
+        observedProjections.set(projectionBase,{key:projectionKey,liveToken,dependencies,value:frozen})
+        // Keep this independent of the old full/model cache and bound retained graphs.
+        while(observedProjections.size>16)observedProjections.delete(observedProjections.keys().next().value as string)
+      }
+      return frozen
+    }
     const current:CurrentProof|undefined=currentOnly?{key:projectionKey,liveToken,dependencies,epoch,sources,history:undefined,observedAt:performance.now(),
       eventDriven:liveCut.reusable&&sources.every(proof=>typeof proof==='number')&&resources.length===0&&windowView?.S.countKnown===true
         &&ownerDecisionPolicy.status!=='unknown'&&!health.some(row=>['stale','unknown','unavailable','error','failed'].includes(row.status))}:undefined
@@ -1489,7 +1533,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     throw new ControlsError('revision-conflict','live projection sources did not stabilize')
   }).catch(error=>{signal.throwIfAborted();throw error})}
   const activeSnapshot=async(caller:HostCaller,signal:AbortSignal,timing:ConsumptionReadTiming,forceProjection:boolean):Promise<ConsumptionSnapshot>=>{
-    const read=()=>snapshot(caller,caller.sessionId!,signal,true,timing,forceProjection)
+    const read=()=>snapshot(caller,caller.sessionId!,signal,'current',timing,forceProjection)
     const raw=await read().catch(error=>{
       if(error!==yieldToQueuedWrite)throw error
       signal.throwIfAborted();timing.requeue()
@@ -2300,6 +2344,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       return {instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment}),ticketModes}
     })},
     async readSession(caller,sessionId,signal){return snapshot(caller,id(sessionId,'sessionId'),signal)},
+    async readObservedSession(caller,sessionId,signal){return snapshot(caller,id(sessionId,'sessionId'),signal,'observed')},
     async readSummaries(caller,request,signal){return summaries(caller,request,signal)},
     async readInputProgress(caller,sessionId,signal){return inputProgress(caller,id(sessionId,'sessionId'),signal)},
     async withSupervisionOwner(caller,sessionId,signal,read){return queue.read(signal,async()=>{

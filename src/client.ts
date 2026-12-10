@@ -31,8 +31,8 @@ import type { WindowSnapshot } from './controls/windows.js'
 import type { WorktreeBindingCurrent } from './controls/worktree-bindings.js'
 import type { WorktreeObservationView } from './controls/worktree-observations.js'
 import type { NativeExecutionView } from './controls/native-executions.js'
-import { REMOTE_CONTRIBUTION, parseHostJson, parsePolicyGrants, SUMMARY_BATCH_LIMIT, SUMMARY_RESPONSE_LIMIT, parseSessionSummaryBatch, parseSessionSummaryRequest } from './controls/remote-contract.js'
-import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, InputProgress, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch } from './controls/remote-contract.js'
+import { REMOTE_CONTRIBUTION, parseHostJson, parsePolicyGrants, SUMMARY_BATCH_LIMIT, SUMMARY_RESPONSE_LIMIT, parseSessionSummaryBatch, parseSessionSummaryRequest, parseObservedSessionEnvelope } from './controls/remote-contract.js'
+import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, InputProgress, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch, ObservedSessionRequest } from './controls/remote-contract.js'
 
 export const PACKAGE_NAME = '@lmgatex/dsh-mattpocock-skills'
 export const TAB_KIND = 'mattpocock-collaboration'
@@ -93,6 +93,8 @@ function documentHidden(): boolean { return typeof document !== 'undefined' && d
 const FULL_READ_DEADLINE_MS = 10_000
 const FULL_READ_TIMEOUT: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read timed out' })
 const FULL_READ_PENDING: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read transport is still pending' })
+const FULL_CONFIRMATION_EXPIRED: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session confirmation expired' })
+type FullObservationRead = (request: ObservedSessionRequest, signal: AbortSignal) => Promise<RemoteResult<unknown>>
 const MAX_FULL_FLIGHTS = 64
 interface InputReadIdentity { readonly identity: string; readonly scope: 'instance' | 'assignment' | null }
 interface InputReadTarget extends InputReadIdentity { readonly summary: SummaryObserver }
@@ -122,6 +124,9 @@ export class SessionObserver {
   private controller: AbortController | undefined
   private lastPolicy: EffectivePolicy | null = null
   private deadline: number | undefined
+  private confirmation: { readonly token: string | null; readonly until: number } | undefined
+  private expirationTimer: ReturnType<typeof setTimeout> | undefined
+  private observedUnavailable = false
   private inFlight = 0
   private cancelSlotRetry: (() => void) | undefined
   private retryOnSettlement = false
@@ -135,9 +140,13 @@ export class SessionObserver {
   constructor(readonly sessionId: string, private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
     private readonly takeReadSlot: () => (() => void) | undefined = () => () => {},
     private readonly waitForReadSlot?: (retry: () => void) => () => void,
-    private readonly getSummary?: () => Observation<SessionSummary> | undefined) {}
+    private readonly getSummary?: () => Observation<SessionSummary> | undefined, private readonly readObserved?: FullObservationRead) {}
   // Wall time also catches suspension, before the browser has delivered delayed timer callbacks.
-  getSnapshot = (): Observation<ClientSessionSnapshot> => this.deadline !== undefined && Date.now() >= this.deadline ? FULL_READ_TIMEOUT : this.state
+  getSnapshot = (): Observation<ClientSessionSnapshot> => {
+    const now = Date.now()
+    if (this.deadline !== undefined && now >= this.deadline) return FULL_READ_TIMEOUT
+    return this.confirmation !== undefined && now >= this.confirmation.until ? FULL_CONFIRMATION_EXPIRED : this.state
+  }
   pendingInput = (): InputReadIdentity | undefined => this.deadline === undefined || Date.now() < this.deadline ? this.inputGoal : undefined
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   retain = (): (() => void) => {
@@ -148,7 +157,7 @@ export class SessionObserver {
       if (released || this.closed) return
       released = true
       if (--this.holds !== 0) return
-      this.cancelRead(); this.clearTimer(); this.inputGoal = this.requestTarget = undefined; this.state = SESSION_UNKNOWN
+      this.cancelRead(); this.clearTimer(); this.clearConfirmation(); this.inputGoal = this.requestTarget = undefined; this.state = SESSION_UNKNOWN
     }
   }
   /** Joined by authorized input seats; all lazy handles for this Session share the target. */
@@ -205,12 +214,13 @@ export class SessionObserver {
   }
   catchUpVisible = (): void => {
     if (this.holds > 0 && this.hiddenPollDue !== undefined && Date.now() >= this.hiddenPollDue
-      && this.controller === undefined && this.cancelSlotRetry === undefined && !this.retryOnSettlement) void this.refresh()
+      && this.controller === undefined && this.cancelSlotRetry === undefined && !this.retryOnSettlement) void this.refresh(false, true)
   }
-  refresh = async (invalidate = false): Promise<void> => {
+  refresh = async (invalidate = false, renewOnly = false): Promise<void> => {
     if (this.closed || this.holds === 0) return
     if (invalidate) this.publish(SESSION_UNKNOWN)
     else if (this.deadline !== undefined && Date.now() >= this.deadline) this.publish(FULL_READ_TIMEOUT)
+    else if (this.confirmation !== undefined && Date.now() >= this.confirmation.until) this.publish(FULL_CONFIRMATION_EXPIRED)
     this.clearTimer(); this.cancelRead()
     const generation = this.generation
     if (this.inputGoal !== undefined && !this.currentGoal(this.inputGoal)) this.inputGoal = undefined
@@ -219,7 +229,7 @@ export class SessionObserver {
     const localSlot = this.inFlight < 2
     const releaseSlot = localSlot ? this.takeReadSlot() : undefined
     if (releaseSlot === undefined) {
-      if (localSlot) this.cancelSlotRetry = this.waitForReadSlot?.(() => { void this.refresh() })
+      if (localSlot) this.cancelSlotRetry = this.waitForReadSlot?.(() => { void this.refresh(invalidate, renewOnly) })
       this.retryOnSettlement = !localSlot && this.inputGoal !== undefined
       if (this.inputGoal === undefined) this.publish(FULL_READ_PENDING); else this.notify()
       if (this.cancelSlotRetry === undefined && !this.retryOnSettlement) this.arm()
@@ -234,15 +244,43 @@ export class SessionObserver {
     this.deadline = deadline
     const timer = setTimeout(() => request.abort(timeout), FULL_READ_DEADLINE_MS)
     const current = () => generation === this.generation && !this.closed && this.holds > 0
+    const observe = this.observedUnavailable ? undefined : this.readObserved
+    const baseline = this.state.status === 'ready' && (this.requestTarget === undefined || sameInputTarget(fullInputTarget(this.state.value), this.requestTarget))
+      ? this.confirmation : undefined
+    const known = baseline?.token ?? undefined
+    let conditional = observe !== undefined, retryWithoutBaseline = false
     try {
-      let flight: Promise<RemoteResult<unknown>>
-      try { flight = Promise.resolve(this.read(this.sessionId, request.signal)) } catch (error) { complete(); throw error }
+      const flight = (async () => {
+        if (observe !== undefined) {
+          const result = await observe({ sessionId: this.sessionId, ...(known === undefined ? {} : { token: known }) }, request.signal)
+          if (result.ok || !['gateway/invocation-unavailable', 'gateway/method-unavailable'].includes(result.error.code)) return result
+          // Only an unavailable endpoint (not denial, malformed data or carrier
+          // failure) means old Remote. Never dispatch after cancellation/deadline.
+          request.signal.throwIfAborted()
+          if (!current() || Date.now() >= deadline) throw timeout
+          conditional = false; this.observedUnavailable = true
+        }
+        return this.read(this.sessionId, request.signal)
+      })()
       void flight.then(complete, complete)
       if (this.inputGoal !== undefined) this.notify()
       const result = await waitForAbort(request.signal, () => flight)
       if (!current()) return
       if (Date.now() >= deadline) throw timeout
-      const value = decodeSession(remoteValue(result), this.sessionId)
+      let value: ClientSessionSnapshot, token: string | null = null, unchanged = false
+      if (conditional) {
+        const receipt = parseObservedSessionEnvelope(remoteValue(result))
+        if (receipt.sessionId !== this.sessionId) throw new Error('Full observation belongs to a different Session')
+        token = receipt.token
+        if (receipt.status === 'unchanged') {
+          if (known === undefined || receipt.token !== known || baseline === undefined) throw new Error('Full observation has no matching baseline')
+          if (Date.now() >= baseline.until) {
+            this.publish(FULL_CONFIRMATION_EXPIRED); retryWithoutBaseline = true; return
+          }
+          if (this.confirmation !== baseline || this.state.status !== 'ready') throw new Error('Full observation has no current baseline')
+          value = this.state.value; unchanged = true
+        } else value = decodeSession(receipt.snapshot, this.sessionId)
+      } else value = decodeSession(remoteValue(result), this.sessionId)
       if (Date.now() >= deadline) throw timeout
       this.deadline = undefined
       if (this.inputGoal !== undefined && (!this.currentGoal(this.inputGoal) || !sameInputTarget(fullInputTarget(value), this.inputGoal))) {
@@ -250,7 +288,8 @@ export class SessionObserver {
         return
       }
       this.lastPolicy = value.policy
-      this.publish({ status: 'ready', value, error: null })
+      if (conditional) this.confirm(token); else this.clearConfirmation()
+      if (!unchanged || !renewOnly) this.publish({ status: 'ready', value, error: null })
     } catch (error) {
       if (!current()) return
       this.deadline = undefined
@@ -258,7 +297,10 @@ export class SessionObserver {
         : error === timeout || Date.now() >= deadline ? FULL_READ_TIMEOUT : { status: 'unknown', value: null, error: errorText(error) })
     } finally {
       clearTimeout(timer)
-      if (current()) {
+      if (current() && retryWithoutBaseline) {
+        this.controller = undefined; this.deadline = undefined
+        void this.refresh()
+      } else if (current()) {
         const finishedInput = this.inputGoal !== undefined
         this.inputGoal = this.requestTarget = undefined; this.controller = undefined; this.arm()
         if (finishedInput) this.notify()
@@ -266,7 +308,7 @@ export class SessionObserver {
     }
   }
   dispose(): void {
-    this.closed = true; this.cancelRead(); this.holds = 0; this.clearTimer()
+    this.closed = true; this.cancelRead(); this.holds = 0; this.clearTimer(); this.clearConfirmation()
     for (const unsubscribe of this.inputWitnesses.values()) unsubscribe()
     this.inputWitnesses.clear(); this.state = { status: 'unknown', value: null, error: 'Observer disposed' }; this.listeners.clear()
   }
@@ -274,16 +316,33 @@ export class SessionObserver {
     this.generation++; this.controller?.abort(); this.controller = undefined; this.deadline = undefined
     this.cancelSlotRetry?.(); this.cancelSlotRetry = undefined; this.retryOnSettlement = false
   }
+  private clearConfirmation(): void {
+    if (this.expirationTimer !== undefined) clearTimeout(this.expirationTimer)
+    this.expirationTimer = undefined; this.confirmation = undefined
+  }
+  private pollDelay(): number { return documentHidden() ? Math.max(this.intervalMs * 4, 30_000) : this.intervalMs }
+  private confirm(token: string | null): void {
+    this.clearConfirmation()
+    const confirmation = { token, until: Date.now() + Math.max(0, this.pollDelay()) + FULL_READ_DEADLINE_MS }
+    this.confirmation = confirmation
+    const expire = (): void => {
+      if (this.confirmation !== confirmation) return
+      const remaining = confirmation.until - Date.now()
+      if (remaining > 0) { this.expirationTimer = setTimeout(expire, remaining); return }
+      this.publish(FULL_CONFIRMATION_EXPIRED)
+    }
+    this.expirationTimer = setTimeout(expire, confirmation.until - Date.now())
+  }
   private arm(): void {
     if (this.closed || this.holds === 0 || this.intervalMs <= 0) return
     // Tab visibility is a polling hint, never a claim about viewport visibility.
-    const delay = documentHidden() ? Math.max(this.intervalMs * 4, 30_000) : this.intervalMs
+    const delay = this.pollDelay()
     this.hiddenPollDue = delay > this.intervalMs ? Date.now() + this.intervalMs : undefined
-    this.timer = setTimeout(() => { void this.refresh() }, delay)
+    this.timer = setTimeout(() => { void this.refresh(false, true) }, delay)
   }
   private clearTimer(): void { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined; this.hiddenPollDue = undefined }
   private notify(): void { for (const listener of this.listeners) listener() }
-  private publish(state: Observation<ClientSessionSnapshot>): void { this.state = state; this.notify() }
+  private publish(state: Observation<ClientSessionSnapshot>): void { if (state.status !== 'ready') this.clearConfirmation(); this.state = state; this.notify() }
 }
 
 export type SessionObservation = Pick<SessionObserver, 'sessionId' | 'getSnapshot' | 'getDisplay' | 'subscribe' | 'retain' | 'refresh'>
@@ -323,7 +382,7 @@ export class SessionObserverCache {
   }
   constructor(private readonly read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, private readonly intervalMs = 5000,
     private readonly idleTtlMs = 60_000, private readonly maxIdle = 64,
-    private readonly getSummary?: (sessionId: string) => Observation<SessionSummary>) { this.visibilityDocument?.addEventListener('visibilitychange', this.onVisibility) }
+    private readonly getSummary?: (sessionId: string) => Observation<SessionSummary>, private readonly readObserved?: FullObservationRead) { this.visibilityDocument?.addEventListener('visibilitychange', this.onVisibility) }
   get size(): number { return this.entries.size }
   observe(sessionId: string): SessionObservation {
     nonempty(sessionId)
@@ -332,7 +391,7 @@ export class SessionObserverCache {
       this.prune()
       let entry = this.entries.get(sessionId)
       if (entry === undefined) {
-        const observer = new SessionObserver(sessionId, this.read, this.intervalMs, this.takeReadSlot, this.waitForReadSlot, () => this.getSummary?.(sessionId))
+        const observer = new SessionObserver(sessionId, this.read, this.intervalMs, this.takeReadSlot, this.waitForReadSlot, () => this.getSummary?.(sessionId), this.readObserved)
         entry = { observer, active: 0, idleSince: Date.now() }; this.entries.set(sessionId, entry)
       }
       entry.active++
@@ -2807,7 +2866,8 @@ export async function apply(ctx: Context): Promise<void> {
   await ctx.inject(['remote.mattpocockControls'], (ctx) => {
     const remote = (ctx.remote as typeof ctx.remote & { readonly mattpocockControls: ControlsRemote }).mattpocockControls
     const summaries = new SummaryScheduler((request, signal) => remote.readSummaries(request, signal))
-    const observers = new SessionObserverCache((id, signal) => remote.readSession(id, signal), undefined, undefined, undefined, id => summaries.snapshot(id))
+    const observers = new SessionObserverCache((id, signal) => remote.readSession(id, signal), undefined, undefined, undefined, id => summaries.snapshot(id),
+      typeof remote.readObservedSession === 'function' ? (request, signal) => remote.readObservedSession(request, signal) : undefined)
     const notificationReading = createNotificationReading()
     const observe = (sessionId: string): SessionObservation => observers.observe(sessionId)
     const navigation = createSubagentNavigationSource(observe)

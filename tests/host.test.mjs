@@ -171,7 +171,7 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
     async created() {}, async observe(event) { events.push(event) }, async preStep() { return [owned] },
     async postExecute() {}, context() { return '' }, async dispose() { events.push({ kind: 'runtime-dispose' }) }, ...runtimeExtras,
   }
-  const mounted = await api.mountHost(ctx, { createRuntime: async ports => { await factorySetup?.(ports, runtime, ctx, f.owner); return runtime } })
+  const mounted = await api.mountHost(ctx, { createRuntime: async ports => (await factorySetup?.(ports, runtime, ctx, f.owner)) ?? runtime })
   const gateway = new sdk.TypertGatewayService(ctx, {})
   t.after(async () => {
     try { await mounted.dispose(); await domainFacility.closeAll() } finally { await ctx.fiber.dispose() }
@@ -440,6 +440,88 @@ test('actual Client Remote accepts final readSession AbortSignal and never sends
   const cancelled = await pending
   assert.equal(cancelled.ok, false); assert.equal(cancelled.error.code, 'gateway/cancelled')
   assert.deepEqual(Object.keys(wire.at(-1).args), ['sessionId'])
+})
+
+test('actual Client Remote cancels conditional session reads without serializing authority fields', options, async t => {
+  const f = await assembly(t)
+  const contract = await import('../src/controls/remote-contract.ts')
+  const clientGateway = await load('@deepseek-ai/dsh-api-gateway/client')
+  const client = new sdk.Context(); new sdk.TypertRegistry(client)
+  const wire = []
+  client.provide('connection', { isLoopback: true, generation: { getSnapshot: () => undefined, subscribe: () => () => {} }, registerGenerationSource: () => () => {}, start: () => ({ stop() {} }),
+    rpc: { open() { throw new Error('no streams') }, async call(_channel, endpoint, payload, control) {
+      wire.push(payload.args)
+      const [namespace, method] = endpoint.split('/')
+      return { ok: true, value: await f.gateway.invoke({ namespace, method, args: payload.args, peer: f.ctx.connection.operator, signal: control }) }
+    } } })
+  clientGateway.apply(client)
+  const remove = await client.remote.$mount(contract.REMOTE_CONTRIBUTION); t.after(remove)
+  const remote = client.remote.mattpocockControls, entered = Promise.withResolvers(), settled = Promise.withResolvers()
+  f.runtime.readObservedSession = async (caller, sid, control) => {
+    assert.equal(caller.principalId, f.mounted.ports.operatorPrincipal)
+    assert.equal(sid, 'owner'); entered.resolve(control)
+    try { await new Promise((_, reject) => control.addEventListener('abort', () => reject(control.reason), { once: true })) }
+    finally { settled.resolve() }
+  }
+  assert.equal((await remote.readObservedSession({ sessionId: 'owner', principalId: 'forged' })).ok, false)
+  const controller = new AbortController(), request = { sessionId: 'owner', token: 'c'.repeat(32) }
+  const read = remote.readObservedSession(request, controller.signal)
+  const control = await entered.promise; controller.abort()
+  const cancelled = await read; await settled.promise
+  assert.equal(cancelled.ok, false); assert.equal(cancelled.error.code, 'gateway/cancelled'); assert(control.aborted)
+  assert.deepEqual(Object.keys(wire.at(-1)), ['request']); assert.deepEqual(wire.at(-1).request, request)
+})
+
+test('mounted full observation at browser cadence transfers 3000 versions once, but rechecks access and source health every time', options, async t => {
+  const { createRuntime } = await import('../src/runtime.ts')
+  const instance = { instrumentInstanceId: 'I', ownerSessionId: 'owner', controlWorkspaceId: 'W' }
+  const author = { kind: 'agent', principalId: 'agent:owner', sessionId: 'owner' }
+  const events = [{ revision: 1, recordedAt: 1, author, command: { action: 'put-workflow', operationId: 'flow', workflowId: 'flow', expectedRevision: 0, value: { title: 'Observed flow', axes: [] } } }]
+  for (let i = 1; i <= 3000; i++) events.push({ revision: i + 1, recordedAt: i + 1, author, command: { action: 'put-decision', operationId: 'decision-' + i, workflowId: 'flow', decisionId: 'one', expectedRevision: i, value: { question: 'Question ' + i, context: 'historical context '.repeat(16), status: 'task-defined', pending: true, addressee: { kind: 'user', principalId: 'user:operator' } } } })
+  const units = new Map([
+    ['mattpocock_controls', new Map([['state', { schemaVersion: 1, revision: 0, policy: collaborationPolicy, instances: [instance], associations: [{ sessionId: 'owner', instrumentInstanceId: 'I', parentSessionId: null }] }]])],
+    ['mattpocock_instruments', new Map([['I', { schemaVersion: 1, ...instance, revision: events.length, events }]])],
+  ])
+  let elapsed = 0, reads = 0, brokenRecords = false, queueRuntime
+  t.mock.method(performance, 'now', () => elapsed)
+  const f = await assembly(t, {}, async (ports, _fixture, ctx, owner) => {
+    owner.session = await mountTestSession(ctx, new sdk.SessionStore(ctx), 'owner', { cwd: '/fixture' })
+    ctx.provide('subagents', { listDescendants: async () => [] })
+    const read = ports.instrumentStorage.read.bind(ports.instrumentStorage)
+    ports.instrumentStorage.read = id => { reads++; if (brokenRecords) throw new Error('records source unavailable'); return read(id) }
+    return queueRuntime = await createRuntime(ports)
+  }, units)
+  const observe = (token, peer) => f.invoke('readObservedSession', { request: { sessionId: 'owner', ...(token === undefined ? {} : { token }) } }, peer)
+  const first = await observe()
+  assert.equal(first.status, 'current')
+  assert(first.snapshot.records, JSON.stringify(first.snapshot.health))
+  assert.equal(first.snapshot.records.decisions[0].history.length, 3000)
+  assert.deepEqual(first.snapshot, await f.invoke('readSession', { sessionId: 'owner' }), 'legacy read remains complete and unwrapped')
+  const before = reads
+  elapsed = 5000
+  const unchanged = await observe(first.token)
+  assert.deepEqual(unchanged, { status: 'unchanged', sessionId: 'owner', token: first.token })
+  assert.equal(Buffer.byteLength(JSON.stringify(unchanged)) < 130, true)
+  assert(Buffer.byteLength(JSON.stringify(first)) > 1_000_000)
+  assert(reads > before, 'unchanged still checks the actual records source')
+  await assert.rejects(observe(first.token, {}))
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers()
+  const blocker = queueRuntime.serializePolicyPermission(async () => { entered.resolve(); await gate.promise })
+  await entered.promise
+  const grant = f.invoke('grantPolicy', { sessionId: 'owner', enabled: true, expectedRevision: 0 })
+  await new Promise(resolve => setImmediate(resolve))
+  const afterGrant = observe(first.token)
+  gate.resolve(); await blocker; await grant
+  const changed = await afterGrant
+  assert.equal(changed.status, 'current')
+  assert.equal(changed.snapshot.policyGrants.revision, 1, 'old hint never overtakes the FIFO grant change')
+  assert.notEqual(changed.token, first.token)
+  brokenRecords = true; elapsed = 10_000
+  const degraded = await observe(changed.token)
+  assert.equal(degraded.status, 'current')
+  assert.equal(degraded.snapshot.records, null, 'a previous baseline cannot hide a current source failure')
+  await f.invoke('savePolicy', { intent: { extensionEnabled: false, defaults: {}, workspaceOverrides: {} }, expectedRevision: 0 })
+  await assert.rejects(observe(changed.token))
 })
 
 test('actual summary Remote uses a bounded codec and a signal channel, not JSON authority or cancellation', options, async t => {

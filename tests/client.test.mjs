@@ -201,6 +201,75 @@ test('full observer bounds unsettled physical flights across the same session ca
   endA()
 })
 
+test('built full observer renews only an unexpired baseline and reloads once after a late unchanged', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let wall = 0
+  t.mock.method(Date, 'now', () => wall)
+  const calls = [], token = 'a'.repeat(32)
+  const row = new client.SessionObserver('A', () => assert.fail('legacy read must not be used'), 5000, undefined, undefined, undefined, (request, signal) => {
+    const task = Promise.withResolvers(); calls.push({ request, signal, task }); return task.promise
+  })
+  const release = row.retain(); t.after(() => { release(); row.dispose() })
+  const current = text => ok({ status: 'current', sessionId: 'A', token, snapshot: snapshot('A', { resources: [text] }) })
+  const unchanged = ok({ status: 'unchanged', sessionId: 'A', token })
+  assert.deepEqual(calls[0].request, { sessionId: 'A' })
+  calls[0].task.resolve(current('old')); await settle()
+  const original = row.getSnapshot()
+  wall = 5000; t.mock.timers.tick(5000)
+  assert.deepEqual(calls[1].request, { sessionId: 'A', token })
+  wall = 14_900; calls[1].task.resolve(unchanged); await settle()
+  assert.equal(row.getSnapshot(), original, 'fresh unchanged keeps the exact body and continuation')
+  wall = 22_900; const late = row.refresh()
+  assert.deepEqual(calls[2].request, { sessionId: 'A', token })
+  wall = 29_900 // old confirmation expires before current request's 32.9s deadline
+  assert.equal(row.getSnapshot().status, 'unknown', 'remaining authority is not the new request budget')
+  calls[2].task.resolve(unchanged); await late; await settle()
+  assert.equal(row.getSnapshot().status, 'unknown', 'late unchanged cannot reconstruct old data')
+  assert.deepEqual(calls[3].request, { sessionId: 'A' }, 'immediate recovery carries no old token')
+  calls[3].task.resolve(current('recovered')); await settle()
+  assert.deepEqual(row.getSnapshot().value.resources, ['recovered'])
+  const previous = row.getSnapshot(), explicit = row.refresh()
+  calls[4].task.resolve(unchanged); await explicit
+  assert.notEqual(row.getSnapshot(), previous, 'an explicit revalidation publishes a new observation')
+  assert.equal(row.getSnapshot().value, previous.value, 'no additional body or decode')
+})
+
+test('built conditional observers keep physical slots and cannot resume a last-release baseline', async t => {
+  const token = 'b'.repeat(32), calls = []
+  const cache = new client.SessionObserverCache(() => assert.fail('legacy read must not be used'), 0, 0, 0, undefined, (request, control) => {
+    const task = Promise.withResolvers(); calls.push({ request, control, task }); return task.promise
+  })
+  t.after(() => cache.dispose())
+  const row = cache.observe('A'), initial = row.retain()
+  calls[0].task.resolve(ok({ status: 'current', sessionId: 'A', token, snapshot: snapshot('A') })); await settle()
+  const stale = row.refresh(); assert.equal(calls[1].request.token, token)
+  initial(); assert(calls[1].control.aborted)
+  const second = row.retain(); assert.deepEqual(calls[2].request, { sessionId: 'A' })
+  second(); assert(calls[2].control.aborted)
+  const third = row.retain(); t.after(third)
+  assert.equal(calls.length, 3, 'both aborted calls still occupy physical slots')
+  calls[1].task.resolve(ok({ status: 'unchanged', sessionId: 'A', token })); await stale; await settle()
+  assert.equal(row.getSnapshot().value, null)
+  const current = row.refresh(); assert.deepEqual(calls[3].request, { sessionId: 'A' })
+  calls[3].task.resolve(ok({ status: 'unchanged', sessionId: 'A', token })); await current
+  assert.match(row.getSnapshot().error, /no matching baseline/)
+  assert.equal(calls.length, 4, 'an incompatible response without a baseline is not retried')
+  calls[2].task.resolve(ok({ status: 'current', sessionId: 'A', token, snapshot: snapshot('A') })); await settle()
+  assert.equal(row.getSnapshot().value, null)
+})
+
+test('built full observers fall back only for an unavailable legacy Remote endpoint', async t => {
+  let observed = 0, legacy = 0
+  const row = new client.SessionObserver('A', async id => { legacy++; return ok(snapshot(id)) }, 0, undefined, undefined, undefined, async () => {
+    observed++
+    return { ok: false, error: Object.assign(new Error('Remote error'), { code: observed === 1 ? 'access-denied' : 'gateway/invocation-unavailable' }) }
+  })
+  const release = row.retain(); t.after(() => { release(); row.dispose() })
+  await settle(); assert.equal(row.getSnapshot().status, 'unknown'); assert.equal(legacy, 0)
+  await row.refresh(); assert.equal(row.getSnapshot().status, 'ready'); assert.equal(legacy, 1)
+  await row.refresh(); assert.equal(row.getSnapshot().status, 'ready'); assert.equal(legacy, 2); assert.equal(observed, 2)
+})
+
 test('header unknown does not counterfeit a pending count and details opens only on click', async () => {
   const unknown = new client.SessionObserver('A', async () => ok(snapshot('A')), 0)
   const rendered = client.ObservedHeaderEntry({ sessionId: 'A', observer: unknown, openDetails: () => { throw new Error('automatic open') } })
