@@ -958,7 +958,8 @@ function workflowSummaryLine(workflowId: string, axis: InputSummaryAxis): ReactE
 export function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null {
   const { observer: summary, key: summaryKey } = useStableObservation(props.summary)
   const { observer, key: fullKey } = useStableObservation(props.observe())
-  return h(InputReadingSeat, { ...props, summary, observer, key: JSON.stringify([props.sessionId, summaryKey, fullKey]) })
+  const observation = useSummaryObservation(summary, 'foreground')
+  return h(InputReadingSeat, { ...props, summary, observer, observation, key: JSON.stringify([props.sessionId, summaryKey, fullKey]) })
 }
 type InputDisclosure = 'T' | 'S' | 'pending' | 'awaiting'
 interface InputReadingPosition {
@@ -982,14 +983,14 @@ function isTemporaryInputSummaryLoss(observation: Observation<SessionSummary>): 
   return observation === SUMMARY_EXPIRED || observation === SUMMARY_TIMEOUT
     || observation.status === 'unknown' && observation.error === 'summary-policy-unavailable'
 }
-function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation }): ReactElement | null {
-  const { summary, observer, sessionId } = props
-  const observation = useSummaryObservation(summary, 'foreground')
+function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation; readonly observation: Observation<SessionSummary> }): ReactElement | null {
+  const { summary, observer, sessionId, observation } = props
   const [reading, setReading] = useState<InputReadingPosition | null>(null)
   const [opening, setOpening] = useState<InputOpening | null>(null)
   const clearOpening = useCallback(() => setOpening(null), [])
   const [recheck, setRecheck] = useState(0)
   const eligible = summary.sessionId === sessionId && observer.sessionId === sessionId && permitsSummaryDisplay(observation, sessionId, 'inputSummary')
+  const wasAuthorized = useRef(eligible)
   const progressProof = eligible ? summary.getCurrentVersion() ?? null : null
   const compact = props.readProgress !== undefined && reading === null && opening === null
   const progress = useInputProgress(props.readProgress, sessionId, progressProof, compact)
@@ -998,10 +999,12 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
   useLayoutEffect(() => summary.subscribe(() => {
     const evidence = summary.getSnapshot()
     if (!permitsSummaryDisplay(evidence, sessionId, 'inputSummary')) {
-      setRecheck(epoch => epoch + 1)
+      if (wasAuthorized.current) setRecheck(epoch => epoch + 1)
+      wasAuthorized.current = false
       clearOpening()
       setReading(position => isTemporaryInputSummaryLoss(evidence) && position?.cut != null ? position : null)
     } else {
+      wasAuthorized.current = true
       const reader = summaryReadingIdentity(evidence.value)
       setOpening(request => request?.reader === reader ? request : null)
       setReading(position => position?.reader === reader ? position : null)
