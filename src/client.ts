@@ -94,6 +94,19 @@ const FULL_READ_DEADLINE_MS = 10_000
 const FULL_READ_TIMEOUT: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read timed out' })
 const FULL_READ_PENDING: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session read transport is still pending' })
 const FULL_CONFIRMATION_EXPIRED: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session confirmation expired' })
+const FULL_READ_INVALIDATED: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: null })
+const FULL_READ_TEMPORARY: Observation<ClientSessionSnapshot> = Object.freeze({ status: 'unknown', value: null, error: 'Session transport is temporarily unavailable' })
+function isTemporaryFullRead(observation: Observation<ClientSessionSnapshot>): boolean {
+  return observation === FULL_READ_TEMPORARY || observation === FULL_READ_TIMEOUT || observation === FULL_READ_PENDING || observation === FULL_CONFIRMATION_EXPIRED
+}
+function isTemporaryFullTransport(error: unknown, observed: boolean): boolean {
+  // DSH Web folds carrier failures and unrelated failures into gateway/internal.
+  // Match only its known per-endpoint HTTP unavailability, never raw errors,
+  // HTTP authentication failures, protocol faults, or Host error text.
+  const endpoint = 'mattpocockControls/' + (observed ? 'readObservedSession' : 'readSession')
+  return error !== null && typeof error === 'object' && 'code' in error && error.code === 'gateway/internal' && 'message' in error
+    && [502, 503, 504].some(status => error.message === `client api: ${endpoint} failed: transport failure for /api/${endpoint}: HTTP ${status}`)
+}
 type FullObservationRead = (request: ObservedSessionRequest, signal: AbortSignal) => Promise<RemoteResult<unknown>>
 const MAX_FULL_FLIGHTS = 64
 interface InputReadIdentity { readonly identity: string; readonly scope: 'instance' | 'assignment' | null }
@@ -218,7 +231,7 @@ export class SessionObserver {
   }
   refresh = async (invalidate = false, renewOnly = false): Promise<void> => {
     if (this.closed || this.holds === 0) return
-    if (invalidate) this.publish(SESSION_UNKNOWN)
+    if (invalidate) this.publish(FULL_READ_INVALIDATED)
     else if (this.deadline !== undefined && Date.now() >= this.deadline) this.publish(FULL_READ_TIMEOUT)
     else if (this.confirmation !== undefined && Date.now() >= this.confirmation.until) this.publish(FULL_CONFIRMATION_EXPIRED)
     this.clearTimer(); this.cancelRead()
@@ -294,7 +307,8 @@ export class SessionObserver {
       if (!current()) return
       this.deadline = undefined
       this.publish(this.inputGoal !== undefined && !this.currentGoal(this.inputGoal) ? FULL_INPUT_UNVERIFIED
-        : error === timeout || Date.now() >= deadline ? FULL_READ_TIMEOUT : { status: 'unknown', value: null, error: errorText(error) })
+        : error === timeout || request.signal.reason === timeout ? FULL_READ_TIMEOUT
+          : isTemporaryFullTransport(error, conditional) ? FULL_READ_TEMPORARY : { status: 'unknown', value: null, error: errorText(error) })
     } finally {
       clearTimeout(timer)
       if (current() && retryWithoutBaseline) {
@@ -1468,7 +1482,7 @@ function inputRunningDetails(view: ClientSessionSnapshot, props: PropsRuntime<'c
       Object.entries(windows.S.depth.levels).map(([level, count]) => h('p', { key: level }, '距离 ' + level + '：' + countText(count)))))
 }
 /** Exact scope comes only from a freshly authorized full result, not countingScope. */
-function inputResumeCut(view: ClientSessionSnapshot): string | null {
+function inputResumeCut(view: ClientSessionSnapshot, category: InputDisclosure): string | null {
   const scope = inputRecords(view)?.scope
   if (view.policy.workspaceVerified !== true || scope == null || scope.kind !== 'coordinator'
     && (scope.kind !== 'assigned' || !Array.isArray(scope.ticketIds))) return null
@@ -1476,7 +1490,8 @@ function inputResumeCut(view: ClientSessionSnapshot): string | null {
   if (windows !== null && (windowScope == null || windowScope.kind !== 'coordinator'
     && (windowScope.kind !== 'assigned' || !Array.isArray(windowScope.ticketIds)))) return null
   return JSON.stringify([decisionReadingIdentity(view), windowScope?.kind === 'assigned'
-    ? [windowScope.kind, windowScope.workflowId, [...windowScope.ticketIds].sort()] : windowScope?.kind ?? null])
+    ? [windowScope.kind, windowScope.workflowId, [...windowScope.ticketIds].sort()] : windowScope?.kind ?? null,
+  category === 'S' && inputReadFailure(view, 'native-executions') !== null])
 }
 export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver; readonly assignedProof?: string | undefined; readonly inputPending?: boolean; readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined; readonly readingControl?: InputReadingControl }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observer)
@@ -1533,8 +1548,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
   const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : decisionReadingIdentity(view), view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
-    view !== null && inputWindows(view) !== null, view !== null && inputReadFailure(view, 'native-executions') !== null])
-  const cut = view === null ? null : inputResumeCut(view)
+    view !== null && inputWindows(view) !== null])
   const [localReading, setLocalReading] = useState<InputReadingPosition | null>(null)
   const { reading, setReading } = props.readingControl ?? { reading: localReading, setReading: setLocalReading }
   const [regionPrefix] = useState(() => props.readingControl?.regionId ?? 'mattpocock-input-details-' + ++nextInputDisclosureId)
@@ -1542,15 +1556,17 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const pending = records?.summary.pendingUserDecisionCount
   const policy = view?.ownerDecisionPolicy
   const policyActive = policy?.status === 'active'
-  const selection = reading !== null && shown && reading.identity === identity && reading.cut === cut ? reading : null
+  const selection = reading !== null && shown && view !== null && reading.identity === identity && reading.cut === inputResumeCut(view, reading.category) ? reading : null
   const selected = selection?.category ?? null
-  const fullReadFailed = observation.status === 'unknown' && observation.error !== null
-    && observation !== FULL_READ_TIMEOUT && observation !== FULL_READ_PENDING
+  const temporary = isTemporaryFullRead(observation)
+  const fullReadFailed = observation === FULL_READ_INVALIDATED || observation.status === 'unknown' && observation.error !== null && !temporary
+  const mayResume = reading?.cut != null && currentSummaryPermits('inputSummary', reading.reader)
   const select = (category: InputDisclosure): void => {
-    if (view !== null && currentInput(view)) setReading({ identity, cut, reader: summaryReadingIdentity(view), category, expandedKeys: [], scrollTop: 0,
+    if (view !== null && currentInput(view)) setReading({ identity, cut: inputResumeCut(view, category), reader: summaryReadingIdentity(view), category, expandedKeys: [], scrollTop: 0,
       decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
   }
   const { opening, clearOpening } = props.readingControl ?? {}
+  const recoveringOpening = temporary && opening != null && currentSummaryPermits('inputSummary', opening.reader)
   useLayoutEffect(() => {
     if (opening == null || superseded) return
     if (observation.status === 'ready' || fullReadFailed) {
@@ -1560,7 +1576,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   })
   useLayoutEffect(() => {
     if (reading === null || superseded) return
-    if (observation.status === 'ready' && selection === null || fullReadFailed) {
+    if (observation.status === 'ready' && selection === null || fullReadFailed || temporary && !mayResume) {
       setReading(previous => previous === reading ? null : previous)
     } else if (selection !== null && records !== null && Array.isArray(records.decisions)) {
       const available = new Set(records.decisions.map(decisionRecordKey))
@@ -1568,7 +1584,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
       if (keys.length !== selection.decisionKeys.length) setReading(previous => previous === selection
         ? { ...selection, decisionKeys: keys, expandedKeys: selection.expandedKeys.filter(key => available.has(key)) } : previous)
     }
-  }, [reading, superseded, observation, selection, fullReadFailed, records, setReading])
+  }, [reading, superseded, observation, selection, fullReadFailed, temporary, mayResume, records, setReading])
   const root = useRef<HTMLElement | null>(null)
   const region = useRef<HTMLElement | null>(null)
   const focusOnOpening = useRef(false)
@@ -1612,9 +1628,9 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     }
     setReading(null)
   }
-  if (!allowed && !loading) return null
+  if (!allowed && !loading && !recoveringOpening) return null
   if (!shown || view === null || props.summaryAvailable === false) return h('section', { ref: root, tabIndex: -1, 'aria-label': '协作进度摘要', style: inputSummaryStyle },
-    diagnostic(!allowed && loading ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
+    diagnostic(!allowed && loading && !recoveringOpening ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
   const workflows = records === null ? [] : inputSummaryWorkflows(records)
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
   const identityOfView = summaryReadingIdentity(view)

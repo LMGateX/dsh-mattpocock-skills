@@ -415,6 +415,73 @@ nativeTest('native full failure withdraws old content into neutral shell and can
   f.initial.mode = 'error'; await f.refresh()
   assert.equal(f.container.querySelector(entrySelector), null, 'failure cannot regrant display')
 })
+nativeTest('native full transport failures recover opened decision, body and scroll from fresh data only', async t => {
+  const f = await mount(t, { components: [0] }); const { region } = await open(f)
+  const detail = region.querySelector('[data-decision-item]')
+  await React.act(async () => { detail.open = true; detail.dispatchEvent(new window.Event('toggle')) })
+  region.scrollTop = 73
+  await React.act(async () => region.dispatchEvent(new window.Event('scroll')))
+  const composer = f.container.querySelector('textarea'); composer.value = 'unsent native draft'; composer.focus()
+  let previousQuestion = 'Native fixture decision'
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    f.initial.mode = 'pending'
+    await React.act(async () => { void f.props()[1].observer.refresh(); await settle() })
+    const request = f.initial.pending.at(-1)
+    await React.act(async () => request.resolve({ ok: false, error: Object.assign(new Error(
+      'client api: mattpocockControls/readSession failed: transport failure for /api/mattpocockControls/readSession: HTTP 503'), { code: 'gateway/internal' }) }))
+    assert.equal(f.props()[0].summary.getSnapshot().status, 'ready', 'lightweight authorization remains ready throughout')
+    const shell = f.container.querySelector(sectionSelector)
+    assert.match(shell?.textContent ?? '', /暂不可用|正在恢复/)
+    assert.equal(shell.querySelector('button,a,[data-decision-item]'), null, 'nothing from the old reading is actionable or visible')
+    assert.ok(!shell.textContent.includes(previousQuestion))
+    assert.equal(f.container.querySelector(regionSelector), null)
+    const next = snapshot(), question = 'New authorized question ' + attempt
+    next.records.decisions[0].value.question = question; next.records.revision += attempt; next.records.businessRevision += attempt
+    f.initial.view = next; f.initial.mode = 'success'; await f.refresh()
+    const restored = f.container.querySelector(regionSelector)
+    assert.ok(restored, 'the same current full authority restores the opened category')
+    assert.equal(restored.querySelector('[data-decision-item]').open, true, 'opened item is restored')
+    assert.equal(restored.scrollTop, 73, 'scroll position is restored')
+    assert.match(restored.textContent, new RegExp(question))
+    assert.ok(!restored.textContent.includes(previousQuestion))
+    assert.strictEqual(f.container.querySelector('textarea'), composer)
+    assert.equal(composer.value, 'unsent native draft'); assert.strictEqual(window.document.activeElement, composer)
+    previousQuestion = question
+  }
+})
+for (const failure of [
+  { code: 'controls/access-denied', message: 'access denied' },
+  { code: 'controls/association-conflict', message: 'scope conflict' },
+  { code: 'gateway/internal', message: 'client api: mattpocockControls/readSession failed: transport failure for /api/mattpocockControls/readSession: HTTP 401' },
+  { code: 'gateway/internal', message: 'unclassified gateway failure' },
+]) nativeTest('native full hard loss discards reading even before a batched ready: ' + failure.message, async t => {
+  const f = await mount(t, { components: [0] }); await open(f)
+  f.initial.mode = 'pending'
+  await React.act(async () => { void f.props()[1].observer.refresh(); await settle() })
+  const next = snapshot(); next.records.decisions[0].value.question = 'Newly authorized decision'
+  const observer = f.props()[1].observer
+  // A co-holder re-reads from the failure publication before React can commit it.
+  await React.act(async () => {
+    let recovery
+    const stop = observer.subscribe(() => {
+      if (observer.getSnapshot().status !== 'unknown') return
+      stop(); f.initial.view = next; f.initial.mode = 'success'; recovery = observer.refresh()
+    })
+    f.initial.pending.at(-1).resolve({ ok: false, error: Object.assign(new Error(failure.message), { code: failure.code }) })
+    await settle(); assert.ok(recovery, 'co-holder observed the failure'); await recovery
+  })
+  assert.equal(f.container.querySelector(regionSelector), null, 'hard loss cannot restore old reading intent')
+  assert.equal(f.container.querySelector(entrySelector)?.getAttribute('aria-expanded'), 'false')
+  await open(f); assert.match(f.container.textContent, /Newly authorized decision/)
+})
+nativeTest('native partial S coverage does not close a still-authorized decision', async t => {
+  const f = await mount(t, { components: [0] }); const { region } = await open(f)
+  const next = snapshot(); next.records.decisions[0].value.question = 'Latest decision despite degraded S'
+  next.health = [{ scope: 'native-executions', status: 'unknown', reason: 'native running rows unavailable' }]
+  f.initial.view = next; await f.refresh()
+  assert.strictEqual(f.container.querySelector(regionSelector), region)
+  assert.match(region.textContent, /Latest decision despite degraded S/)
+})
 nativeTest('native last unmount immediately aborts pending read and cold remount revalidates', async t => {
   const f = await mount(t); await open(f)
   f.initial.mode = 'pending'
