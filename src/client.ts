@@ -1570,6 +1570,15 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   }
   const { opening, clearOpening } = props.readingControl ?? {}
   const recoveringOpening = temporary && opening != null && currentSummaryPermits('inputSummary', opening.reader)
+  const retryingOpening = useRef(false)
+  const [retrying, setRetrying] = useState(false)
+  const mayActOnOpening = (): boolean => opening != null && recoveringOpening && props.summaryAvailable !== false
+    && observer.getSnapshot() === observation && currentSummaryPermits('inputSummary', opening.reader)
+  const retryOpening = (): void => {
+    if (retryingOpening.current || props.inputPending === true || !mayActOnOpening()) return
+    retryingOpening.current = true; setRetrying(true)
+    void observer.refresh().finally(() => { retryingOpening.current = false; setRetrying(false) })
+  }
   useLayoutEffect(() => {
     if (opening == null || superseded) return
     if (observation.status === 'ready' || fullReadFailed) {
@@ -1633,7 +1642,10 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   }
   if (!allowed && !loading && !recoveringOpening) return null
   if (!shown || view === null || props.summaryAvailable === false) return h('section', { ref: root, tabIndex: -1, 'aria-label': '协作进度摘要', style: inputSummaryStyle },
-    diagnostic(!allowed && loading && !recoveringOpening ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
+    diagnostic(retrying || !allowed && loading && !recoveringOpening ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'),
+    recoveringOpening ? h('div', { style: { display: 'flex', gap: 12 } },
+      h('button', { type: 'button', style: inputTextButtonStyle, disabled: retrying || props.inputPending === true, onClick: retryOpening }, '重试读取详情'),
+      h('button', { type: 'button', style: inputTextButtonStyle, onClick: () => { if (mayActOnOpening()) clearOpening?.() } }, '取消打开详情')) : null)
   const workflows = records === null ? [] : inputSummaryWorkflows(records)
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
   const identityOfView = summaryReadingIdentity(view)

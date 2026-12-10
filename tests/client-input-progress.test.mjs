@@ -42,6 +42,35 @@ test('native collapsed progress uses only the bounded current projection; explic
   assert.strictEqual(composer.ownerDocument.activeElement, composer)
 })
 
+for (const recover of ['retry', 'cancel']) test('native explicit opening can ' + recover + ' after a transient full read failure', { skip: !hostRoot }, async t => {
+  const view = snapshot(), f = await mount(t, { view, components: [0], fullMode: 'pending', readInputProgress: async () => ok(progress(view)) })
+  const section = () => f.container.querySelector('[aria-label="协作进度摘要"]')
+  const detail = () => f.container.querySelector('[aria-label="待你裁决详情"]')
+  const composer = f.container.querySelector('textarea'); composer.value = 'unsent'; composer.focus()
+  await React.act(async () => section().querySelector('[aria-label="查看待你裁决事项"]').click())
+  await React.act(async () => f.initial.pending[0].resolve({ ok: false, error: Object.assign(new Error(
+    'client api: mattpocockControls/readSession failed: transport failure for /api/mattpocockControls/readSession: HTTP 503'), { code: 'gateway/internal' }) }))
+  assert.match(section()?.textContent ?? '', /正在恢复/)
+  assert.equal(detail(), null)
+  assert.doesNotMatch(section().textContent, /Native fixture decision|Fixture flow/)
+  const action = [...section().querySelectorAll('button')].find(button => button.textContent === (recover === 'retry' ? '重试读取详情' : '取消打开详情'))
+  assert.ok(action, 'the explicit pending choice offers an authorized recovery action')
+  if (recover === 'retry') {
+    await React.act(async () => { action.click(); action.click() })
+    assert.equal(f.initial.fullCalls.length, 2, 'double click joins one retry')
+    const next = snapshot(); next.records.decisions[0].value.question = 'Fresh after retry'
+    await React.act(async () => f.initial.pending[1].resolve(ok(next)))
+    assert.match(detail()?.textContent ?? '', /Fresh after retry/)
+  } else {
+    await React.act(async () => action.click())
+    assert.equal(f.initial.fullCalls.length, 1, 'cancellation performs no more full reads')
+    assert.match(section()?.textContent ?? '', /Fixture flow/)
+    assert.equal(detail(), null)
+  }
+  assert.strictEqual(f.container.querySelector('textarea'), composer)
+  assert.equal(composer.value, 'unsent'); assert.strictEqual(window.document.activeElement, composer)
+})
+
 test('input opened from the compact projection survives three verified outages without replaying old detail', { skip: !hostRoot }, async t => {
   const { createRoot } = await import('react-dom/client')
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })

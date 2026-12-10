@@ -67,6 +67,7 @@ export async function activation(initial = snapshot(), options = {}) {
   let view = initial, mode = 'success', summaryMode = 'success', summaryFailure = false
   const remote = {
     ...(options.readInputProgress === undefined ? {} : { readInputProgress: options.readInputProgress }),
+    ...(options.readObservedSession === undefined ? {} : { readObservedSession: options.readObservedSession }),
     readPolicy: async () => ok({ revision: 1, extensionEnabled: false, defaults: {}, workspaceOverrides: {} }),
     readSession: (id, signal) => {
       fullCalls.push({ id, signal })

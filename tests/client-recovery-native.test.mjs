@@ -474,6 +474,24 @@ for (const failure of [
   assert.equal(f.container.querySelector(entrySelector)?.getAttribute('aria-expanded'), 'false')
   await open(f); assert.match(f.container.textContent, /Newly authorized decision/)
 })
+nativeTest('native transport recovery cannot inherit reading across a same-bucket exact assignment change', async t => {
+  const initial = snapshot()
+  initial.records.scope = { kind: 'assigned', workflowId: 'fixture', ticketIds: ['old-lane'] }
+  initial.records.summary.countingScope = 'assignment'
+  const f = await mount(t, { components: [0], view: initial }); await open(f)
+  f.initial.mode = 'pending'
+  await React.act(async () => { void f.props()[1].observer.refresh(); await settle() })
+  await React.act(async () => f.initial.pending.at(-1).resolve({ ok: false, error: Object.assign(new Error(
+    'client api: mattpocockControls/readSession failed: transport failure for /api/mattpocockControls/readSession: HTTP 503'), { code: 'gateway/internal' }) }))
+  assert.match(f.container.querySelector(sectionSelector)?.textContent ?? '', /正在恢复/)
+  const next = structuredClone(initial)
+  next.records.scope.ticketIds = ['new-lane']; next.records.businessRevision++
+  next.records.decisions[0].value.question = 'Decision in the freshly checked lane'
+  f.initial.view = next; f.initial.mode = 'success'; await f.refresh()
+  assert.equal(f.container.querySelector(regionSelector), null, 'same coarse assignment scope did not grant the exact old scope')
+  assert.equal(f.container.querySelector(entrySelector)?.getAttribute('aria-expanded'), 'false')
+  await open(f); assert.match(f.container.textContent, /Decision in the freshly checked lane/)
+})
 nativeTest('native partial S coverage does not close a still-authorized decision', async t => {
   const f = await mount(t, { components: [0] }); const { region } = await open(f)
   const next = snapshot(); next.records.decisions[0].value.question = 'Latest decision despite degraded S'

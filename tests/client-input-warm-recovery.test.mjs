@@ -15,10 +15,10 @@ const turn = () => new Promise(resolve => setImmediate(resolve))
 
 // Native apply/inject supplies the real InputSummary and its app-wide observer.
 // Drive only public time, DOM events, and transport requests/replies.
-async function inputFixture(t, view) {
+async function inputFixture(t, view, options) {
   const { createRoot } = await import('react-dom/client')
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
-  const instance = await activation(view)
+  const instance = await activation(view, options)
   instance.summaryMode = 'pending'
   const container = window.document.createElement('div')
   window.document.body.append(container)
@@ -190,6 +190,41 @@ test('the mounted native input goes first when a physical slot opens ahead of ov
   assert.ok(next?.request.sessions.some(row => firstIds.has(row.sessionId)), 'ordinary rows receive the slot after input recovery')
   assert.ok(f.section()?.querySelector(entrySelector))
   assert.equal(other.signal.aborted, false, 'priority never preempts an already-sent read')
+  checkComposer()
+})
+
+test('native input recovers exact full reading after full confirmation expires but lightweight permission stays fresh', native, async t => {
+  const observed = [], initial = snapshot()
+  const f = await inputFixture(t, initial, { readObservedSession: (request, signal) => new Promise(resolve => observed.push({ request, signal, resolve })) })
+  const checkComposer = await f.mount()
+  const result = (view, token) => ok({ status: 'current', sessionId: view.sessionId, token, snapshot: view })
+  await f.advance(0); await reply(f.instance.pendingSummaries[0])
+  const fullToken = 'a'.repeat(32)
+  await React.act(async () => observed[0].resolve(result(initial, fullToken)))
+  await React.act(async () => f.section().querySelector(entrySelector).click())
+  const region = () => f.section()?.querySelector('[aria-label="待你裁决详情"]')
+  assert.match(region()?.textContent ?? '', /Native fixture decision/)
+  const item = region().querySelector('[data-decision-item]')
+  await React.act(async () => { item.open = true; item.dispatchEvent(new window.Event('toggle')) })
+  region().scrollTop = 37
+  await React.act(async () => region().dispatchEvent(new window.Event('scroll')))
+  // The light renewal at 8s is timely for its 15s confirmation, but the full
+  // renewal sent at the same time is still pending when its own base expires.
+  await f.advance(5000, false); await f.advance(8000); await reply(f.instance.pendingSummaries[1])
+  assert.deepEqual(observed[1].request, { sessionId: f.sessionId, token: fullToken })
+  await f.advance(15000)
+  assert.equal(observed[1].signal.aborted, false, 'only the old full confirmation has expired')
+  assert.equal(region(), null)
+  assert.match(f.section()?.textContent ?? '', /正在恢复/)
+  assert.equal(f.section().querySelector('button,a,[data-decision-item]'), null)
+  checkComposer()
+  const next = snapshot(); next.records.businessRevision++; next.records.decisions[0].value.question = 'Latest after full expiry'
+  await f.advance(15200)
+  await React.act(async () => observed[1].resolve(result(next, 'b'.repeat(32))))
+  assert.match(region()?.textContent ?? '', /Latest after full expiry/)
+  assert.equal(region().querySelector('[data-decision-item]').open, true)
+  assert.equal(region().scrollTop, 37)
+  assert.equal(f.instance.fullCalls.length, 0, 'the legacy full route never substituted for the conditionally authorized route')
   checkComposer()
 })
 
