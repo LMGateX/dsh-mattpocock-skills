@@ -80,3 +80,64 @@ test('input opened from the compact projection survives three verified outages w
   }
   assert.deepEqual(compactCalls, [sessionId], 'open details do not add a competing compact poll')
 })
+
+test('unavailable compact progress offers only an explicit full read while the input display is authorized', { skip: !hostRoot }, async t => {
+  const f = await mount(t, { components: [0], readInputProgress: async () => { throw new Error('fixture narrow budget exceeded') } })
+  const full = () => f.container.querySelector('[aria-label="查看完整协作摘要"]')
+  assert.equal(f.initial.fullCalls.length, 0, 'errors never automatically fall back to full history')
+  assert.ok(full(), 'authorized users can still explicitly request full detail')
+  await React.act(async () => full().click())
+  assert.equal(f.initial.fullCalls.length, 1)
+  assert.ok(f.container.querySelector('[aria-label="查看待你裁决事项"]'))
+  const off = structuredClone(f.initial.view); off.policy.display.inputSummary = false
+  f.initial.view = off; await f.refreshSummary()
+  assert.equal(full(), null, 'OFF exposes no fallback or old reading')
+  assert.equal(f.container.querySelector('[aria-label="协作进度摘要"]'), null)
+})
+
+test('a client proxy for a missing narrow Host method falls back to the existing full reader', { skip: !hostRoot }, async t => {
+  let reads = 0
+  const f = await mount(t, { components: [0], readInputProgress: async () => { reads++; return { ok: false,
+    error: { code: 'gateway/invocation-unavailable', message: 'fixture endpoint unavailable' } } } })
+  assert.equal(reads, 1)
+  assert.equal(f.initial.fullCalls.length, 1)
+  assert.ok(f.container.querySelector('[aria-label="查看待你裁决事项"]'))
+})
+
+test('keyboard focus follows explicit input-detail open and returns to the compact entrance on close', { skip: !hostRoot }, async t => {
+  const view = snapshot()
+  const f = await mount(t, { view, components: [0], readInputProgress: async () => ok(progress(view)) })
+  const entrance = () => f.container.querySelector('[aria-label="查看待你裁决事项"]')
+  const controls = entrance().getAttribute('aria-controls')
+  assert.ok(controls && window.document.getElementById(controls)?.hidden)
+  entrance().focus()
+  await React.act(async () => entrance().click())
+  const region = f.container.querySelector('[aria-label="待你裁决详情"]')
+  assert.equal(region.id, controls)
+  assert.strictEqual(window.document.activeElement, region)
+  const close = region.querySelector('[aria-label="关闭详情"]')
+  close.focus(); await React.act(async () => close.click())
+  assert.strictEqual(window.document.activeElement, entrance())
+})
+
+test('a continuously ready assigned summary fences the prior assignment before the full reply', { skip: !hostRoot }, async t => {
+  const view = snapshot()
+  const scope = { kind: 'assigned', workflowId: 'Fixture flow', ticketIds: ['A'] }
+  view.records.scope = scope; view.records.summary.countingScope = 'assignment'
+  const narrow = progress(view); narrow.scope = scope; narrow.records.summary.countingScope = 'assignment'
+  const f = await mount(t, { view, components: [0], readInputProgress: async () => ok(narrow) })
+  await React.act(async () => f.container.querySelector('[aria-label="查看待你裁决事项"]').click())
+  const detail = () => f.container.querySelector('[aria-label="待你裁决详情"]')
+  assert.match(detail()?.textContent ?? '', /Native fixture decision/)
+  f.initial.mode = 'pending'; f.initial.summaryMode = 'pending'
+  const next = structuredClone(view); next.records.scope.ticketIds = ['B']
+  next.records.decisions[0].value.question = 'Current B body'
+  await f.refreshSummary()
+  await React.act(async () => f.initial.pendingSummaries.at(-1).resolve(ok({ rows: [{ sessionId: view.sessionId,
+    status: 'current', version: 'b'.repeat(64), summary: summary(next) }] })))
+  assert.equal(detail(), null, 'coarse assignment scope is not proof that the old body is still authorized')
+  assert.doesNotMatch(f.container.textContent, /Native fixture decision/)
+  assert.ok(f.initial.pending.length > 0, 'wait for a full read for the new lightweight cut')
+  await React.act(async () => f.initial.pending.at(-1).resolve(ok(next)))
+  assert.equal(detail(), null, 'same caller and coarse scope do not revive a different assignment selection')
+})

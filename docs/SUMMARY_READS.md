@@ -1,5 +1,7 @@
 # Bounded UI summaries and observation scheduling
 
+> **Current alpha.13 follow-up:** [Reading continuity and UI read performance](<SUMMARY_READING_PERFORMANCE.md>) keeps the selected reading position through a classified interruption without replaying an unproved body, splits collapsed input progress from complete history, and preserves the existing permission and freshness deadlines. The release/installation scope in this page describes earlier batches.
+
 > **Separate accepted design, not yet implemented (2026-11-04):** [Bounded model-tool outputs](<BOUNDED_TOOL_OUTPUTS.md>) fixes plugin-owned typed results before they reach Host logging/spill. This UI summary seam is not a complete model read and must not replace obligations, source facts or the consumption durability frontier. Neither design requires unrelated DSH patches.
 
 ## Accepted scope
