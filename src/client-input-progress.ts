@@ -43,7 +43,7 @@ export function useInputProgress(read: ReadInputProgress | undefined, sessionId:
         if (!live || current.signal.aborted) return
         if (Date.now() >= expires) { fail(); return }
         if (!result.ok) {
-          if (result.error.code === 'gateway/invocation-unavailable') setUnsupported({ read: read! })
+          if (result.error.code === 'gateway/invocation-unavailable' || result.error.code === 'gateway/method-unavailable') setUnsupported({ read: read! })
           else fail()
           return
         }

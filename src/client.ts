@@ -1150,13 +1150,16 @@ function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryF
   // recovery even if coarse lightweight identity/scope still match. Refresh
   // an existing holder; with none, the subsequent retain starts its own read.
   const [prior] = useState(() => recheck ? new WeakSet([observer.getSnapshot()]) : undefined)
+  const previousIdentity = useRef(props.summaryIdentity)
+  const awaitingHandoff = previousIdentity.current !== props.summaryIdentity
   useLayoutEffect(() => {
+    previousIdentity.current = props.summaryIdentity
     if (recheck) void observer.refresh()
     return port?.watch(props.summary, props.summaryIdentity, props.assignedProof)
   }, [observer, port, props.summary, props.summaryIdentity, props.assignedProof, recheck])
   const pending = useSyncExternalStore(observer.subscribe, port?.pending ?? inputNotPending, inputNotPending)
   const proof = pending === undefined ? undefined : verifiedInputTarget(props.summary, props.sessionId)
-  return h(ObservedInputSummary, { ...props, prior, inputPending: proof !== undefined && provesInputTarget(pending, proof) })
+  return h(ObservedInputSummary, { ...props, prior, awaitingHandoff, inputPending: proof !== undefined && provesInputTarget(pending, proof) })
 }
 const INPUT_DISCLOSURES = {
   T: { entrance: '查看 T 票窗口', region: 'T 票窗口详情', color: 'var(--dsw-alias-state-business-primary, #2563eb)' },
@@ -1518,7 +1521,7 @@ function inputResumeCut(view: ClientSessionSnapshot, category: InputDisclosure):
     ? [windowScope.kind, windowScope.workflowId, [...windowScope.ticketIds].sort()] : windowScope?.kind ?? null,
   category === 'S' && inputReadFailure(view, 'native-executions') !== null])
 }
-export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver; readonly assignedProof?: string | undefined; readonly inputPending?: boolean; readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined; readonly readingControl?: InputReadingControl }): ReactElement | null {
+export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver; readonly assignedProof?: string | undefined; readonly awaitingHandoff?: boolean; readonly inputPending?: boolean; readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined; readonly readingControl?: InputReadingControl }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observer)
   const observation = useObservation(observer)
   const { summary, sessionId, assignedProof } = props
@@ -1540,7 +1543,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   // The verified current lightweight result can show a noninteractive loading
   // shell while the authorized new input witness takes over from an old full
   // result. Keep the same DOM through the render-to-layout-effect handoff.
-  const handingOff = view === null && target !== undefined && observation.status === 'ready'
+  const handingOff = props.awaitingHandoff === true && view === null && target !== undefined && observation.status === 'ready'
   const loading = (handingOff || superseded || props.inputPending === true || observation.status === 'unknown' && observation.error === null) && props.summaryAvailable === true
     && observer.sessionId === props.sessionId && currentSummaryPermits('inputSummary')
   const currentInput = useCallback((expected: ClientSessionSnapshot): boolean => {

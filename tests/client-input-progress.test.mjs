@@ -128,10 +128,10 @@ test('unavailable compact progress offers only an explicit full read while the i
   assert.equal(f.container.querySelector('[aria-label="协作进度摘要"]'), null)
 })
 
-test('a client proxy for a missing narrow Host method falls back to the existing full reader', { skip: !hostRoot }, async t => {
+for (const code of ['gateway/invocation-unavailable', 'gateway/method-unavailable']) test('a client proxy for a missing narrow Host method falls back: ' + code, { skip: !hostRoot }, async t => {
   let reads = 0
   const f = await mount(t, { components: [0], readInputProgress: async () => { reads++; return { ok: false,
-    error: { code: 'gateway/invocation-unavailable', message: 'fixture endpoint unavailable' } } } })
+    error: { code, message: 'fixture endpoint unavailable' } } } })
   assert.equal(reads, 1)
   assert.equal(f.initial.fullCalls.length, 1)
   assert.ok(f.container.querySelector('[aria-label="查看待你裁决事项"]'))
