@@ -91,7 +91,7 @@ export declare class SessionObserver {
     subscribe: (listener: () => void) => (() => void);
     retain: () => (() => void);
     /** Joined by authorized input seats; all lazy handles for this Session share the target. */
-    watchInput(summary: SummaryObserver): () => void;
+    watchInput(summary: SummaryObserver, identity: string, version: string | undefined): () => void;
     private currentInputTarget;
     private reconcileInput;
     private currentGoal;
