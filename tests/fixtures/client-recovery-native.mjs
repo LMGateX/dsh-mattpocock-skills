@@ -55,7 +55,7 @@ export function summary(view) {
   return { sessionId: view.sessionId, instance: view.instance, caller: view.caller, policy: { configurationRevision: view.policy.configurationRevision, controlWorkspaceId: view.policy.controlWorkspaceId, workspaceVerified: view.policy.workspaceVerified, extensionEnabled: view.policy.extensionEnabled, workspaceEnabled: view.policy.workspaceEnabled, collaborationEnabled: view.policy.collaborationEnabled, display: view.policy.display },
     records: { businessRevision: view.records.businessRevision, viewerRevision: view.records.viewerRevision, summary: { countingScope: view.records.summary.countingScope, pendingUserDecisionCount: view.records.summary.pendingUserDecisionCount } }, health: [] }
 }
-export async function activation(initial = snapshot()) {
+export async function activation(initial = snapshot(), options = {}) {
   const nativeContext = new cordis.Context()
   new renderer.SlotRegistry(nativeContext)
   nativeContext.slots.register({ name: 'root', children: {
@@ -66,6 +66,7 @@ export async function activation(initial = snapshot()) {
   const fullCalls = [], summaryCalls = [], pending = [], pendingSummaries = [], cleanups = [], openedTabs = []
   let view = initial, mode = 'success', summaryMode = 'success', summaryFailure = false
   const remote = {
+    ...(options.readInputProgress === undefined ? {} : { readInputProgress: options.readInputProgress }),
     readPolicy: async () => ok({ revision: 1, extensionEnabled: false, defaults: {}, workspaceOverrides: {} }),
     readSession: (id, signal) => {
       fullCalls.push({ id, signal })
@@ -96,7 +97,7 @@ export async function activation(initial = snapshot()) {
     async dispose() { for (const cleanup of cleanups.reverse()) if (typeof cleanup === 'function') cleanup(); await nativeContext.fiber.dispose() } }
 }
 export async function mount(t, options = {}) {
-  const activationList = [], initial = await activation(options.view); activationList.push(initial)
+  const activationList = [], initial = await activation(options.view, options); activationList.push(initial)
   if (options.fullMode !== undefined) initial.mode = options.fullMode
   if (options.summaryMode !== undefined) initial.summaryMode = options.summaryMode
   const container = window.document.createElement('div'); window.document.body.append(container)

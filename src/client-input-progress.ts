@@ -1,0 +1,117 @@
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, ReactElement } from 'react'
+import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import { parseInputProgress } from './controls/remote-contract.js'
+import type { InputProgress } from './controls/remote-contract.js'
+
+export type InputProgressChoice = 'T' | 'S' | 'pending' | 'awaiting'
+export type ReadInputProgress = (sessionId: string, signal: AbortSignal) => Promise<RemoteResult<InputProgress>>
+type ProgressStatus = { state: 'ready'; value: InputProgress } | { state: 'loading' | 'unavailable' }
+const LOADING: ProgressStatus = { state: 'loading' }
+const INTERVAL = 15_000
+const DEADLINE = 10_000
+
+/** Only the input seat owns this observer. A conditional proof change cannot
+ * reuse bytes from a previous proof, and abort does not release the physical slot. */
+export function useInputProgress(read: ReadInputProgress | undefined, sessionId: string, proof: string | null, active: boolean): ProgressStatus {
+  const cut = useMemo(() => ({ sessionId, proof }), [sessionId, proof])
+  const [sample, setSample] = useState<{ cut: typeof cut; status: ProgressStatus }>()
+  const pending = useRef<Promise<void> | undefined>(undefined)
+  useEffect(() => {
+    if (read === undefined || proof === null || !active) return
+    let live = true, timer: ReturnType<typeof setTimeout> | undefined, request: AbortController | undefined
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    const arm = (): void => {
+      if (!live) return
+      const delay = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? INTERVAL * 2 : INTERVAL
+      timer = setTimeout(start, delay)
+    }
+    function start(): void {
+      if (!live) return
+      if (pending.current !== undefined) { void pending.current.then(start); return }
+      const current = new AbortController()
+      request = current
+      const expires = Date.now() + DEADLINE
+      const fail = (): void => { if (live) setSample({ cut, status: { state: 'unavailable' } }) }
+      deadline = setTimeout(() => { current.abort(); fail() }, DEADLINE)
+      let flight: Promise<void>
+      flight = Promise.resolve().then(() => {
+        current.signal.throwIfAborted()
+        return read!(sessionId, current.signal)
+      }).then(result => {
+        if (!live || current.signal.aborted) return
+        if (!result.ok || Date.now() >= expires) { fail(); return }
+        const value = parseInputProgress(result.value)
+        if (Date.now() >= expires || value.sessionId !== sessionId) { fail(); return }
+        setSample({ cut, status: { state: 'ready', value } })
+      }).catch(fail).finally(() => {
+        clearTimeout(deadline); deadline = undefined
+        if (pending.current === flight) pending.current = undefined
+        if (request === current) request = undefined
+        arm()
+      })
+      pending.current = flight
+    }
+    start()
+    return () => { live = false; clearTimeout(timer); clearTimeout(deadline); request?.abort() }
+  }, [read, sessionId, proof, active, cut])
+  return sample?.cut === cut ? sample.status : LOADING
+}
+
+type ChoiceLabels = Record<InputProgressChoice, { readonly entrance: string; readonly color: string }>
+interface CompactProps {
+  readonly status: ProgressStatus
+  readonly authorized: (view: InputProgress) => boolean
+  readonly select: (choice: InputProgressChoice) => void
+  readonly openDetails: () => void
+  readonly rightPanel: boolean
+  readonly labels: ChoiceLabels
+  readonly style: CSSProperties
+  readonly buttonStyle: CSSProperties
+}
+
+export function CompactInputProgress(props: CompactProps): ReactElement {
+  const section = (children: ReactElement): ReactElement => h('section', { 'aria-label': '协作进度摘要', style: props.style }, children)
+  if (props.status.state !== 'ready' || !props.authorized(props.status.value))
+    return section(h('p', { role: 'status' }, props.status.state === 'loading' ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'))
+  const { value } = props.status
+  const data = value.records, summary = data?.summary, windows = value.windows
+  const count = (n: number | undefined): string => n === undefined ? '未知' : String(n)
+  const pick = (choice: InputProgressChoice, text: string, label = props.labels[choice].entrance): ReactElement =>
+    h('button', { key: choice, type: 'button', 'aria-label': label, 'aria-expanded': false, 'data-input-entrance': choice,
+      style: { ...props.buttonStyle, color: props.labels[choice].color },
+      onClick: () => { if (props.authorized(value)) props.select(choice) } }, text)
+  const windowEntry = (choice: 'T' | 'S'): ReactElement => {
+    const usage = windows?.[choice], depth = choice === 'S' ? windows?.S.depth : null
+    const countKnown = choice === 'T' || windows?.S.countKnown !== false
+    return h('span', { key: choice }, pick(choice, choice + ' ' + (usage === undefined ? '未知' : usage.used + '/' + (usage.capacity ?? '不设参考'))),
+      countKnown ? null : '（下界；总数未知）',
+      depth == null ? null : '（直接 ' + depth.direct + ' · 更深 ' + depth.deeper + (depth.unknown ? ' · 深度未知 ' + depth.unknown : '') + '）',
+      usage === undefined ? null : h('span', null, usage.overage > 0 ? ' · 超出 ' + usage.overage : null, ' · 差额 ' + (usage.gap ?? '未知')))
+  }
+  const rows = data?.workflows ?? [], visible = props.rightPanel ? rows.slice(0, 2) : rows
+  const policy = value.ownerDecisionPolicy, pending = summary?.pendingUserDecisionCount
+  return section(h('div', { style: { width: '100%' } },
+    h('div', { 'aria-label': '常驻协作提醒' },
+      summary === undefined ? h('p', { role: 'status' }, '任务引用与旧票报告未知') :
+        h('span', null, '任务引用 ' + summary.totalTaskReferences + ' · 旧票 ' + summary.totalTickets + '（业务报告） · ' + (summary.countingScope === 'assignment' ? '当前分配范围统计' : '当前实例统计')),
+      h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
+        pending === 0 ? pick('pending', '裁决设置', '裁决设置') : pick('pending', '待你裁决 ' + count(pending)),
+        windowEntry('T'), windowEntry('S'),
+        policy?.status === 'active' ? h('span', { 'data-recommendation-policy': 'active', title: '推荐支持预授权已启用',
+          style: { color: 'var(--dsw-alias-state-success-primary)' } }, '推荐支持 启用') : null,
+        pending === 0 && data?.needsRecordCheck ? pick('awaiting', '记录核对', '直接查看记录核对') : null)),
+    h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%' } },
+      ...visible.flatMap(row => {
+        const lines = row.axes.map(axis => {
+          const counts = axis.statuses.filter(item => item.count !== 0).map(item => item.label + ' ' + item.count)
+          return h('div', { key: row.workflowId + ':' + axis.axisKey }, row.workflowId + ' / ' + axis.label + (axis.counting === 'exclusive' ? '（互斥统计）' : '（可重叠统计）') + ' · ' + (counts.join(' · ') || '当前无非零状态计数'))
+        })
+        if (row.referenceCount > 0) return [h('div', { key: row.workflowId + ':references' }, row.workflowId + ' · 任务引用 ' + row.referenceCount + ' · 旧票 ' + row.ticketCount + '（业务报告）'), ...lines]
+        if (row.ticketCount === 0) return [h('div', { key: row.workflowId + ':no-tickets' }, row.workflowId + ' / ' + row.axes.map(axis => axis.label).join(' / ') + ' · 暂无票')]
+        return lines
+      }),
+      visible.length === rows.length ? null : h('button', { type: 'button', style: props.buttonStyle,
+        'aria-label': '查看其余 ' + (rows.length - visible.length) + ' 个工作流的完整详情',
+        onClick: () => { if (props.authorized(value)) props.openDetails() } }, '其余 ' + (rows.length - visible.length) + ' 个工作流 · 查看详情'))))
+}

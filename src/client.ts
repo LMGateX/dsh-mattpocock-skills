@@ -47,7 +47,7 @@ export const UNSUPPORTED_SEATS = Object.freeze([
 export interface CapabilityView { readonly key: string; readonly status: string; readonly reason: string | null }
 export interface WorkspaceChoice { readonly workspaceId: string; readonly label: string; readonly verified: boolean; readonly sessionIds: readonly string[] | null }
 export type ClientSessionSnapshot = RuntimeSnapshot
-type RemoteProjection<T> = { [K in keyof T]: T[K] extends (...args: infer A) => Promise<infer R> ? (...args: A) => Promise<RemoteResult<R>> : never }
+type RemoteProjection<T> = { [K in keyof T]: NonNullable<T[K]> extends (...args: infer A) => Promise<infer R> ? (...args: A) => Promise<RemoteResult<R>> : never }
 export type ControlsRemote = RemoteProjection<HostControlsRemote>
 
 function object(value: unknown): Record<string, unknown> {
@@ -406,6 +406,7 @@ function boundedSummaryBytes(value: unknown): void {
 export class SummaryObserver {
   constructor(readonly sessionId: string, private readonly scheduler: SummaryScheduler) { observationDomains.set(this, scheduler) }
   getSnapshot = (): Observation<SessionSummary> => this.scheduler.snapshot(this.sessionId)
+  getCurrentVersion = (): string | undefined => this.scheduler.currentVersion(this.sessionId)
   getDisplay = (): EffectivePolicy['display'] | undefined => this.scheduler.display(this.sessionId)
   getConfigurationRevision = (): number | undefined => this.scheduler.configurationRevision(this.sessionId)
   subscribe = (listener: () => void): (() => void) => this.scheduler.subscribe(this.sessionId, listener)
@@ -454,6 +455,7 @@ export class SummaryScheduler {
     return now >= entry.readyUntil ? SUMMARY_EXPIRED : entry.state
   }
   display(sessionId: string): EffectivePolicy['display'] | undefined { return this.entries.get(sessionId)?.display }
+  currentVersion(sessionId: string): string | undefined { return this.snapshot(sessionId).status === 'ready' ? this.entries.get(sessionId)?.version : undefined }
   configurationRevision(sessionId: string): number | undefined { return this.entries.get(sessionId)?.policyRevision }
   subscribe(sessionId: string, listener: () => void): () => void {
     const entry = this.entry(sessionId); entry.listeners.add(listener)
