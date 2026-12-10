@@ -36,6 +36,12 @@
 - @deepseek-ai/dsh-agent-loop/lib/index.js：steer 发往 next-step，followup 发往 next-turn，cancel 才 abort；普通插队不是立即中止当前工具，也不会自动完成正在等待的 legacy ask。
 - 未定位公开的原生用户响铃服务；不能宣传提问或尾部问题必定触发声音通知。不修改宿主配置以强开 timed，不以 SDK patch 为本功能依赖。
 
+### 2.2 待你裁决的推荐选项（alpha.13）
+
+`mattpocock_record` 的 `put-decision.value.recommendation` 是可选字段。在已决定请用户裁决的真实事项中，有且仅有一个实际推荐选项时，只写该选项的精确 `options.key`（如 `"B"`）；`options.label` 是给用户看的文字。每个 key 唯一，且不要与其他选项的 label 同值。理由写入 `context` 或 `impact`，不要和 key 拼成一句话。没有明确的单一推荐时，新建省略该字段；更新省略会保留旧值，需撤回原推荐时显式写 `null`。
+
+这一写法不取决于偏好的问答渠道或预授权开关。推荐标记不代替用户答复或操作权限；[预授权候选与显式采用](<COLLABORATION_RECOMMENDATION_SUPPORT.md#2-预授权与显式采用的领域语义>)仍有原资格与重验。旧自由文本建议仍可阅读；不解析自然语言猜选项、不默认选第一项，也不改写既有记录。真实挂载后的模型工具 schema 与 PTC 声明可验证指引到达模型表面，不证明模型每次都照写。
+
 ## 3. 用户提醒独立于 agent 更新通知
 
 现有 notifyOwner 是账本变化到主 agent 的 steering/持久回执路径，原语义不变；本节是浏览器内的操作者提醒，不互相借用 consumed/ACK，也不产生模型调用、业务写入、已读或授权。

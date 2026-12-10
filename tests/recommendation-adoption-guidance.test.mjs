@@ -19,6 +19,35 @@ const question = {
   recommendation: 'maintainer-runtime', context: constraints, awaitingImplementation: true,
 }
 
+test('admitted put-decision explains how to mark one real option without granting adoption', async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  const ownerPolicy = await f.runtime.readOwnerDecisionPolicy(operator, 'root', signal())
+  assert.equal(ownerPolicy.effective.status, 'disabled', 'writing guidance is also needed without preauthorization')
+  const toolStep = sdk.ToolStep.capture(f.ctx.tools, f.root)
+  const { tools } = await f.ctx.systemPrompt.assemble({ scope: f.root, toolStep })
+  const schema = tools.find(tool => tool.name === 'mattpocock_record')
+  assert.ok(schema, 'the real model request advertises the tool')
+  const apply = schema.parameters.properties.request.oneOf.find(branch => branch.properties.action.const === 'apply')
+  const put = apply.properties.command.oneOf.find(branch => branch.properties.action.const === 'put-decision')
+  const fields = put.properties.value
+  const { description, oneOf } = fields.properties.recommendation
+  assert.deepEqual(oneOf.map(branch => branch.type), ['string', 'null'])
+  assert.ok(!fields.required.includes('recommendation'))
+  assert.equal(typeof description, 'string', 'the admitted field must explain how to mark an option')
+  assert.match(schema.description, /mark a recommended option.*recommendation field guidance/u)
+  assert.match(description, /without preauthorization.*recommend exactly one real option.*exact options\.key/u)
+  assert.match(description, /unique keys.*do not match another option[’']s label/u)
+  assert.match(description, /not the label.*reason.*context or impact/u)
+  assert.match(description, /omit.*no single recommended option.*null to clear/u)
+  assert.match(description, /not adoption or authorization/u)
+  if (process.env.DSH_CONTROLS_HOST_ROOT) {
+    const { renderToolsSdk } = await loadSDK('@deepseek-ai/dsh-tool-registry-ptc')
+    const sdkDeclaration = renderToolsSdk([schema])
+    assert.ok(sdkDeclaration.includes('/** ' + description + ' */'), 'PTC presents this same field guidance')
+  }
+})
+
 test('mounted guidance adopts the same path explicitly without re-confirmation or external operation permission', async t => {
   const f = await mountedFixture(t)
   await f.saveEnabledFixturePolicy(policy())
