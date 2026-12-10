@@ -87,7 +87,7 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
     return h('span', { key: choice }, pick(choice, choice + ' ' + (usage === undefined ? '未知' : usage.used + '/' + (usage.capacity ?? '不设参考'))),
       countKnown ? null : '（下界；总数未知）',
       depth == null ? null : '（直接 ' + depth.direct + ' · 更深 ' + depth.deeper + (depth.unknown ? ' · 深度未知 ' + depth.unknown : '') + '）',
-      usage === undefined ? null : h('span', null, usage.overage > 0 ? ' · 超出 ' + usage.overage : null, ' · 差额 ' + (usage.gap ?? '未知')))
+      usage === undefined ? null : h('span', null, usage.overage !== null && usage.overage > 0 ? ' · 超出 ' + usage.overage : null, ' · 差额 ' + (usage.gap ?? '未知')))
   }
   const rows = data?.workflows ?? [], visible = props.rightPanel ? rows.slice(0, 2) : rows
   const policy = value.ownerDecisionPolicy, pending = summary?.pendingUserDecisionCount

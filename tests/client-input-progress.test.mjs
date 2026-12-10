@@ -3,7 +3,7 @@ import { after, test } from 'node:test'
 
 const hostRoot = process.env.DSH_RECOVERY_HOST_ROOT ?? process.env.DSH_CONTROLS_HOST_ROOT
 if (!hostRoot && process.env.DSH_RECOVERY_NATIVE_REQUIRED === '1') throw new Error('Native input progress requires an explicit DSH host')
-const { React, mount, snapshot, summary, ok, closeFixture } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
+const { React, activation, mount, snapshot, summary, ok, window, closeFixture } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
 if (closeFixture) after(closeFixture)
 
 function progress(view) {
@@ -40,4 +40,43 @@ test('native collapsed progress uses only the bounded current projection; explic
   assert.equal(composer.value, 'not sent')
   assert.strictEqual(f.container.querySelector('textarea'), composer)
   assert.strictEqual(composer.ownerDocument.activeElement, composer)
+})
+
+test('input opened from the compact projection survives three verified outages without replaying old detail', { skip: !hostRoot }, async t => {
+  const { createRoot } = await import('react-dom/client')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 0 })
+  const current = snapshot(), compactCalls = []
+  const app = await activation(current, { readInputProgress: async id => { compactCalls.push(id); return ok(progress(current)) } })
+  app.summaryMode = 'pending'
+  const box = window.document.createElement('div'); window.document.body.append(box)
+  const root = createRoot(box), seat = app.seats[0], sessionId = current.sessionId
+  t.after(async () => { await React.act(async () => root.unmount()); await app.dispose(); box.remove(); t.mock.timers.reset() })
+  const act = fn => React.act(async () => { fn(); await new Promise(resolve => setImmediate(resolve)) })
+  const advance = at => act(() => { t.mock.timers.setTime(at); t.mock.timers.tick(0) })
+  const answer = row => act(() => app.pendingSummaries.at(-1).resolve(ok({ rows: [row ?? { sessionId, status: 'current',
+    version: app.view.records.businessRevision.toString(16).padStart(64, '0'), summary: summary(app.view) }] })))
+  const section = () => box.querySelector('[aria-label="协作进度摘要"]')
+  const detail = () => box.querySelector('[aria-label="待你裁决详情"]')
+  await act(() => root.render(React.createElement(React.Fragment, null, React.createElement(seat.component, { sessionId, ...seat.inject(sessionId) }), React.createElement('textarea'))))
+  const composer = box.querySelector('textarea'); composer.value = 'draft'; composer.focus()
+  await advance(0); await answer()
+  assert.deepEqual(compactCalls, [sessionId]); assert.equal(app.fullCalls.length, 0)
+  await act(() => section().querySelector('[aria-label="查看待你裁决事项"]').click())
+  assert.match(detail()?.textContent ?? '', /Native fixture decision/)
+  await act(() => detail().querySelector('[data-decision-item] summary').click())
+  await act(() => { detail().scrollTop = 87; detail().dispatchEvent(new window.Event('scroll')) })
+  for (let i = 1; i <= 3; i++) {
+    await advance(i * 10_000 - 5_000); await answer({ sessionId, status: 'unavailable', reason: 'summary-policy-unavailable' })
+    assert.equal(section(), null)
+    const next = structuredClone(app.view)
+    next.records.businessRevision++; next.records.decisions[0].value.question = 'Latest detail ' + i
+    app.view = next
+    await advance(i * 10_000); await answer()
+    assert.match(detail()?.textContent ?? '', new RegExp('Latest detail ' + i))
+    assert.equal(detail().querySelector('[data-decision-item]').open, true)
+    assert.equal(detail().scrollTop, 87)
+    assert.strictEqual(window.document.activeElement, composer)
+    assert.equal(composer.value, 'draft')
+  }
+  assert.deepEqual(compactCalls, [sessionId], 'open details do not add a competing compact poll')
 })

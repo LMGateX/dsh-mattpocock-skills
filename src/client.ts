@@ -13,6 +13,7 @@ import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { NativeSubagentTree, createSubagentNavigationSource } from './client-subagents.js'
+import { CompactInputProgress, useInputProgress } from './client-input-progress.js'
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
 import type { RecommendationRemote } from './controls/recommendation-contract.js'
 import { BrowserNotificationPreferencesPanel, DecisionNotifications, notificationScope } from './client-notifications.js'
@@ -31,7 +32,7 @@ import type { WorktreeBindingCurrent } from './controls/worktree-bindings.js'
 import type { WorktreeObservationView } from './controls/worktree-observations.js'
 import type { NativeExecutionView } from './controls/native-executions.js'
 import { REMOTE_CONTRIBUTION, parseHostJson, parsePolicyGrants, SUMMARY_BATCH_LIMIT, SUMMARY_RESPONSE_LIMIT, parseSessionSummaryBatch, parseSessionSummaryRequest } from './controls/remote-contract.js'
-import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch } from './controls/remote-contract.js'
+import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, InputProgress, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch } from './controls/remote-contract.js'
 
 export const PACKAGE_NAME = '@lmgatex/dsh-mattpocock-skills'
 export const TAB_KIND = 'mattpocock-collaboration'
@@ -757,7 +758,7 @@ function decisionTemplateAccess(props: DecisionInputFace & { readonly sessionId:
   } }
 }
 interface SessionFace extends DecisionInputFace, SubagentFace, RecommendationPolicyFace { readonly observer: SessionObservation; readonly openDetails: () => void }
-interface SummaryFace extends DecisionInputFace, SubagentFace, RecommendationPolicyFace { readonly summary: SummaryObserver; readonly observe: () => SessionObservation; readonly openDetails: () => void }
+interface SummaryFace extends DecisionInputFace, SubagentFace, RecommendationPolicyFace { readonly summary: SummaryObserver; readonly observe: () => SessionObservation; readonly openDetails: () => void; readonly readProgress?: NonNullable<ControlsRemote['readInputProgress']> }
 type HeaderProps = PropsRuntime<'conversation.session.header.utilities'> & SummaryFace
 function useSummaryObservation(incoming: SummaryObserver, priority: SummaryPriority = 'background'): Observation<SessionSummary> {
   const { observer } = useStableObservation(incoming)
@@ -970,7 +971,13 @@ interface InputReadingPosition {
   readonly scrollTop: number
 }
 type InputReadingUpdate = (update: SetStateAction<InputReadingPosition | null>) => void
-interface InputReadingControl { readonly reading: InputReadingPosition | null; readonly setReading: InputReadingUpdate }
+interface InputOpening { readonly category: InputDisclosure; readonly reader: string; readonly cut: string }
+interface InputReadingControl { readonly reading: InputReadingPosition | null; readonly setReading: InputReadingUpdate; readonly opening?: InputOpening | null; readonly clearOpening?: () => void }
+function inputOpeningCut(value: InputProgress | ClientSessionSnapshot): string {
+  const scope = 'scope' in value ? value.scope : inputRecords(value)?.scope ?? inputWindows(value)?.scope
+  return JSON.stringify([summaryReadingIdentity(value), value.policy.configurationRevision, value.policyGrants.revision,
+    scope?.kind === 'assigned' ? [scope.kind, scope.workflowId, [...scope.ticketIds].sort()] : scope?.kind ?? null])
+}
 function isTemporaryInputSummaryLoss(observation: Observation<SessionSummary>): boolean {
   return observation === SUMMARY_EXPIRED || observation === SUMMARY_TIMEOUT
     || observation.status === 'unknown' && observation.error === 'summary-policy-unavailable'
@@ -979,23 +986,45 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
   const { summary, observer, sessionId } = props
   const observation = useSummaryObservation(summary, 'foreground')
   const [reading, setReading] = useState<InputReadingPosition | null>(null)
+  const [opening, setOpening] = useState<InputOpening | null>(null)
+  const clearOpening = useCallback(() => setOpening(null), [])
   const [recheck, setRecheck] = useState(0)
+  const eligible = summary.sessionId === sessionId && observer.sessionId === sessionId && permitsSummaryDisplay(observation, sessionId, 'inputSummary')
+  const progressProof = eligible ? summary.getCurrentVersion() ?? null : null
+  const compact = props.readProgress !== undefined && reading === null && opening === null
+  const progress = useInputProgress(props.readProgress, sessionId, progressProof, compact)
   // Subscribe to the gate itself: an explicit invalidation followed quickly by
   // ready can be batched out of React rendering but must still discard intent.
   useLayoutEffect(() => summary.subscribe(() => {
     const evidence = summary.getSnapshot()
     if (!permitsSummaryDisplay(evidence, sessionId, 'inputSummary')) {
       setRecheck(epoch => epoch + 1)
+      clearOpening()
       setReading(position => isTemporaryInputSummaryLoss(evidence) && position?.cut != null ? position : null)
     } else {
       const reader = summaryReadingIdentity(evidence.value)
+      setOpening(request => request?.reader === reader ? request : null)
       setReading(position => position?.reader === reader ? position : null)
     }
-  }), [summary, sessionId])
-  if (summary.sessionId !== sessionId || observer.sessionId !== sessionId || !permitsSummaryDisplay(observation, sessionId, 'inputSummary')) return null
+  }), [summary, sessionId, clearOpening])
+  if (!eligible) return null
   const identity = summaryReadingIdentity(observation.value)
-  return h(InputSnapshot, { ...props, key: recheck, recheck: recheck > 0, summaryAvailable: true, summaryIdentity: identity,
-    readingControl: { reading, setReading } })
+  if (compact) {
+    const authorized = (value: InputProgress): boolean => {
+      const latest = summary.getSnapshot()
+      return permitsSummaryDisplay(latest, sessionId, 'inputSummary', identity) && progressProof !== null && summary.getCurrentVersion() === progressProof
+        && summaryReadingIdentity(value) === identity && value.policy.configurationRevision === latest.value.policy.configurationRevision
+        && (latest.value.records === null || latest.value.records.summary.countingScope === (value.scope.kind === 'assigned' ? 'assignment' : 'instance'))
+    }
+    return h(CompactInputProgress, { status: progress, authorized, labels: INPUT_DISCLOSURES, style: inputSummaryStyle,
+      buttonStyle: inputTextButtonStyle, openDetails: props.openDetails,
+      rightPanel: observation.value.policy.display.rightPanel && progress.state === 'ready' && progress.value.policy.display.rightPanel,
+      select: (category: InputDisclosure) => {
+        if (progress.state === 'ready' && authorized(progress.value)) setOpening({ category, reader: identity, cut: inputOpeningCut(progress.value) })
+      } })
+  }
+  return h(InputSnapshot, { ...props, key: recheck, recheck: recheck > 0 || opening !== null, summaryAvailable: true, summaryIdentity: identity,
+    readingControl: { reading, setReading, opening, clearOpening } })
 }
 function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation; readonly summaryAvailable: boolean; readonly summaryIdentity: string; readonly recheck: boolean; readonly readingControl: InputReadingControl }): ReactElement | null {
   const { observer, recheck } = props
@@ -1428,6 +1457,18 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const selected = selection?.category ?? null
   const fullReadFailed = observation.status === 'unknown' && observation.error !== null
     && observation !== FULL_READ_TIMEOUT && observation !== FULL_READ_PENDING
+  const select = (category: InputDisclosure): void => {
+    if (view !== null && currentInput(view)) setReading({ identity, cut, reader: summaryReadingIdentity(view), category, expandedKeys: [], scrollTop: 0,
+      decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
+  }
+  const { opening, clearOpening } = props.readingControl ?? {}
+  useLayoutEffect(() => {
+    if (opening == null || superseded) return
+    if (observation.status === 'ready' || fullReadFailed) {
+      if (shown && view !== null && inputOpeningCut(view) === opening.cut) select(opening.category)
+      clearOpening?.()
+    }
+  })
   useLayoutEffect(() => {
     if (reading === null || superseded) return
     if (observation.status === 'ready' && selection === null || fullReadFailed) {
@@ -1482,10 +1523,6 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     if (currentInput(view) && latest.status === 'ready' && summaryReadingIdentity(latest.value) === identityOfView && latest.value.policy.collaborationEnabled === true
       && latest.value.policy.display.inputSummary && latest.value.policy.display.rightPanel
       && (props.summary === undefined || currentSummaryPermits('inputSummary', identityOfView) && currentSummaryPermits('rightPanel', identityOfView))) props.openDetails()
-  }
-  const select = (category: InputDisclosure): void => {
-    if (currentInput(view)) setReading({ identity, cut, reader: identityOfView, category, expandedKeys: [], scrollTop: 0,
-      decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
   }
   const entrance = (category: InputDisclosure, text: string, direct = false): ReactElement => h('button', {
     key: category, type: 'button', ref: category === 'pending' ? pendingRef : undefined, 'data-input-entrance': category, 'aria-label': direct ? '直接查看记录核对' : INPUT_DISCLOSURES[category].entrance, 'aria-expanded': selected === category,
@@ -2776,11 +2813,12 @@ export async function apply(ctx: Context): Promise<void> {
       scoped.effect(() => navigation.publish(scoped), 'collaboration: native subagent navigation')
     })
     const observeSummary = (sessionId: string): SummaryObserver => summaries.observe(sessionId)
+    const readProgress: SummaryFace['readProgress'] = typeof remote.readInputProgress === 'function' ? (id, signal) => remote.readInputProgress!(id, signal) : undefined
     const visibility = new PolicyObserver(() => remote.readPolicy())
     ctx.effect(() => { void visibility.refresh(); return () => visibility.dispose() }, 'collaboration: committed policy visibility')
     const refreshAll = (): void => { void visibility.refresh(); summaries.refresh(undefined, true); observers.refreshAll(true) }
     ctx.effect(() => () => { summaries.dispose(); observers.dispose() }, 'collaboration: observations')
-    const face = (sessionId: string): SummaryFace => ({ recommendationPolicy, subagentNavigation: navigation.source, summary: observeSummary(sessionId), observe: () => observe(sessionId), openDetails: () => {
+    const face = (sessionId: string): SummaryFace => ({ recommendationPolicy, subagentNavigation: navigation.source, ...(readProgress === undefined ? {} : { readProgress }), summary: observeSummary(sessionId), observe: () => observe(sessionId), openDetails: () => {
       if (ctx.sidebarRight.mounted.getSnapshot() !== sessionId) return
       const snapshot = observeSummary(sessionId).getSnapshot()
       if (snapshot.status !== 'ready' || snapshot.value.sessionId !== sessionId || snapshot.value.policy.collaborationEnabled !== true || !snapshot.value.policy.display.rightPanel) return
