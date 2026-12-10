@@ -2,6 +2,7 @@ import type { DecisionPolicyReader, RecommendationOutcome } from './recommendati
 import type { WorkspaceControls } from './index.js';
 import type { InstrumentInstance } from './state.js';
 import type { InstrumentStorage } from './instrument-storage.js';
+import type { InputProgressRecords } from './remote-contract.js';
 import type { CleanupWriteProgress } from './versioned-storage.js';
 import type { InstrumentAuthor, InstrumentCommand, InstrumentEvent, WorkflowRecord, TicketRecord, TaskReferenceRecord, DecisionRecord, DecisionViewValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, Change } from './instrument-state.js';
 export type InstrumentScope = {
@@ -171,6 +172,10 @@ export declare class SessionInstruments {
     private refreshWriteContext;
     private applyResult;
     read(principal: string, sessionId: string, filter?: InstrumentFilter, signal?: AbortSignal): Promise<InstrumentSnapshot>;
+    private readonly observedRecords;
+    /** Full observed records: always reauthorize and check the actual source before
+     * reusing a projection of that exact parsed document and current reader/policy. */
+    readObserved(principal: string, sessionId: string, signal: AbortSignal): Promise<InstrumentSnapshot>;
     private currentCut;
     /** @internal Same authenticated, current source cut as readCurrent; projects only the selected collection. */
     readModelCurrent(principal: string, sessionId: string, selection: InstrumentModelCurrentSelection, signal?: AbortSignal): Promise<InstrumentModelCurrent>;
@@ -179,6 +184,9 @@ export declare class SessionInstruments {
     /** @internal Projection of one freshly authorized read cut. The Runtime owns both
      * authorization barriers; this source method has no Remote or model tool entry point. */
     readSummaryAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal?: AbortSignal): Promise<InstrumentSummary>;
+    /** @internal Fresh authorized cut supplied and revalidated by the UI Runtime read.
+     * Do not build registration proofs, decision views, policy support, or retained row histories. */
+    readInputProgressAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal: AbortSignal): Promise<InputProgressRecords>;
     apply(principal: string, sessionId: string, input: InstrumentCommand, signal?: AbortSignal, commit?: (write: () => Promise<boolean>) => Promise<boolean>): Promise<InstrumentApplyResult>;
     compact(principal: string, sessionId: string, input: InstrumentCompactInput, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<InstrumentCleanupResult>;
     purgeHistory(principal: string, sessionId: string, input: InstrumentPurgeHistoryInput, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<InstrumentCleanupResult>;

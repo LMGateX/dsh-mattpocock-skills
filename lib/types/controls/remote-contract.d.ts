@@ -1,7 +1,8 @@
 import type { SupervisionConfigIntent, SupervisionConfigSnapshot } from './supervision-config.js';
 import type { EffectivePolicy, PolicyIntent, PolicySnapshot } from './policy.js';
-import type { InstrumentSnapshot } from './instruments.js';
-import type { WindowSnapshot } from './windows.js';
+import type { InstrumentScope, InstrumentSnapshot } from './instruments.js';
+import type { WindowSnapshot, WindowUsageProjection } from './windows.js';
+import type { OwnerDecisionPolicyStatus } from './recommendation-contract.js';
 import type { ResourceView } from './resources.js';
 import type { InstrumentInstance } from './state.js';
 import type { TypertRemoteContribution } from '@deepseek-ai/dsh-typert-protocol';
@@ -10,7 +11,7 @@ import type { TicketWindowCommand } from './windows.js';
 import type { CreateWorktree, ResourceBusiness, RetireDisposition } from './resources.js';
 /** Shared by Host and Client; no Host SDK or Node imports enter the browser. */
 export declare const REMOTE_NAMESPACE: "mattpocockControls";
-export declare const REMOTE_METHODS: readonly ["readPolicy", "savePolicy", "readSupervisionConfig", "saveSupervisionConfig", "readSupervision", "listWorkspaces", "readSession", "readSummaries", "applyInstrument", "applyTicketWindow", "resourceAction", "grantPolicy", "historyAction", "worktreeAction"];
+export declare const REMOTE_METHODS: readonly ["readPolicy", "savePolicy", "readSupervisionConfig", "saveSupervisionConfig", "readSupervision", "listWorkspaces", "readSession", "readSummaries", "readInputProgress", "applyInstrument", "applyTicketWindow", "resourceAction", "grantPolicy", "historyAction", "worktreeAction", "readObservedSession"];
 export type RemoteMethod = typeof REMOTE_METHODS[number];
 export type HostJson = null | boolean | number | string | HostJson[] | {
     [key: string]: HostJson;
@@ -148,6 +149,48 @@ export interface SessionSummaryBatch {
 }
 export declare function parseSessionSummaryRequest(value: unknown): SessionSummaryRequest;
 export declare function parseSessionSummaryBatch(value: unknown): SessionSummaryBatch;
+/** Current input-dock facts only: counts and display labels, not actionable records or window rows. */
+export declare const INPUT_PROGRESS_RESPONSE_LIMIT: number;
+export interface InputProgressAxis {
+    readonly axisKey: string;
+    readonly label: string;
+    readonly counting: 'exclusive' | 'overlapping';
+    readonly unreported: number;
+    readonly statuses: readonly {
+        readonly statusKey: string;
+        readonly label: string;
+        readonly count: number;
+    }[];
+}
+export interface InputProgressRecords {
+    readonly summary: Pick<InstrumentSnapshot['summary'], 'countingScope' | 'totalTickets' | 'totalTaskReferences' | 'pendingUserDecisionCount' | 'awaitingImplementationCount'>;
+    readonly workflows: readonly {
+        readonly workflowId: string;
+        readonly lastActivity: number;
+        readonly ticketCount: number;
+        readonly referenceCount: number;
+        readonly axes: readonly InputProgressAxis[];
+    }[];
+    readonly needsRecordCheck: boolean;
+}
+export interface InputProgress extends Pick<SessionSummary, 'sessionId' | 'caller' | 'instance' | 'policy'> {
+    readonly policyGrants: {
+        readonly revision: number;
+    };
+    readonly scope: InstrumentScope;
+    readonly records: InputProgressRecords | null;
+    readonly windows: WindowUsageProjection | null;
+    readonly ownerDecisionPolicy?: {
+        readonly status: OwnerDecisionPolicyStatus;
+        readonly expiresAt: number | null;
+    };
+    readonly health: readonly {
+        readonly scope: 'records' | 'windows';
+        readonly status: 'unknown';
+        readonly reason: string;
+    }[];
+}
+export declare function parseInputProgress(value: unknown): InputProgress;
 export interface PolicyGrant {
     readonly sessionId: string;
     readonly enabled: boolean;
@@ -183,7 +226,9 @@ export interface ControlsRemote {
     readSupervision(sessionId: string, signal?: AbortSignal): Promise<HostJson>;
     listWorkspaces(): Promise<readonly WorkspaceRow[]>;
     readSession(sessionId: string, signal?: AbortSignal): Promise<HostJson>;
+    readObservedSession(request: ObservedSessionRequest, signal?: AbortSignal): Promise<ObservedSessionResult>;
     readSummaries(request: SessionSummaryRequest, signal?: AbortSignal): Promise<SessionSummaryBatch>;
+    readInputProgress?(sessionId: string, signal?: AbortSignal): Promise<InputProgress>;
     applyInstrument(sessionId: string, command: InstrumentCommand): Promise<HostJson>;
     applyTicketWindow(sessionId: string, command: TicketWindowCommand): Promise<HostJson>;
     resourceAction(sessionId: string, request: ResourceAction): Promise<HostJson>;
@@ -191,6 +236,24 @@ export interface ControlsRemote {
     historyAction(sessionId: string, request: HostJson, signal?: AbortSignal): Promise<HostJson>;
     worktreeAction(sessionId: string, request: HostJson): Promise<HostJson>;
 }
+/** A transfer hint only. Neither the request nor receipt grants access or carries a reader identity. */
+export interface ObservedSessionRequest {
+    readonly sessionId: string;
+    readonly token?: string;
+}
+type ObservedSessionEnvelope<T> = {
+    readonly status: 'current';
+    readonly sessionId: string;
+    readonly token: string | null;
+    readonly snapshot: T;
+} | {
+    readonly status: 'unchanged';
+    readonly sessionId: string;
+    readonly token: string;
+};
+export type ObservedSessionResult = ObservedSessionEnvelope<HostJson>;
+export declare function parseObservedSessionRequest(value: unknown): ObservedSessionRequest;
+export declare function parseObservedSessionEnvelope(value: unknown): ObservedSessionEnvelope<unknown>;
 export declare function parseHostJson(value: unknown): HostJson;
 /** Mount-local, weakly keyed representation cache. Only the strict validator above can
  * establish eligibility; a frozen root with mutable descendants never enters the cache.
@@ -203,3 +266,4 @@ export declare function parseRemoteTicketWindow(value: unknown): TicketWindowCom
 export declare function parseResourceAction(value: unknown): ResourceAction;
 /** The same strict contract is registered on Host and selected by Client $mount. */
 export declare const REMOTE_CONTRIBUTION: TypertRemoteContribution;
+export {};

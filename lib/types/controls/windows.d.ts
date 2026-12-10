@@ -1,4 +1,4 @@
-import type { WorkspaceControls } from './index.js';
+import type { SessionControlsView, WorkspaceControls } from './index.js';
 import type { InstrumentAuthority, InstrumentScope } from './instruments.js';
 import type { InstrumentInstance } from './state.js';
 import type { CleanupWriteProgress, VersionedTable } from './versioned-storage.js';
@@ -253,8 +253,16 @@ export interface ReceiptResult {
     readonly replayed: boolean;
     readonly ignored: boolean;
 }
+export interface WindowUsageProjection {
+    readonly T: WindowUsage;
+    readonly S: WindowUsage & {
+        readonly countKnown: boolean;
+        readonly depth: Pick<NativeRunningDepth, 'direct' | 'deeper' | 'unknown'> | null;
+    };
+}
 /** Object capability captured only by trusted construction; never serialize as a tool. */
 export interface WindowProgramPort {
+    readUsageAtCut(view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal): Promise<WindowUsageProjection>;
     readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows>;
     reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>;
     receipt(receipt: ExecutionReceipt): Promise<ReceiptResult>;

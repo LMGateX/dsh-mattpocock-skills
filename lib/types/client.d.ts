@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import type { ReactElement, SetStateAction } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { PluginConfigViewProps } from '@deepseek-ai/dsh-client-ui-plugin-manager/client';
@@ -12,7 +12,7 @@ import type { WindowSnapshot } from './controls/windows.js';
 import type { WorktreeBindingCurrent } from './controls/worktree-bindings.js';
 import type { WorktreeObservationView } from './controls/worktree-observations.js';
 import type { NativeExecutionView } from './controls/native-executions.js';
-import type { ControlsRemote as HostControlsRemote, HostCaller, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch } from './controls/remote-contract.js';
+import type { ControlsRemote as HostControlsRemote, HostCaller, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch, ObservedSessionRequest } from './controls/remote-contract.js';
 export declare const PACKAGE_NAME = "@lmgatex/dsh-mattpocock-skills";
 export declare const TAB_KIND = "mattpocock-collaboration";
 export declare const TAB_ID: string;
@@ -35,7 +35,7 @@ export interface WorkspaceChoice {
 }
 export type ClientSessionSnapshot = RuntimeSnapshot;
 type RemoteProjection<T> = {
-    [K in keyof T]: T[K] extends (...args: infer A) => Promise<infer R> ? (...args: A) => Promise<RemoteResult<R>> : never;
+    [K in keyof T]: NonNullable<T[K]> extends (...args: infer A) => Promise<infer R> ? (...args: A) => Promise<RemoteResult<R>> : never;
 };
 export type ControlsRemote = RemoteProjection<HostControlsRemote>;
 /** Additional UI boundary check: an arriving result must belong to the requested Session. */
@@ -49,6 +49,7 @@ export type Observation<T> = {
     readonly value: T;
     readonly error: null;
 };
+type FullObservationRead = (request: ObservedSessionRequest, signal: AbortSignal) => Promise<RemoteResult<unknown>>;
 interface InputReadIdentity {
     readonly identity: string;
     readonly scope: 'instance' | 'assignment' | null;
@@ -61,6 +62,7 @@ export declare class SessionObserver {
     private readonly takeReadSlot;
     private readonly waitForReadSlot?;
     private readonly getSummary?;
+    private readonly readObserved?;
     private state;
     private readonly listeners;
     private holds;
@@ -70,6 +72,9 @@ export declare class SessionObserver {
     private controller;
     private lastPolicy;
     private deadline;
+    private confirmation;
+    private expirationTimer;
+    private observedUnavailable;
     private inFlight;
     private cancelSlotRetry;
     private retryOnSettlement;
@@ -80,7 +85,7 @@ export declare class SessionObserver {
     private requestTarget;
     get pending(): number;
     getDisplay: () => EffectivePolicy["display"] | undefined;
-    constructor(sessionId: string, read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, takeReadSlot?: () => (() => void) | undefined, waitForReadSlot?: ((retry: () => void) => () => void) | undefined, getSummary?: (() => Observation<SessionSummary> | undefined) | undefined);
+    constructor(sessionId: string, read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, takeReadSlot?: () => (() => void) | undefined, waitForReadSlot?: ((retry: () => void) => () => void) | undefined, getSummary?: (() => Observation<SessionSummary> | undefined) | undefined, readObserved?: FullObservationRead | undefined);
     getSnapshot: () => Observation<ClientSessionSnapshot>;
     pendingInput: () => InputReadIdentity | undefined;
     subscribe: (listener: () => void) => (() => void);
@@ -91,9 +96,12 @@ export declare class SessionObserver {
     private reconcileInput;
     private currentGoal;
     catchUpVisible: () => void;
-    refresh: (invalidate?: boolean) => Promise<void>;
+    refresh: (invalidate?: boolean, renewOnly?: boolean) => Promise<void>;
     dispose(): void;
     private cancelRead;
+    private clearConfirmation;
+    private pollDelay;
+    private confirm;
     private arm;
     private clearTimer;
     private notify;
@@ -110,6 +118,7 @@ export declare class SessionObserverCache {
     private readonly idleTtlMs;
     private readonly maxIdle;
     private readonly getSummary?;
+    private readonly readObserved?;
     private readonly entries;
     private closed;
     private pending;
@@ -118,7 +127,7 @@ export declare class SessionObserverCache {
     private readonly onVisibility;
     private takeReadSlot;
     private waitForReadSlot;
-    constructor(read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, idleTtlMs?: number, maxIdle?: number, getSummary?: ((sessionId: string) => Observation<SessionSummary>) | undefined);
+    constructor(read: (sessionId: string, signal?: AbortSignal) => Promise<RemoteResult<unknown>>, intervalMs?: number, idleTtlMs?: number, maxIdle?: number, getSummary?: ((sessionId: string) => Observation<SessionSummary>) | undefined, readObserved?: FullObservationRead | undefined);
     get size(): number;
     observe(sessionId: string): SessionObservation;
     refreshAll(invalidate?: boolean): void;
@@ -139,6 +148,7 @@ export declare class SummaryObserver {
     private readonly scheduler;
     constructor(sessionId: string, scheduler: SummaryScheduler);
     getSnapshot: () => Observation<SessionSummary>;
+    getCurrentVersion: () => string | undefined;
     getDisplay: () => EffectivePolicy["display"] | undefined;
     getConfigurationRevision: () => number | undefined;
     subscribe: (listener: () => void) => (() => void);
@@ -166,6 +176,7 @@ export declare class SummaryScheduler {
     observe(sessionId: string): SummaryObserver;
     snapshot(sessionId: string): Observation<SessionSummary>;
     display(sessionId: string): EffectivePolicy['display'] | undefined;
+    currentVersion(sessionId: string): string | undefined;
     configurationRevision(sessionId: string): number | undefined;
     subscribe(sessionId: string, listener: () => void): () => void;
     retain(sessionId: string, priority?: SummaryPriority): () => void;
@@ -236,6 +247,7 @@ interface SummaryFace extends DecisionInputFace, SubagentFace, RecommendationPol
     readonly summary: SummaryObserver;
     readonly observe: () => SessionObservation;
     readonly openDetails: () => void;
+    readonly readProgress?: NonNullable<ControlsRemote['readInputProgress']>;
 }
 type HeaderProps = PropsRuntime<'conversation.session.header.utilities'> & SummaryFace;
 /** T is explicit bookkeeping; S tracking is not proof that all runtime work is known. */
@@ -266,6 +278,32 @@ export declare function ObservedHeaderEntry(props: PropsRuntime<'conversation.se
     readonly summaryIdentity?: string;
 }): ReactElement | null;
 export declare function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null;
+type InputDisclosure = 'T' | 'S' | 'pending' | 'awaiting';
+interface InputReadingPosition {
+    readonly category: InputDisclosure;
+    readonly reader: string;
+    readonly cut: string | null;
+    readonly identity: string;
+    readonly decisionKeys: readonly string[];
+    readonly expandedKeys: readonly string[];
+    readonly scrollTop: number;
+}
+type InputReadingUpdate = (update: SetStateAction<InputReadingPosition | null>) => void;
+interface InputOpening {
+    readonly category: InputDisclosure;
+    readonly reader: string;
+    readonly cut: string;
+    readonly returnFocus: boolean;
+}
+interface InputReadingControl {
+    readonly reading: InputReadingPosition | null;
+    readonly setReading: InputReadingUpdate;
+    readonly regionId?: string;
+    readonly opening?: InputOpening | null;
+    readonly clearOpening?: () => void;
+    readonly returnToCompact?: () => void;
+    readonly saveCompactFocus?: (category: InputDisclosure) => void;
+}
 interface NotificationReadingValue {
     readonly sessionId: string | null;
     readonly scope: string | null;
@@ -292,7 +330,10 @@ export declare function ObservedInputSummary(props: PropsRuntime<'conversation.i
     readonly summaryAvailable?: boolean;
     readonly summaryIdentity?: string;
     readonly summary?: SummaryObserver;
+    readonly assignedProof?: string | undefined;
     readonly inputPending?: boolean;
+    readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined;
+    readonly readingControl?: InputReadingControl;
 }): ReactElement | null;
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
 export declare function decisionAnswerCommand(records: InstrumentSnapshot, decision: DecisionRecord, answer: string, status: string, pending: boolean, awaitingImplementation: boolean, operationId: string): InstrumentCommand;

@@ -17,7 +17,7 @@ import type { NativeSubagentActivity, WindowStorage, TicketWindowCommand } from 
 import type { ResourceLifecycle, ResourceStorage } from './controls/resources.js';
 import type { VersionedStorage } from './controls/versioned-storage.js';
 import type { OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySnapshot, OwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js';
-import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch } from './controls/remote-contract.js';
+import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch, InputProgress, ObservedSessionResult } from './controls/remote-contract.js';
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
         'mattpocock-controls-notification': {
@@ -207,7 +207,9 @@ export interface RuntimeFacade {
     readOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<OwnerDecisionPolicySnapshot>;
     saveOwnerDecisionPolicy?(caller: HostCaller, sessionId: string, request: OwnerDecisionPolicySaveRequest, signal: AbortSignal): Promise<OwnerDecisionPolicySaveResult>;
     readSession(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<unknown>;
+    readObservedSession?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<RuntimeSnapshot>;
     readSummaries(caller: HostCaller, request: SessionSummaryRequest, signal: AbortSignal): Promise<SessionSummaryBatch>;
+    readInputProgress?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<InputProgress>;
     /** Operator-only audited owner read; callback must only read the audit source. */
     withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>;
     applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>;
@@ -313,6 +315,8 @@ export interface HostPorts {
     }>;
     /** Native host descendant activity for one owner session; the projected S count source. */
     nativeSubagentActivity(ownerSessionId: string, signal?: AbortSignal): Promise<NativeSubagentActivity>;
+    /** Preview-only: no observation permit, ledger mutation, or background reconciliation. */
+    nativeSubagentProgressActivity?(ownerSessionId: string, workspaceId: string, signal?: AbortSignal): NativeSubagentActivity;
     /** Node-reconciliation drifts for one owner; mechanical evidence, never a count source. */
     nativeSubagentDrift(ownerSessionId: string): readonly NativeCountDrift[];
     /** Open terminal-outcome items for one owner; the snapshot items the main agent must handle. */
@@ -376,6 +380,7 @@ export declare class MattPocockControlsService extends TypertRemoteService {
     private readonly supervision;
     private readonly lifecycle;
     private readonly sessionRepresentation;
+    private readonly observationTokens;
     constructor(ctx: Context, runtime: RuntimeFacade, ports: HostPorts, grants: VersionedStorage<PolicyGrants>, supervision: VersionedStorage<SupervisionConfigSnapshot>, lifecycle: {
         readonly signal: AbortSignal;
         track<T>(work: () => Promise<T>): Promise<T>;
@@ -390,7 +395,9 @@ export declare class MattPocockControlsService extends TypertRemoteService {
     savePolicy(intent: unknown, expectedRevision: unknown): Promise<PolicySnapshot>;
     listWorkspaces(): Promise<readonly WorkspaceRow[]>;
     readSession(sessionId: unknown, suppliedSignal?: AbortSignal): Promise<HostJson>;
+    readObservedSession(request: unknown, suppliedSignal?: AbortSignal): Promise<ObservedSessionResult>;
     readSummaries(request: unknown, suppliedSignal?: AbortSignal): Promise<SessionSummaryBatch>;
+    readInputProgress(sessionId: unknown, suppliedSignal?: AbortSignal): Promise<InputProgress>;
     applyInstrument(sessionId: unknown, command: unknown): Promise<HostJson>;
     applyTicketWindow(sessionId: unknown, command: unknown): Promise<HostJson>;
     historyAction(sessionId: unknown, request: unknown, suppliedSignal?: AbortSignal): Promise<HostJson>;
