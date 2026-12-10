@@ -272,6 +272,38 @@ test('cancelled pure summary read returns without blocking an independent queued
   } finally { permit.resolve(); await Promise.all([aborted, summary, model]) }
 })
 
+test('aborting an opened workspace status wait releases the summary FIFO to an earlier policy revocation', async t => {
+  const f = await mountedFixture(t, { enabledNativeCounter: true })
+  const { TypertGatewayService } = await loadSDK('@deepseek-ai/dsh-api-gateway')
+  const gateway = new TypertGatewayService(f.ctx, {}), workspace = f.ctx.workspaceRegistry.get('W')
+  const entered = deferred(), permit = deferred(), control = new AbortController()
+  const reason = new Error('cancel while workspace stat is pending'), status = workspace.status.bind(workspace)
+  let calls = 0, sourceSettled = false, saved, later
+  workspace.status = async () => {
+    if (++calls !== 1) return status()
+    entered.resolve(); await permit.promise; sourceSettled = true
+    throw new Error('late detached workspace stat failure')
+  }
+  const pending = f.runtime.readSummaries(operator, request('root'), control.signal)
+  const aborted = assert.rejects(pending, error => error === reason)
+  let writer, subsequent
+  try {
+    await Promise.race([entered.promise, pending.then(() => assert.fail('the summary must enter workspace status'))])
+    writer = f.runtime.savePolicy(operator, { ...policy(), extensionEnabled: false }, 1, signal()).then(value => { saved = value })
+    await settle() // enqueue the revocation before invoking the next authenticated read
+    subsequent = gateway.invoke({ namespace: 'mattpocockControls', method: 'readSummaries', args: { request: request('root') }, peer: f.peer, signal: signal() }).then(value => { later = value.rows[0] })
+    await settle()
+    assert.equal(calls, 1, 'later reads cannot enter the workspace source while the head holds the FIFO')
+    assert.equal(saved, undefined, 'revocation does not pass the live read')
+    control.abort(reason); await aborted; await settle()
+    assert.equal(sourceSettled, false, 'cancelling the wait does not settle native stat')
+    assert.equal(saved?.revision, 2, 'the already queued revocation proceeds before native stat settles')
+    assert.equal(later?.status, 'current')
+    assert.equal(later.summary.policy.collaborationEnabled, false, 'later authorization sees the revocation')
+    assert.equal(later.summary.records, null)
+  } finally { permit.resolve(); await Promise.all([aborted, writer, subsequent]) }
+})
+
 test('queued summary cancellation returns promptly without letting others pass a pending permission effect', async t => {
   const f = await fixture(t, { initialPolicy: policy() }), entered = deferred(), permit = deferred()
   const control = new AbortController(), reason = new Error('queued summary cancellation')

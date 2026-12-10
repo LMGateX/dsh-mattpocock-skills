@@ -1784,7 +1784,10 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
     async verifyWorkspace(workspaceId, signal) {
       signal?.throwIfAborted()
       const row = ctx.workspaceRegistry.get(WorkspaceId(id(workspaceId, 'workspaceId')))
-      const status = row === undefined ? undefined : await row.status().catch(error => { signal?.throwIfAborted(); throw error })
+      if (row === undefined) return false
+      // The installed WorkspaceEntity.status only stats this already-open row's path.
+      // Let cancellation unwind the permission turn, not the underlying native stat.
+      const status = await (signal === undefined ? row.status() : waitForAbort(signal, () => row.status()))
       signal?.throwIfAborted(); return status === 'ok'
     },
   }

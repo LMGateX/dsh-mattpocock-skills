@@ -428,8 +428,29 @@ export class SummaryScheduler {
     const hidden = documentHidden()
     if (hidden === this.hidden) return
     this.hidden = hidden
-    if (!hidden) { this.refresh(); return }
     const now = Date.now()
+    if (!hidden) {
+      // Timers can have been suspended while hidden. Honor each existing deadline
+      // before deciding which requests are still useful on return.
+      for (const flight of this.flights) this.expireFlight(flight, now)
+      for (const entry of this.entries.values()) if (entry.holds > 0) {
+        // The hidden cadence must not extend a confirmation once it is visible.
+        if (entry.state.status === 'ready') entry.readyUntil = Math.min(entry.readyUntil, entry.confirmedAt + this.delay(entry) + SUMMARY_READ_DEADLINE_MS)
+        this.expireConfirmation(entry, now)
+        if (entry.holds === 0) continue
+        const flight = entry.flight
+        if (flight !== undefined) {
+          const sharesBatch = this.isForeground(entry) && flight.members.length > 1
+          if (!sharesBatch && !flight.controller.signal.aborted) continue
+          // Only detach the logical result. The original transport may still
+          // serve list members and occupies its physical slot until settlement.
+          entry.flight = undefined
+          if (!flight.members.some(member => this.current(member, flight))) flight.controller.abort()
+        }
+        entry.due = now
+      }
+      this.arm(); return
+    }
     for (const entry of this.entries.values()) if (entry.holds > 0) {
       this.expireConfirmation(entry, now)
       // A hidden document may use the slower cadence, but visibility toggling
