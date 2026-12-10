@@ -234,6 +234,30 @@ test('built full observer renews only an unexpired baseline and reloads once aft
   assert.equal(row.getSnapshot().value, previous.value, 'no additional body or decode')
 })
 
+test('a routine full renewal waiting for capacity does not withdraw an unexpired confirmation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let wall = 0, available = true, retry
+  t.mock.method(Date, 'now', () => wall)
+  const calls = [], token = 'a'.repeat(32)
+  const row = new client.SessionObserver('A', () => assert.fail('legacy read must not be used'), 5000,
+    () => available ? () => {} : undefined, wake => { retry = wake; return () => { retry = undefined } }, undefined, (request, signal) => {
+      const task = Promise.withResolvers(); calls.push({ request, signal, task }); return task.promise
+    })
+  const release = row.retain(); t.after(() => { release(); row.dispose() })
+  calls[0].task.resolve(ok({ status: 'current', sessionId: 'A', token, snapshot: snapshot('A') })); await settle()
+  const initial = row.getSnapshot()
+  available = false; wall = 5000; t.mock.timers.tick(5000)
+  assert.equal(calls.length, 1)
+  assert.equal(typeof retry, 'function')
+  assert.strictEqual(row.getSnapshot(), initial, 'waiting for the physical slot is not a failed read')
+  wall = 15_000; t.mock.timers.tick(10_000)
+  assert.equal(row.getSnapshot().status, 'unknown', 'the original confirmation deadline still applies')
+  available = true; retry()
+  assert.deepEqual(calls[1].request, { sessionId: 'A' }, 'reacquire fresh bytes after expiry')
+  calls[1].task.resolve(ok({ status: 'current', sessionId: 'A', token, snapshot: snapshot('A') })); await settle()
+  assert.equal(row.getSnapshot().status, 'ready')
+})
+
 test('built conditional observers keep physical slots and cannot resume a last-release baseline', async t => {
   const token = 'b'.repeat(32), calls = []
   const cache = new client.SessionObserverCache(() => assert.fail('legacy read must not be used'), 0, 0, 0, undefined, (request, control) => {

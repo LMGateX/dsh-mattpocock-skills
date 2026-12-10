@@ -244,7 +244,10 @@ export class SessionObserver {
     if (releaseSlot === undefined) {
       if (localSlot) this.cancelSlotRetry = this.waitForReadSlot?.(() => { void this.refresh(invalidate, renewOnly) })
       this.retryOnSettlement = !localSlot && this.inputGoal !== undefined
-      if (this.inputGoal === undefined) this.publish(FULL_READ_PENDING); else this.notify()
+      // Routine capacity wait is not loss of the current cut. Its original
+      // expiry timer stays armed; invalidation or an unproved read still fails closed.
+      const waitingOnCurrent = renewOnly && !invalidate && this.confirmation !== undefined && this.state.status === 'ready'
+      if (this.inputGoal === undefined && !waitingOnCurrent) this.publish(FULL_READ_PENDING); else this.notify()
       if (this.cancelSlotRetry === undefined && !this.retryOnSettlement) this.arm()
       return
     }
