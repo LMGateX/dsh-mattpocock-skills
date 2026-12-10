@@ -238,8 +238,14 @@ export interface ReceiptResult {
   readonly replayed: boolean
   readonly ignored: boolean
 }
+export interface WindowUsageProjection {
+  readonly T: WindowUsage
+  readonly S: WindowUsage & { readonly countKnown: boolean; readonly depth: Pick<NativeRunningDepth, 'direct' | 'deeper' | 'unknown'> | null }
+}
+
 /** Object capability captured only by trusted construction; never serialize as a tool. */
 export interface WindowProgramPort {
+  readUsageAtCut(view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal): Promise<WindowUsageProjection>
   readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows>
   reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>
   receipt(receipt: ExecutionReceipt): Promise<ReceiptResult>
@@ -812,6 +818,7 @@ export class SessionWindows {
       reconcileKnowledge: (principal: string, sessionId: string, observation: RuntimeObservation) => this.#knowledge(principal, sessionId, observation),
       compactHistory: (principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#compact(principal, sessionId, request, signal, progress),
       purgeHistory: (principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#purge(principal, sessionId, request, signal, progress),
+      readUsageAtCut: (view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal) => this.#readUsageAtCut(view, activity, signal),
       readModelRows: (principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal) => this.#readModelRows(principal, sessionId, selection, signal) }))
   }
   async read(principal: string, sessionId: string, signal?: AbortSignal): Promise<WindowSnapshot> {
@@ -821,8 +828,8 @@ export class SessionWindows {
   }
   /** @internal Runtime owns both authorization barriers. This read never projects
    * a ticket, execution or window history row. */
-  async readUsageAtCut(view: SessionControlsView, signal: AbortSignal): Promise<{ T: WindowUsage; S: WindowUsage & { countKnown: boolean; depth: Pick<NativeRunningDepth, 'direct' | 'deeper' | 'unknown'> | null } }> {
-    const native = await this.#nativeCount(view.instance.ownerSessionId, signal)
+  async #readUsageAtCut(view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal): Promise<WindowUsageProjection> {
+    const native = activity === undefined ? { known: false, running: 0, total: 0, reason: 'native-subagent-activity-unavailable', depth: null } : parseNativeActivity(activity)
     const document = await this.#load(view.instance, signal)
     const { T, S } = this.#usage(document, view.policy, native)
     const depth = S.depth === null ? null : { direct: S.depth.direct, deeper: S.depth.deeper, unknown: S.depth.unknown }

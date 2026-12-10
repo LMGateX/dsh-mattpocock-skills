@@ -1009,20 +1009,28 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   // This route has its own authorization barriers and never enters snapshot(), history,
   // native replay, resource inspection or the model-consumption frontier.
   const inputProgress=(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<InputProgress>=>queue.read(signal,async()=>{
+    const conflict=()=>new ControlsError('revision-conflict','input progress authorization changed during read')
     const readCut=async()=>{
+      const live=caller.kind==='agent'?ports.liveAgent(sessionId):undefined, liveSession=live?.session
+      if(caller.kind==='agent'&&live===undefined)denied('input progress requires the actual live reader')
       await check(caller,sessionId,signal,false)
       const view=policyView(await controls.readSession(caller.principalId,sessionId,signal))
+      const instanceId=view.instance.instrumentInstanceId, epoch=snapshotAuthority.epoch(instanceId)
+      if(authorityWriting(instanceId))throw conflict()
       const p=ports.readSessionPolicy===undefined?view.policy:await readSessionPolicy(sessionId,signal)
-      if(p===undefined||!p.workspaceVerified)throw new ControlsError('unknown-workspace','input-progress-policy-unavailable')
+      if(p===undefined)throw new ControlsError('unknown-workspace','input-progress-policy-unavailable')
       if(p.controlWorkspaceId!==view.instance.controlWorkspaceId)throw new ControlsError('association-conflict','input progress policy workspace does not match the association')
-      if(!p.collaborationEnabled||!p.display.inputSummary)throw new ControlsError('feature-disabled','input progress display is disabled')
-      if(!view.policy.workspaceVerified)throw new ControlsError('unknown-workspace','input-progress-association-unverified')
+      if(!p.extensionEnabled||!p.workspaceEnabled||!p.skillsEnabled||!p.display.inputSummary)throw new ControlsError('feature-disabled','input progress display is disabled')
+      if(!p.workspaceVerified||!view.policy.workspaceVerified)throw new ControlsError('unknown-workspace','input-progress-policy-unavailable')
+      if(!p.collaborationEnabled||p.configurationRevision!==view.policy.configurationRevision)throw conflict()
       const permission=await scope(caller.principalId,sessionId,view,signal)
       const grants=await waitForAbort(signal,()=>ports.readPolicyGrants())
       signal.throwIfAborted()
-      const live=caller.kind==='agent'?ports.liveAgent(sessionId):undefined
-      if(caller.kind==='agent'&&live===undefined)denied('input progress requires the actual live reader')
-      return {view,p,permission,grantRevision:grants.revision,live}
+      // Assignment CAS can start outside the read queue. A matching value alone cannot
+      // prove that a concurrent revocation did not cross the cut (including A→B→A).
+      if(authorityWriting(instanceId)||snapshotAuthority.epoch(instanceId)!==epoch
+        ||live!==undefined&&(ports.liveAgent(sessionId)!==live||live.session!==liveSession))throw conflict()
+      return {view,p,permission,grantRevision:grants.revision,live,liveSession,epoch}
     }
     const before=await readCut(), {view,p,permission}=before
     const health:InputProgress['health'][number][]=[]
@@ -1039,17 +1047,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const windowUsage=await covered('windows',async()=>{
       await ports.prepareConsumptionStorage?.('windows')
       signal.throwIfAborted()
-      return windows.readUsageAtCut({...view,policy:p},signal)
+      const native=ports.nativeSubagentProgressActivity?.(view.instance.ownerSessionId,view.instance.controlWorkspaceId,signal)
+      return windowsProgram.readUsageAtCut({...view,policy:p},native,signal)
     })
     const {status,expiresAt}=await readOwnerPolicy({...view,policy:p},signal)
     const after=await readCut()
-    const key=(cut:typeof before)=>canonical([cut.view.instance,cut.view.association,cut.view.documentRevision,cut.p,cut.permission,cut.grantRevision])
-    if(before.live!==after.live||key(before)!==key(after))throw new ControlsError('revision-conflict','input progress authorization changed during read')
+    const key=(cut:typeof before)=>canonical([cut.view.instance,cut.view.association,cut.view.documentRevision,cut.p,cut.permission,cut.grantRevision,cut.epoch])
+    if(before.live!==after.live||before.liveSession!==after.liveSession||key(before)!==key(after))throw conflict()
     signal.throwIfAborted()
+    const recommendationStatus=status==='active'&&expiresAt!==null&&expiresAt<=now()?'expired':status
     const policy={configurationRevision:p.configurationRevision,controlWorkspaceId:p.controlWorkspaceId,workspaceVerified:p.workspaceVerified,
       extensionEnabled:p.extensionEnabled,workspaceEnabled:p.workspaceEnabled,collaborationEnabled:p.collaborationEnabled,display:p.display}
     return parseInputProgress({sessionId,caller,instance:view.instance,policy,policyGrants:{revision:before.grantRevision},scope:permission,
-      records,windows:windowUsage,ownerDecisionPolicy:{status,expiresAt},health})
+      records,windows:windowUsage,ownerDecisionPolicy:{status:recommendationStatus,expiresAt},health})
   }).catch(error=>{signal.throwIfAborted();throw error})
 
   /** Model recovery is deliberately separate from snapshot(): no historical projection/capture. */

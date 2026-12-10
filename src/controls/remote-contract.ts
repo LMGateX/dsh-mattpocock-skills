@@ -4,7 +4,7 @@ import type { SupervisionConfigIntent, SupervisionConfigSnapshot } from './super
 import type { EffectivePolicy, PolicyIntent, PolicySnapshot } from './policy.js'
 import { parseInstrumentCommand } from './instrument-state.js'
 import type { InstrumentScope, InstrumentSnapshot } from './instruments.js'
-import type { WindowSnapshot, WindowUsage } from './windows.js'
+import type { WindowSnapshot, WindowUsage, WindowUsageProjection } from './windows.js'
 import type { OwnerDecisionPolicyStatus } from './recommendation-contract.js'
 import type { ResourceView } from './resources.js'
 import type { InstrumentInstance } from './state.js'
@@ -182,10 +182,7 @@ export interface InputProgress extends Pick<SessionSummary, 'sessionId' | 'calle
   readonly policyGrants: { readonly revision: number }
   readonly scope: InstrumentScope
   readonly records: InputProgressRecords | null
-  readonly windows: null | {
-    readonly T: WindowUsage
-    readonly S: WindowUsage & { readonly countKnown: boolean; readonly depth: null | { readonly direct: number; readonly deeper: number; readonly unknown: number } }
-  }
+  readonly windows: WindowUsageProjection | null
   readonly ownerDecisionPolicy?: { readonly status: OwnerDecisionPolicyStatus; readonly expiresAt: number | null }
   readonly health: readonly { readonly scope: 'records' | 'windows'; readonly status: 'unknown'; readonly reason: string }[]
 }
@@ -215,7 +212,7 @@ export function parseInputProgress(value: unknown): InputProgress {
     record(s, 'progress assigned scope', ['kind', 'workflowId', 'ticketIds'])
     if (s.kind !== 'assigned') invalid('invalid progress scope')
     const workflowId = s.workflowId === null ? null : id(s.workflowId, 'progress assigned workflow')
-    const ticketIds = summaryArray(s.ticketIds, 'progress assigned tickets', 256).map(value => id(value, 'progress ticket'))
+    const ticketIds = summaryArray(s.ticketIds, 'progress assigned tickets', INPUT_PROGRESS_RESPONSE_LIMIT).map(value => id(value, 'progress ticket'))
     if ((workflowId === null && ticketIds.length !== 0) || new Set(ticketIds).size !== ticketIds.length) invalid('inconsistent progress assignment')
     scope = { kind: s.kind, workflowId, ticketIds }
   }

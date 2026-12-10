@@ -1088,6 +1088,22 @@ class NativeRunningCounter {
       void this.#serial(owner, () => this.#classifySuspect(owner, run, token, runId, runIdFact, generation, currentSource, permit)).catch(() => undefined)
     }
   }
+  /** Passive input-dock count. The Runtime has already proved the current owner/workspace.
+   * Never establish an observation permit, seed run ledgers or request background work here. */
+  readProgress(owner: string, workspace: string, signal?: AbortSignal): NativeSubagentActivity {
+    signal?.throwIfAborted()
+    const live = this.#liveIndex(), permit = this.#active(owner)
+    const retained = permit !== undefined && permit.workspaceId === workspace && permit.liveOwner?.deref() === live.get(owner)
+      ? this.#members.get(owner) : undefined
+    const available = this.#lister() !== undefined
+    if (!available && retained === undefined) return { known: false, running: 0, total: 0,
+      reason: 'native-subagent-service-unavailable', depth: this.#depthStructure(owner, new Set(), live) }
+    const membership = retained ?? { ids: new Set<string>(), total: 0, known: false, reason: 'native-subagent-membership-unestablished' }
+    const proof = this.#runtimeMembership(owner, membership, live)
+    const running = new Set([...proof.ids].filter(id => live.get(id)?.status === 'running'))
+    const reason = !available ? 'native-subagent-service-unavailable' : proof.reason ?? (membership.known ? null : membership.reason ?? 'native-subagent-membership-unproven')
+    return { known: reason === null, running: running.size, total: Math.max(membership.total, running.size), reason, depth: this.#depthStructure(owner, running, live) }
+  }
   async read(ownerSessionId: string, signal?: AbortSignal): Promise<NativeSubagentActivity> {
     const owner = id(ownerSessionId, 'ownerSessionId')
     const permit = await this.#permitForRead(owner, signal)
@@ -1513,6 +1529,8 @@ export interface HostPorts {
   nativeActivity(sessionId: string): Promise<{ readonly known: boolean; readonly reason: string | null; readonly liveAgents: readonly Agent[] }>
   /** Native host descendant activity for one owner session; the projected S count source. */
   nativeSubagentActivity(ownerSessionId: string, signal?: AbortSignal): Promise<NativeSubagentActivity>
+  /** Preview-only: no observation permit, ledger mutation, or background reconciliation. */
+  nativeSubagentProgressActivity?(ownerSessionId: string, workspaceId: string, signal?: AbortSignal): NativeSubagentActivity
   /** Node-reconciliation drifts for one owner; mechanical evidence, never a count source. */
   nativeSubagentDrift(ownerSessionId: string): readonly NativeCountDrift[]
   /** Open terminal-outcome items for one owner; the snapshot items the main agent must handle. */
@@ -1940,9 +1958,13 @@ export class MattPocockControlsService extends TypertRemoteService {
       await this.ports.authorizeCaller(caller, sid, signal)
       signal.throwIfAborted()
       if (this.runtime.readInputProgress === undefined) throw new ControlsError('feature-disabled', 'input progress unavailable')
-      const progress = await this.runtime.readInputProgress(caller, sid, signal)
+      const progress = parseInputProgress(await this.runtime.readInputProgress(caller, sid, signal))
       signal.throwIfAborted()
-      return parseInputProgress(progress)
+      if (progress.sessionId !== sid || progress.caller.kind !== caller.kind
+        || progress.caller.principalId !== caller.principalId || progress.caller.sessionId !== caller.sessionId) {
+        throw new ControlsError('association-conflict', 'input progress differs from the authenticated request')
+      }
+      return progress
     }, suppliedSignal)
   }
   applyInstrument(sessionId: unknown, command: unknown): Promise<HostJson> { return this.run(async (caller, signal) => {
@@ -2678,6 +2700,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         return { known: activity.known, reason: activity.reason, liveAgents: activity.reason === NATIVE_POLICY_UNAVAILABLE ? [] : ctx.agents.list() }
       },
       nativeSubagentActivity(sessionId, signal) { return readNativeActivity(sessionId, signal) },
+      nativeSubagentProgressActivity(owner, workspace, signal) { return nativeCounter.readProgress(owner, workspace, signal) },
       nativeSubagentDrift(sessionId) { return nativeCounter.driftFacts(sessionId) },
       nativeSubagentStops(sessionId) { return nativeCounter.stops(sessionId) },
       nativeSubagentCountRevision(sessionId) { return nativeCounter.revision(sessionId) },
