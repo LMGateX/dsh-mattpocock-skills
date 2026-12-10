@@ -237,17 +237,38 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   const liveIdentities=new WeakMap<object,number>()
   let nextLiveIdentity=0
   const liveIdentity=(value:object):number=>{let token=liveIdentities.get(value);if(token===undefined){token=++nextLiveIdentity;liveIdentities.set(value,token)}return token}
+  type LiveHeader=Agent['session']['header']
+  const staticHeaderKeys=['version','createdAt','cwd','isSeeded'] as const
+  type StaticLiveHeader=Pick<LiveHeader,Exclude<typeof staticHeaderKeys[number],'cwd'>>&{readonly cwd?:LiveHeader['cwd']}
+  const immutableLiveHeaders=new WeakSet<LiveHeader>()
+  const captureStaticLiveHeader=(header:LiveHeader):StaticLiveHeader=>{
+    if(immutableLiveHeaders.has(header))return header
+    // A top-level freeze is not enough: accessor-backed or inherited values can change.
+    if(Object.isFrozen(header)&&staticHeaderKeys.every(key=>{
+      const field=Object.getOwnPropertyDescriptor(header,key)
+      if(field===undefined||!('value' in field))return false
+      const kind=typeof field.value
+      return kind==='undefined'||kind==='string'||kind==='number'||kind==='boolean'
+    })){immutableLiveHeaders.add(header);return header}
+    return {version:header.version,createdAt:header.createdAt,cwd:header.cwd,isSeeded:header.isSeeded}
+  }
+  interface LiveCutRow {
+    readonly agent:object;readonly session:object;readonly sessionId:Agent['session']['id'];readonly headerId:LiveHeader['id']
+    readonly parent:LiveHeader['parentSession'];readonly origin:LiveHeader['origin'];readonly status:Agent['status']
+    readonly header:StaticLiveHeader;token?:readonly unknown[]
+  }
   const captureLiveCut=(owner:string)=>{
-    // Copy every field synchronously. Only this temporary cut holds the whole live index;
-    // cache entries keep a digest and the registry IDs that their bodies actually used.
+    // Enumerate even on a hot read: ownership can change without lifecycle events.
+    // Copy mutable fields at A/B, including for dependencies the body may discover later.
+    // Only this temporary cut borrows object identities; it never rereads their mutable fields.
     const live=new Map<string,Agent>()
-    const rows=new Map<string,{readonly parent:string|undefined;readonly origin:string|undefined;readonly token:readonly unknown[]}>()
+    const rows=new Map<string,LiveCutRow>()
     let reusable=true
     for(const agent of ports.liveAgents()){
-      const session=agent.session,header=session.header,sid=String(agent.id)
-      if(rows.has(sid)||String(header.id)!==sid)reusable=false
+      const session=agent.session,header=session.header,sid=String(agent.id),headerId=header.id
+      if(rows.has(sid)||String(headerId)!==sid)reusable=false
       live.set(sid,agent)
-      rows.set(sid,{parent:header.parentSession,origin:header.origin,token:[sid,liveIdentity(agent),liveIdentity(session),session.id,header.id,header.version,header.createdAt,header.cwd,header.isSeeded,header.origin,header.parentSession,agent.status]})
+      rows.set(sid,{agent,session,sessionId:session.id,headerId,parent:header.parentSession,origin:header.origin,status:agent.status,header:captureStaticLiveHeader(header)})
     }
     // The counter and projection sample the same live object index only within this checkpoint.
     const countState=ports.nativeSubagentCountState?.(owner,live)
@@ -305,8 +326,14 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const countRevision=ports.nativeSubagentCountRevision?.(owner)??0
     const countToken=countState===undefined?null:[countState.revision,countState.known,countState.reason,countState.available,members,countState.liveMembershipToken??null]
     const capabilities=Object.entries(ports.capabilities).map(([key,value])=>[key,value])
+    const rowToken=(sid:string):readonly unknown[]|null=>{
+      const row=rows.get(sid)
+      if(row===undefined)return null
+      const h=row.header
+      return row.token??=[sid,liveIdentity(row.agent),liveIdentity(row.session),row.sessionId,row.headerId,h.version,h.createdAt,h.cwd,h.isSeeded,row.origin,row.parent,row.status]
+    }
     const token=(dependencies:readonly string[]):string=>sourceVersion([countRevision,countToken,capabilities,
-      [...new Set([...related,...dependencies,...(reusable?[]:[...rows.keys()].filter(sid=>!foreign?.has(sid)))])].sort().map(sid=>[sid,rows.get(sid)?.token??null])])
+      [...new Set([...related,...dependencies,...(reusable?[]:[...rows.keys()].filter(sid=>!foreign?.has(sid)))])].sort().map(sid=>[sid,rowToken(sid)])])
     return {reusable,token}
   }
   const touchState=(instanceId?:string):void=>{project.touch(instanceId);modelEpoch.touch(instanceId)}

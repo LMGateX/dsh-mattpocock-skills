@@ -1621,8 +1621,31 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
     readonly identity?: unknown
     stat(id: SessionId, options?: { readonly signal?: AbortSignal }): Promise<StoredSnapshot | undefined>
   }
-  interface ColdIdentity { readonly persistence: symbol; readonly revision: string; readonly fingerprint: string; readonly facts: IdentityFacts }
-  const coldIdentities = new Map<string, ColdIdentity>()
+  interface ColdIdentity { readonly persistence: symbol; readonly revision: string; readonly fingerprint: string; readonly facts: IdentityFacts; hits: number }
+  // Two bounded tiers keep the 96-member polling cohort plus headroom in either tier.
+  // Require reuse beyond a short distinct-ID window, or enough repeated hits to also
+  // serve a small recurring cohort. Immediate and interleaved ancestor checks within
+  // one item should not promote one-use scan entries.
+  const COLD_IDENTITY_TIER_MAX = 128
+  const COLD_RECENT_MAX = 16
+  const COLD_PROMOTION_HITS = 8
+  const coldProbation = new Map<string, ColdIdentity>()
+  const coldProtected = new Map<string, ColdIdentity>()
+  const coldRecent = new Set<string>()
+  const noteColdUse = (sessionId: string): boolean => {
+    const recent = coldRecent.delete(sessionId)
+    coldRecent.add(sessionId)
+    if (coldRecent.size > COLD_RECENT_MAX) coldRecent.delete(coldRecent.values().next().value!)
+    return recent
+  }
+  const deleteColdIdentity = (sessionId: string): void => {
+    coldProbation.delete(sessionId)
+    coldProtected.delete(sessionId)
+  }
+  const rememberColdIdentity = (tier: Map<string, ColdIdentity>, sessionId: string, value: ColdIdentity): void => {
+    tier.set(sessionId, value)
+    if (tier.size > COLD_IDENTITY_TIER_MAX) tier.delete(tier.keys().next().value!)
+  }
   interface LiveIdentity {
     readonly session: WeakRef<Agent['session']>; readonly agent: WeakRef<Agent> | undefined
     readonly seq: number; readonly fingerprint: string; readonly facts: IdentityFacts
@@ -1655,7 +1678,7 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
     signal?.throwIfAborted()
     const live = liveSource(sessionId)
     if (live !== undefined) {
-      coldIdentities.delete(sessionId)
+      deleteColdIdentity(sessionId)
       return Object.freeze({ header: checkedHeader(sessionId, live.header), events: EMPTY_EVENTS, live: true })
     }
     const snapshot = await storedSnapshot(sessionId, signal)
@@ -1691,7 +1714,7 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
     const sessionId = SessionId(id(raw, 'sessionId'))
     const live = liveSource(sessionId)
     if (live !== undefined) {
-      coldIdentities.delete(sessionId)
+      deleteColdIdentity(sessionId)
       const header = checkedHeader(sessionId, live.header), key = fingerprint(header)
       const agent = ctx.agents.get(sessionId), seq = live.seq
       const cached = liveIdentities.get(sessionId)
@@ -1717,9 +1740,17 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
     if (persistencePort()?.identity !== identity || liveSource(sessionId) !== undefined) deny('session source changed during identity stat')
     const sourceRevision = snapshot?.revision
     const key = snapshot === undefined ? undefined : fingerprint(snapshot.header)
-    const cached = coldIdentities.get(sessionId)
-    if (snapshot !== undefined && typeof identity === 'symbol' && typeof sourceRevision === 'string' && sourceRevision.length > 0 && cached?.persistence === identity && cached.revision === sourceRevision && cached.fingerprint === key) return cached.facts
-    coldIdentities.delete(sessionId)
+    const protectedIdentity = coldProtected.get(sessionId)
+    const cached = protectedIdentity ?? coldProbation.get(sessionId)
+    if (snapshot !== undefined && typeof identity === 'symbol' && typeof sourceRevision === 'string' && sourceRevision.length > 0 && cached?.persistence === identity && cached.revision === sourceRevision && cached.fingerprint === key) {
+      const recent = noteColdUse(sessionId)
+      if (protectedIdentity !== undefined || !recent || ++cached.hits >= COLD_PROMOTION_HITS) {
+        deleteColdIdentity(sessionId)
+        rememberColdIdentity(coldProtected, sessionId, cached)
+      }
+      return cached.facts
+    }
+    deleteColdIdentity(sessionId)
     // Owner classification needs no log. A child always folds its current OWN descriptor
     // at least once; retained associations can never hide a malformed current descriptor.
     if (snapshot !== undefined && snapshot.header.origin !== 'subagent') return { header: checkedHeader(sessionId, snapshot.header), hasDescriptor: false }
@@ -1737,8 +1768,10 @@ export function createHostAuthority(ctx: Context, storage: ControlsStorage, gran
       if (snapshot !== undefined && typeof identity === 'symbol' && typeof sourceRevision === 'string' && sourceRevision.length > 0 && observed.source === 'prepared' && observed.revision === sourceRevision && fingerprint(header) === key) {
         const after = await storedSnapshot(sessionId, signal)
         if (persistencePort()?.identity !== identity || after?.revision !== sourceRevision || fingerprint(after.header) !== key || liveSource(sessionId) !== undefined) deny('session source changed while verifying identity')
-        coldIdentities.set(sessionId, { persistence: identity, revision: sourceRevision, fingerprint: key, facts })
-        while (coldIdentities.size > IDENTITY_CACHE_MAX) coldIdentities.delete(coldIdentities.keys().next().value as string)
+        // The observation may have been concurrent with another validated hit.
+        deleteColdIdentity(sessionId)
+        rememberColdIdentity(coldProbation, sessionId, { persistence: identity, revision: sourceRevision, fingerprint: key, facts, hits: 0 })
+        noteColdUse(sessionId)
       }
       return facts
     } finally { observation[Symbol.dispose]() }
