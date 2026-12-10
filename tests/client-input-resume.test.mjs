@@ -123,3 +123,63 @@ test('a ready lightweight result never recovers shared old full bytes while the 
   assert.doesNotMatch(f.summarySection().textContent, /Native fixture decision/)
   f.checkComposer()
 })
+for (const transition of ['explicit OFF', 'denied', 'offline', 'different reader', 'different assigned tickets', 'closed by the user', 'new registry', 'different Session', 'unmounted']) {
+  test('the native input does not reopen a previous disclosure after ' + transition, native, async t => {
+    const initial = snapshot()
+    if (transition === 'different assigned tickets') {
+      initial.records.scope = { kind: 'assigned', workflowId: 'fixture', ticketIds: ['prior'] }
+      initial.records.summary.countingScope = 'assignment'
+    }
+    const f = await fixture(t, initial), { instance } = f
+    await act(() => f.summarySection().querySelector(entry).click())
+    assert.ok(f.region())
+    if (transition === 'closed by the user') await act(() => f.region().querySelector('[aria-label="关闭详情"]').click())
+    if (transition === 'offline') instance.summaryFailure = true
+    await f.advance(5_000)
+    if (transition === 'explicit OFF') {
+      const off = structuredClone(initial)
+      off.policy.display.inputSummary = false
+      await f.reply(instance, { sessionId: initial.sessionId, status: 'current', version: 'b'.repeat(64), summary: summary(off) })
+    } else if (transition !== 'offline') {
+      await f.reply(instance, { sessionId: initial.sessionId, status: 'unavailable',
+        reason: transition === 'denied' ? 'permission-denied' : 'summary-policy-unavailable' })
+    }
+    assert.equal(f.summarySection(), null)
+    f.checkComposer()
+    instance.summaryFailure = false
+    let current = instance
+    if (transition === 'different reader') {
+      const view = structuredClone(initial); view.caller.principalId = 'different-user'; instance.view = view
+    } else if (transition === 'different assigned tickets') {
+      const view = structuredClone(initial); view.records.scope.ticketIds = ['new']; instance.view = view
+    } else if (transition === 'new registry') {
+      current = await activation(initial); current.summaryMode = 'pending'; await f.render(current)
+    } else if (transition === 'different Session') {
+      instance.view = snapshot('different-session'); await f.render(instance, instance.view.sessionId)
+    } else if (transition === 'unmounted') {
+      await f.render(instance, instance.view.sessionId, false); await f.render()
+    }
+    await f.advance(10_000); await f.reply(current)
+    assert.ok(f.summarySection()?.querySelector(entry), 'authorized collapsed summary returns')
+    assert.equal(f.region(), null)
+    assert.doesNotMatch(f.summarySection().textContent, /Native fixture decision/)
+    f.checkComposer()
+  })
+}
+
+test('an unavailable decision is removed from the resumed position and does not reopen if it later returns', native, async t => {
+  const f = await fixture(t), { instance } = f
+  await act(() => f.summarySection().querySelector(entry).click())
+  await act(() => f.region().querySelector('[data-decision-item] summary').click())
+  const original = instance.view
+  const missing = structuredClone(original); missing.records.decisions = []
+  for (const [i, next] of [missing, original].entries()) {
+    await f.advance(5_000 + i * 10_000)
+    await f.reply(instance, { sessionId: original.sessionId, status: 'unavailable', reason: 'summary-policy-unavailable' })
+    instance.view = next
+    await f.advance(10_000 + i * 10_000); await f.reply()
+    assert.equal(f.region()?.getAttribute('aria-label'), '待你裁决详情')
+    assert.equal(f.region().querySelector('[data-decision-item]'), null)
+    f.checkComposer()
+  }
+})
