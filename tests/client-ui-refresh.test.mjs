@@ -197,6 +197,17 @@ for (const recommendation of ['建议选择 B，因为更安全', 'duplicate', '
   assert.match(region(ui.container, 'pending').textContent, /未指向唯一选项.*未标记推荐/)
 })
 
+test('a choice without a recorded recommendation says so without marking any option', async t => {
+  const view = decisionView()
+  delete view.records.decisions[0].value.recommendation
+  const ui = await mount(t, view)
+  await click(entry(ui.container, 'pending'))
+  const choices = region(ui.container, 'pending')
+  assert.match(choices.textContent, /未记录推荐选项/)
+  assert.deepEqual([...choices.querySelectorAll('[data-decision-option]')].map(node => node.dataset.decisionOption), ['A', 'B', 'C'])
+  assert.doesNotMatch(choices.textContent, /推荐 ·/)
+})
+
 test('summary deadline withdraws the collaboration section without verified eligibility', async t => {
   const ui = await mount(t)
   const section = named(ui.container, '协作进度摘要')

@@ -1301,10 +1301,10 @@ function markedDecisionOption(value: DecisionRecord['value']) {
   const matches = recommendation ? (value.options ?? []).filter(option => option.key === recommendation || option.label === recommendation) : []
   return matches.length === 1 ? matches[0] : undefined
 }
-function DecisionOptions(props: { readonly decision: DecisionRecord; readonly access?: DecisionTemplateAccess | undefined }): ReactElement {
+function DecisionOptions(props: { readonly decision: DecisionRecord; readonly recommended: ReturnType<typeof markedDecisionOption>; readonly access?: DecisionTemplateAccess | undefined }): ReactElement {
   const { decision: row, access } = props, value = row.value
   const [message, setMessage] = useState<string | null>(null)
-  const options = value.options ?? [], recommended = markedDecisionOption(value)
+  const options = value.options ?? [], { recommended } = props
   const ordered = recommended === undefined ? options : [recommended, ...options.filter(option => option !== recommended)]
   const available = access?.actions !== null && access?.actions !== undefined && isPendingUserDecision(row)
   const insert = (label: string | null): void => {
@@ -1334,6 +1334,10 @@ function DecisionOptions(props: { readonly decision: DecisionRecord; readonly ac
 /** Semantic details supports multi-line previews and native keyboard/touch disclosure without truncating the full question. */
 function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; readonly records: InstrumentSnapshot; readonly open?: boolean | undefined; readonly updated?: boolean; readonly edit?: (() => void) | undefined; readonly onOpen?: (open: boolean) => void; readonly template?: DecisionTemplateAccess | undefined }): ReactElement {
   const row = props.decision, value = row.value
+  const recommended = markedDecisionOption(value), options = value.options?.length ?? 0
+  const recommendationNote = recommended !== undefined || options === 0 ? null
+    : value.recommendation?.trim() ? '这条建议未指向唯一选项，未标记推荐。'
+      : options > 1 && isPendingUserDecision(row) ? '未记录推荐选项。' : null
   const source = row.history?.find(change => change.revision === row.revision)
   const workflow = props.records.workflows?.find(item => item.workflowId === row.workflowId)?.value.title ?? row.workflowId
   const preview = Array.from(value.question).slice(0, 96).join('') + (Array.from(value.question).length > 96 ? '…' : '')
@@ -1344,10 +1348,9 @@ function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; rea
     h('div', { style: { padding: '4px 0 0 12px', lineHeight: 1.65, minWidth: 0 } },
       h('p', { style: { ...decisionBodyStyle, fontWeight: 600 } }, value.question),
       h(DecisionRecommendationProvenance, { row }),
-      h(DecisionOptions, { key: row.revision, decision: row, access: props.template }),
+      h(DecisionOptions, { key: row.revision, decision: row, recommended, access: props.template }),
       value.recommendation ? h('p', { style: decisionBodyStyle }, '建议：' + value.recommendation) : null,
-      value.recommendation?.trim() && (value.options?.length ?? 0) > 0 && markedDecisionOption(value) === undefined
-        ? h('small', { style: { color: decisionSecondary } }, '这条建议未指向唯一选项，未标记推荐。') : null,
+      recommendationNote === null ? null : h('small', { style: { color: decisionSecondary } }, recommendationNote),
       value.impact ? h('p', { style: decisionBodyStyle }, '影响：' + value.impact) : null,
       value.ticketIds?.length ? h('p', { style: decisionBodyStyle }, '关联任务（引用 / 旧票报告）：' + value.ticketIds.map(id => ticketIdentity(props.records, row.workflowId, id)).join('；')) : null,
       decisionLongText('背景', value.context), decisionLongText('已记录结果', decisionResultText(value.result)),
