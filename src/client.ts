@@ -1,5 +1,5 @@
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { ReactElement, ChangeEvent, SyntheticEvent } from 'react'
+import type { ReactElement, ChangeEvent, SetStateAction, SyntheticEvent } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Button, Checkbox, Input, CodeBlock, DisclosureRow, IconSparkleRegular, JsonBlock } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -955,21 +955,63 @@ function workflowSummaryLine(workflowId: string, axis: InputSummaryAxis): ReactE
   return h('div', { key: workflowId + ':' + axis.axisKey }, workflowId + ' / ' + axis.label + '（' + (axis.counting === 'exclusive' ? '互斥统计' : '可重叠统计') + '） · ' + (statuses.length === 0 ? '当前无非零状态计数' : statuses.map(status => status.label + ' ' + countText(status.count)).join(' · ')))
 }
 export function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null {
-  const { observer: summary, key } = useStableObservation(props.summary)
-  const observation = useSummaryObservation(summary, 'foreground')
-  if (summary.sessionId !== props.sessionId || !permitsSummaryDisplay(observation, props.sessionId, 'inputSummary')) return null
-  const identity = summaryReadingIdentity(observation.value)
-  return h(InputSnapshot, { ...props, summary, key, summaryAvailable: true, summaryIdentity: identity })
-}
-function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly summaryAvailable: boolean; readonly summaryIdentity: string }): ReactElement | null {
-  const { observer, key } = useStableObservation(props.observe())
-  const port = inputObservationPorts.get(observer)
-  useLayoutEffect(() => observer.sessionId === props.sessionId ? port?.watch(props.summary) : undefined, [observer, port, props.summary, props.sessionId])
-  const pending = useSyncExternalStore(observer.subscribe, port?.pending ?? inputNotPending, inputNotPending)
-  const proof = pending === undefined ? undefined : verifiedInputTarget(props.summary, props.sessionId)
-  return h(ObservedInputSummary, { ...props, observer, key, inputPending: proof !== undefined && provesInputTarget(pending, proof) })
+  const { observer: summary, key: summaryKey } = useStableObservation(props.summary)
+  const { observer, key: fullKey } = useStableObservation(props.observe())
+  return h(InputReadingSeat, { ...props, summary, observer, key: JSON.stringify([props.sessionId, summaryKey, fullKey]) })
 }
 type InputDisclosure = 'T' | 'S' | 'pending' | 'awaiting'
+interface InputReadingPosition {
+  readonly category: InputDisclosure
+  readonly reader: string
+  readonly cut: string | null
+  readonly identity: string
+  readonly decisionKeys: readonly string[]
+  readonly expandedKeys: readonly string[]
+  readonly scrollTop: number
+}
+type InputReadingUpdate = (update: SetStateAction<InputReadingPosition | null>) => void
+interface InputReadingControl { readonly reading: InputReadingPosition | null; readonly setReading: InputReadingUpdate }
+function isTemporaryInputSummaryLoss(observation: Observation<SessionSummary>): boolean {
+  return observation === SUMMARY_EXPIRED || observation === SUMMARY_TIMEOUT
+    || observation.status === 'unknown' && observation.error === 'summary-policy-unavailable'
+}
+function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation }): ReactElement | null {
+  const { summary, observer, sessionId } = props
+  const observation = useSummaryObservation(summary, 'foreground')
+  const [reading, setReading] = useState<InputReadingPosition | null>(null)
+  const [recheck, setRecheck] = useState(0)
+  // Subscribe to the gate itself: an explicit invalidation followed quickly by
+  // ready can be batched out of React rendering but must still discard intent.
+  useLayoutEffect(() => summary.subscribe(() => {
+    const evidence = summary.getSnapshot()
+    if (!permitsSummaryDisplay(evidence, sessionId, 'inputSummary')) {
+      setRecheck(epoch => epoch + 1)
+      setReading(position => isTemporaryInputSummaryLoss(evidence) && position?.cut != null ? position : null)
+    } else {
+      const reader = summaryReadingIdentity(evidence.value)
+      setReading(position => position?.reader === reader ? position : null)
+    }
+  }), [summary, sessionId])
+  if (summary.sessionId !== sessionId || observer.sessionId !== sessionId || !permitsSummaryDisplay(observation, sessionId, 'inputSummary')) return null
+  const identity = summaryReadingIdentity(observation.value)
+  return h(InputSnapshot, { ...props, key: recheck, recheck: recheck > 0, summaryAvailable: true, summaryIdentity: identity,
+    readingControl: { reading, setReading } })
+}
+function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryFace & { readonly observer: SessionObservation; readonly summaryAvailable: boolean; readonly summaryIdentity: string; readonly recheck: boolean; readonly readingControl: InputReadingControl }): ReactElement | null {
+  const { observer, recheck } = props
+  const port = inputObservationPorts.get(observer)
+  // A different holder may keep the previous full snapshot alive. Fence it on
+  // recovery even if coarse lightweight identity/scope still match. Refresh
+  // an existing holder; with none, the subsequent retain starts its own read.
+  const [prior] = useState(() => recheck ? new WeakSet([observer.getSnapshot()]) : undefined)
+  useLayoutEffect(() => {
+    if (recheck) void observer.refresh()
+    return port?.watch(props.summary)
+  }, [observer, port, props.summary, recheck])
+  const pending = useSyncExternalStore(observer.subscribe, port?.pending ?? inputNotPending, inputNotPending)
+  const proof = pending === undefined ? undefined : verifiedInputTarget(props.summary, props.sessionId)
+  return h(ObservedInputSummary, { ...props, prior, inputPending: proof !== undefined && provesInputTarget(pending, proof) })
+}
 const INPUT_DISCLOSURES = {
   T: { entrance: '查看 T 票窗口', region: 'T 票窗口详情', color: 'var(--dsw-alias-state-business-primary, #2563eb)' },
   S: { entrance: '查看 S 在跑子代理', region: 'S 在跑详情', color: 'var(--dsw-alias-state-done-primary, #7460c8)' },
@@ -1148,12 +1190,12 @@ function DecisionOptions(props: { readonly decision: DecisionRecord; readonly ac
     message === null ? null : diagnostic(message))
 }
 /** Semantic details supports multi-line previews and native keyboard/touch disclosure without truncating the full question. */
-function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; readonly records: InstrumentSnapshot; readonly updated?: boolean; readonly edit?: (() => void) | undefined; readonly onOpen?: (open: boolean) => void; readonly template?: DecisionTemplateAccess | undefined }): ReactElement {
+function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; readonly records: InstrumentSnapshot; readonly open?: boolean | undefined; readonly updated?: boolean; readonly edit?: (() => void) | undefined; readonly onOpen?: (open: boolean) => void; readonly template?: DecisionTemplateAccess | undefined }): ReactElement {
   const row = props.decision, value = row.value
   const source = row.history?.find(change => change.revision === row.revision)
   const workflow = props.records.workflows?.find(item => item.workflowId === row.workflowId)?.value.title ?? row.workflowId
   const preview = Array.from(value.question).slice(0, 96).join('') + (Array.from(value.question).length > 96 ? '…' : '')
-  return h('details', { 'data-decision-item': decisionRecordKey(row), onToggle: (event: SyntheticEvent<HTMLDetailsElement>) => { if (event.target === event.currentTarget) props.onOpen?.(event.currentTarget.open) }, style: { borderTop: decisionBorder, padding: '10px 0', minWidth: 0, color: 'var(--dsw-alias-label-primary, CanvasText)', overflowWrap: 'anywhere' } },
+  return h('details', { 'data-decision-item': decisionRecordKey(row), open: props.open, onToggle: (event: SyntheticEvent<HTMLDetailsElement>) => { if (event.target === event.currentTarget) props.onOpen?.(event.currentTarget.open) }, style: { borderTop: decisionBorder, padding: '10px 0', minWidth: 0, color: 'var(--dsw-alias-label-primary, CanvasText)', overflowWrap: 'anywhere' } },
     h('summary', { style: { cursor: 'pointer', lineHeight: 1.6 } },
       h('span', { style: { fontWeight: 600 } }, preview),
       h('span', { style: { display: 'block', color: decisionSecondary, fontSize: '12px' } }, workflow + ' · ' + value.status + ' · ', decisionTime('首次登记', row.registration?.recordedAt, '创建时间未知'), ' · ', decisionTime('业务更新', row.updatedAt, '业务更新时间未知'), props.updated ? ' · 已更新 / 已解决：此事项已不在原分类' : null)),
@@ -1203,7 +1245,8 @@ function recordCheckFacts(records: InstrumentSnapshot): ReactElement {
       decisionSummaryMismatch('原待落实标记', records.summary.awaitingImplementationCount, rows.filter(isAwaitingImplementation).length),
       decisionSummaryMismatch('待你裁决', records.summary.pendingUserDecisionCount, rows.filter(isPendingUserDecision).length)))
 }
-function inputDecisionDetails(view: ClientSessionSnapshot, category: 'pending' | 'awaiting', openedKeys: readonly string[], template?: DecisionTemplateAccess): ReactElement {
+function inputDecisionDetails(view: ClientSessionSnapshot, category: 'pending' | 'awaiting', openedKeys: readonly string[], template?: DecisionTemplateAccess,
+  disclosure?: { readonly expanded: readonly string[]; readonly toggle: (key: string, open: boolean) => void }): ReactElement {
   const records = inputRecords(view)
   if (records === null || !Array.isArray(records.decisions)) return diagnostic('裁决账本未知：' + (inputReadFailure(view, 'records') ?? '未返回可读事项'))
   // Keep deliberately opened identities; bodies always come from the current authorized projection.
@@ -1211,8 +1254,12 @@ function inputDecisionDetails(view: ClientSessionSnapshot, category: 'pending' |
   return h('div', null, h('p', { style: { color: decisionSecondary, margin: '6px 0', fontSize: '12px' } }, countingScopeText(records.summary.countingScope) + '；只读查看，不标记已读或解决事项。可在原聊天中回答。'),
     decisions.length === 0 ? diagnostic('本次授权账本未返回此类事项；不从空明细重算摘要计数。') : null,
     category === 'awaiting' ? recordCheckFacts(records) : decisionSummaryMismatch('待你裁决', records.summary.pendingUserDecisionCount, uniqueDecisionRecords(records.decisions).filter(isPendingUserDecision).length),
-    decisions.map(decision => h(DecisionReadingItem, { key: decisionRecordKey(decision), decision, records, template,
-      updated: category === 'pending' ? !isPendingUserDecision(decision) : !(isAwaitingImplementation(decision) || isNonUserPending(decision)) })))
+    decisions.map(decision => {
+      const key = decisionRecordKey(decision)
+      return h(DecisionReadingItem, { key, decision, records, template, open: disclosure?.expanded.includes(key),
+        ...(disclosure === undefined ? {} : { onOpen: (open: boolean) => disclosure.toggle(key, open) }),
+        updated: category === 'pending' ? !isPendingUserDecision(decision) : !(isAwaitingImplementation(decision) || isNonUserPending(decision)) })
+    }))
 }
 // One explicit navigation selection per plugin activation; no business content, polling or Session retention.
 interface NotificationReadingValue { readonly sessionId: string | null; readonly scope: string | null; readonly key: string | null; readonly identity: string | null; readonly summaryIdentity: string | null }
@@ -1305,12 +1352,24 @@ function inputRunningDetails(view: ClientSessionSnapshot, props: PropsRuntime<'c
       diagnostic('深度结构：直接 ' + countText(windows.S.depth.direct) + ' · 更深 ' + countText(windows.S.depth.deeper) + ' · 深度未知 ' + countText(windows.S.depth.unknown)),
       Object.entries(windows.S.depth.levels).map(([level, count]) => h('p', { key: level }, '距离 ' + level + '：' + countText(count)))))
 }
-export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver; readonly inputPending?: boolean }): ReactElement | null {
+/** Exact scope comes only from a freshly authorized full result, not countingScope. */
+function inputResumeCut(view: ClientSessionSnapshot): string | null {
+  const scope = inputRecords(view)?.scope
+  if (view.policy.workspaceVerified !== true || scope == null || scope.kind !== 'coordinator'
+    && (scope.kind !== 'assigned' || !Array.isArray(scope.ticketIds))) return null
+  const windows = inputWindows(view), windowScope = windows?.scope
+  if (windows !== null && (windowScope == null || windowScope.kind !== 'coordinator'
+    && (windowScope.kind !== 'assigned' || !Array.isArray(windowScope.ticketIds)))) return null
+  return JSON.stringify([decisionReadingIdentity(view), windowScope?.kind === 'assigned'
+    ? [windowScope.kind, windowScope.workflowId, [...windowScope.ticketIds].sort()] : windowScope?.kind ?? null])
+}
+export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver; readonly inputPending?: boolean; readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined; readonly readingControl?: InputReadingControl }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observer)
   const observation = useObservation(observer)
   const { summary, sessionId } = props
   const target = summary === undefined ? undefined : verifiedInputTarget(summary, sessionId)
-  const view = observation.status === 'ready' && props.sessionId === observer.sessionId && observation.value.sessionId === props.sessionId
+  const superseded = props.prior?.has(observation) === true
+  const view = !superseded && observation.status === 'ready' && props.sessionId === observer.sessionId && observation.value.sessionId === props.sessionId
     && (props.summaryIdentity === undefined || summaryReadingIdentity(observation.value) === props.summaryIdentity)
     && (summary === undefined || target !== undefined && sameInputTarget(fullInputTarget(observation.value), target)) ? observation.value : null
   const currentSummaryPermits = (display: 'inputSummary' | 'rightPanel', identity = props.summaryIdentity): boolean => props.summary?.sessionId === props.sessionId
@@ -1324,7 +1383,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   if (!same || view !== null && permit.allowed !== shown) setPermit({ observer, sessionId, key: permitKey, allowed: shown })
   // The verified current lightweight result can show a noninteractive loading
   // shell without a previous holder's display vote, but only while actually pending.
-  const loading = (props.inputPending === true || observation.status === 'unknown' && observation.error === null) && props.summaryAvailable === true
+  const loading = (superseded || props.inputPending === true || observation.status === 'unknown' && observation.error === null) && props.summaryAvailable === true
     && observer.sessionId === props.sessionId && currentSummaryPermits('inputSummary')
   const currentInput = useCallback((expected: ClientSessionSnapshot): boolean => {
     if (summary === undefined) return true
@@ -1356,16 +1415,35 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
   const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : decisionReadingIdentity(view), view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
-    view !== null && inputWindows(view) !== null, view === null ? null : inputReadFailure(view, 'native-executions')])
-  const [selection, setSelection] = useState<{ readonly identity: string; readonly category: InputDisclosure | null; readonly decisionKeys: readonly string[] }>(() => ({ identity, category: null, decisionKeys: [] }))
+    view !== null && inputWindows(view) !== null, view !== null && inputReadFailure(view, 'native-executions') !== null])
+  const cut = view === null ? null : inputResumeCut(view)
+  const [localReading, setLocalReading] = useState<InputReadingPosition | null>(null)
+  const { reading, setReading } = props.readingControl ?? { reading: localReading, setReading: setLocalReading }
   const [regionPrefix] = useState(() => 'mattpocock-input-details-' + ++nextInputDisclosureId)
   const records = view === null ? null : inputRecords(view)
   const pending = records?.summary.pendingUserDecisionCount
   const policy = view?.ownerDecisionPolicy
   const policyActive = policy?.status === 'active'
-  const selected = selection.identity === identity && shown ? selection.category : null
-  if (selection.identity !== identity) setSelection({ identity, category: null, decisionKeys: [] })
+  const selection = reading !== null && shown && reading.identity === identity && reading.cut === cut ? reading : null
+  const selected = selection?.category ?? null
+  const fullReadFailed = observation.status === 'unknown' && observation.error !== null
+    && observation !== FULL_READ_TIMEOUT && observation !== FULL_READ_PENDING
+  useLayoutEffect(() => {
+    if (reading === null || superseded) return
+    if (observation.status === 'ready' && selection === null || fullReadFailed) {
+      setReading(previous => previous === reading ? null : previous)
+    } else if (selection !== null && records !== null && Array.isArray(records.decisions)) {
+      const available = new Set(records.decisions.map(decisionRecordKey))
+      const keys = selection.decisionKeys.filter(key => available.has(key))
+      if (keys.length !== selection.decisionKeys.length) setReading(previous => previous === selection
+        ? { ...selection, decisionKeys: keys, expandedKeys: selection.expandedKeys.filter(key => available.has(key)) } : previous)
+    }
+  }, [reading, superseded, observation, selection, fullReadFailed, records, setReading])
   const root = useRef<HTMLElement | null>(null)
+  const region = useRef<HTMLElement | null>(null)
+  useLayoutEffect(() => {
+    if (selected !== null && region.current !== null) region.current.scrollTop = selection?.scrollTop ?? 0
+  }, [selected])
   const pendingTrigger = useRef<HTMLButtonElement | null>(null)
   const removedFocus = useRef<string | null>(null)
   const closeFocus = useRef<{ identity: string; category: InputDisclosure } | null>(null)
@@ -1388,7 +1466,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     if (view !== null && !currentInput(view)) return
     const region = root.current?.querySelector('[role="region"]')
     if (selected !== null && region?.contains(root.current?.ownerDocument.activeElement ?? null)) closeFocus.current = { identity, category: selected }
-    setSelection({ identity, category: null, decisionKeys: [] })
+    setReading(null)
   }
   if (!allowed && !loading) return null
   if (!shown || view === null || props.summaryAvailable === false) return h('section', { 'aria-label': '协作进度摘要', style: inputSummaryStyle },
@@ -1406,7 +1484,8 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
       && (props.summary === undefined || currentSummaryPermits('inputSummary', identityOfView) && currentSummaryPermits('rightPanel', identityOfView))) props.openDetails()
   }
   const select = (category: InputDisclosure): void => {
-    if (currentInput(view)) setSelection({ identity, category, decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
+    if (currentInput(view)) setReading({ identity, cut, reader: identityOfView, category, expandedKeys: [], scrollTop: 0,
+      decisionKeys: uniqueDecisionRecords(records?.decisions ?? []).filter(row => category === 'pending' ? isPendingUserDecision(row) : category === 'awaiting' && (isAwaitingImplementation(row) || isNonUserPending(row))).map(decisionRecordKey) })
   }
   const entrance = (category: InputDisclosure, text: string, direct = false): ReactElement => h('button', {
     key: category, type: 'button', ref: category === 'pending' ? pendingRef : undefined, 'data-input-entrance': category, 'aria-label': direct ? '直接查看记录核对' : INPUT_DISCLOSURES[category].entrance, 'aria-expanded': selected === category,
@@ -1442,7 +1521,13 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
       hidden.length === 0 ? null : h('button', { key: 'workflow-rest', type: 'button', onClick: openDetails,
         'aria-label': '查看其余 ' + hidden.length + ' 个工作流的完整详情', style: inputTextButtonStyle }, '其余 ' + hidden.length + ' 个工作流 · 查看详情')),
     h('section', {
-      id: regionPrefix, role: 'region', 'aria-label': selected === null ? undefined : INPUT_DISCLOSURES[selected].region,
+      ref: region, id: regionPrefix, role: 'region', 'aria-label': selected === null ? undefined : INPUT_DISCLOSURES[selected].region,
+      onScroll: (event: SyntheticEvent<HTMLElement>) => {
+        if (event.target !== event.currentTarget || selection === null || !currentInput(view)) return
+        const scrollTop = event.currentTarget.scrollTop
+        setReading(previous => previous?.identity === identity && previous.category === selected && previous.scrollTop !== scrollTop
+          ? { ...previous, scrollTop } : previous)
+      },
       hidden: selected === null, style: { width: '100%', minWidth: 0, maxHeight: 'min(320px, 35vh)', overflowY: 'auto', textAlign: 'left' },
     }, selected === null ? null : h('div', null,
       h('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', borderBottom: decisionBorder, padding: '4px 0' } },
@@ -1458,7 +1543,12 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         h(Button, { variant: 'ghost', 'aria-label': '关闭详情', onClick: close }, '关闭详情')),
       selected === 'T' ? inputTicketDetails(view) : selected === 'S' ? inputRunningDetails(view, { ...props, observer, ...(navigation === undefined ? {} : { subagentNavigation: navigation }) })
         : h('div', null, h(OwnerDecisionPolicyPanel, { view, observer: policyObserver, source: props.recommendationPolicy, display: 'inputSummary' }),
-          inputDecisionDetails(view, selected, selection.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () => currentInput(view)))))))
+          inputDecisionDetails(view, selected, selection!.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () => currentInput(view)),
+            { expanded: selection!.expandedKeys, toggle: (decisionKey, open) => {
+              if (!currentInput(view)) return
+              setReading(previous => previous?.identity === identity && previous.category === selected && previous.expandedKeys.includes(decisionKey) !== open
+                ? { ...previous, expandedKeys: open ? [...previous.expandedKeys, decisionKey] : previous.expandedKeys.filter(key => key !== decisionKey) } : previous)
+            } })))))
 }
 
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
