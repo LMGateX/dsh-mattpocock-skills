@@ -3,11 +3,8 @@ import { after, test } from 'node:test'
 
 const hostRoot = process.env.DSH_RECOVERY_HOST_ROOT ?? process.env.DSH_CONTROLS_HOST_ROOT
 if (!hostRoot && process.env.DSH_RECOVERY_NATIVE_REQUIRED === '1') throw new Error('Native task progress requires an explicit DSH host')
-const { React, mount, snapshot } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
-if (hostRoot) {
-  const { closeFixture } = await import('./fixtures/client-recovery-native.mjs')
-  after(closeFixture)
-}
+const { React, mount, snapshot, summary, ok, closeFixture } = hostRoot ? await import('./fixtures/client-recovery-native.mjs') : {}
+if (closeFixture) after(closeFixture)
 const native = { skip: !hostRoot ? 'No native SDK root; no substitute ran' : false }
 const author = { kind: 'agent', principalId: 'marker-author', sessionId: 'marker-session' }
 const recordedAt = 1_800_000_000_000
@@ -75,4 +72,34 @@ test('native T reference disclosure reads the exact current marker and names the
   assert.match((await openReference('Primary/blank')).textContent, /任务标记：未标记/)
   assert.doesNotMatch((await openReference('Primary/blank')).textContent, /任务标记：未开始/)
   assert.equal(f.initial.fullCalls.length, 1)
+})
+
+function narrowProgress(view) {
+  const small = summary(view)
+  return { sessionId: view.sessionId, instance: view.instance, caller: view.caller, policy: small.policy,
+    policyGrants: { revision: view.policyGrants.revision }, scope: view.records.scope,
+    records: { summary: { countingScope: view.records.summary.countingScope, totalTickets: 1, totalTaskReferences: 4,
+      pendingUserDecisionCount: 1, awaitingImplementationCount: 0 }, workflows: [{ workflowId: 'Assignment', lastActivity: 5,
+      referenceCount: 4, ticketCount: 1, progressCounts: { unmarked: 2, 'not-started': 0, 'in-progress': 0, blocked: 1, delivered: 1 },
+      axes: [{ axisKey: 'stage', label: 'Legacy phase', counting: 'exclusive', unreported: 0,
+        statuses: [{ statusKey: 'completed', label: '旧报告已交付', count: 1 }] }] }], needsRecordCheck: false },
+    windows: null, health: [{ scope: 'windows', status: 'unknown', reason: 'fixture-windows-unavailable' }] }
+}
+
+test('native compact input shows assigned-scope markers without loading full details', native, async t => {
+  const view = snapshot(), calls = []
+  view.records.scope = { kind: 'assigned', workflowId: 'Assignment', ticketIds: ['a', 'b', 'c', 'd', 'old'] }
+  view.records.summary.countingScope = 'assignment'
+  const progress = narrowProgress(view)
+  const f = await mount(t, { view, components: [0], readInputProgress: async (sessionId, signal) => {
+    calls.push({ sessionId, signal }); return ok(progress)
+  } })
+  assert.match(workflowMarkers(f, 'Assignment')?.textContent ?? '', /^阻塞 1 · 已交付 1 · 未标记 2$/)
+  const reminders = f.container.querySelector('[aria-label="常驻协作提醒"]')
+  assert.match(reminders.textContent, /任务引用 4 · 旧票 1（业务报告） · 当前分配范围统计/)
+  const workflow = f.container.querySelector('[aria-label="工作流进度"]')
+  assert.match(workflow.textContent, /旧报告已交付 1/)
+  assert.equal(workflow.querySelector('button,a'), null, 'no extra workflow action')
+  assert.deepEqual(calls.map(row => row.sessionId), [view.sessionId])
+  assert.deepEqual(f.initial.fullCalls, [], 'collapsed progress never starts a full read')
 })
