@@ -68,7 +68,8 @@ export interface TicketCloseoutRow {
   readonly localTicketId: string
   readonly generation: number
   readonly runningCoverage: 'running' | 'none' | 'unknown'
-  readonly pendingDispatches: number
+  /** Known managed pending count only; null when managed proof is incomplete. */
+  readonly pendingDispatches: number | null
 }
 /** Construction-only object capability. This is NOT a model tool or a child-result reader. */
 export interface ConsumptionProgramPort {
@@ -358,7 +359,7 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
   const progress = records === null ? undefined : referenceProgressGroups(snapshot, records)
   return {
     sessionId: snapshot.sessionId,
-    ...(closeout === undefined ? {} : { ticketCloseout: category(closeout, { kind: 'ticket-closeout' }) }),
+    ...(closeout === undefined ? {} : { ticketCloseout: { ...category(closeout, { kind: 'ticket-closeout' }) as object, nativePendingCoverage: 'unknown' } }),
     instance: snapshot.instance, delegateRegistered: snapshot.delegateRegistered === true,
     ownerDecisionPolicy: snapshot.ownerDecisionPolicy ?? null,
     policy: brief({ configRevision: snapshot.policy.configurationRevision, extensionEnabled: snapshot.policy.extensionEnabled, workspaceEnabled: snapshot.policy.workspaceEnabled,
@@ -586,7 +587,7 @@ function protocol(snapshot: ConsumptionSnapshot, closeout: boolean): string {
   // Management ON adds action guidance. Management OFF keeps existing records, obligations and source
   // limits visible, but does not command new managed trees, bindings or reservations.
   if (closeout) lines.splice(1, 0,
-    'Root closeout: finish held tickets before filling slots. This turn, natively dispatch/resume an independent, verifiable slice or take it yourself. Pause only dependent work. Unknown is not idle; check accepted or pending work before duplicating it. Whole-ticket stop needs a project-permitted, verified external blocker with no independent slice (name the owner and resume condition), or explicit maintainer instruction; do not release T to open a new ticket. A child result is not delivery.')
+    'Root closeout: finish held tickets before filling slots. This turn, natively dispatch/resume an independent, verifiable slice or take it yourself. Pause only dependent work. Unknown is not idle; check accepted or pending work before duplicating it (pendingDispatches covers only managed leases, not native inboxes). Whole-ticket stop needs a project-permitted, verified external blocker with no independent slice (name the owner and resume condition), or explicit maintainer instruction; do not release T to open a new ticket. A child result is not delivery.')
   lines.push(decisionGuidance(snapshot))
   const ownerPolicy = snapshot.ownerDecisionPolicy
   if (ownerPolicy === undefined) lines.push('Recommendation support: unsupported. Missing owner policy capability is not active authorization; continue the ordinary user-question flow.')

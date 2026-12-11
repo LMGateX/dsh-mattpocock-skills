@@ -12,7 +12,7 @@ const propose = (f, step, messages = [], agent = f.root) => f.ctx.waterfall('age
 const confirm = (f, message) => f.root.session.append('user/message', message, { surfaceOp: 'append' })
 
 async function ready(t, lister = { async listDescendants() { return [] } }) {
-  const f = await mountedFixture(t, { async configureBeforeMount({ ctx, agents, root, child }) {
+  const f = await mountedFixture(t, { delegate: true, async configureBeforeMount({ ctx, agents, root, child }) {
     const sibling = actualAgent('sibling', { parent: 'root', managed: true })
     const spare = actualAgent('spare', { parent: 'root', managed: true })
     agents.set(sibling.id, sibling); agents.set(spare.id, spare)
@@ -153,4 +153,55 @@ test('budget omissions retain a real owner continuation and full per-ticket refr
   const [changed] = owned(await propose(f, 2))
   assert.deepEqual(facts(changed).ticketCloseout.rows, page.rows, 'same visible prefix after the hidden generation advances')
   assert.notEqual(facts(changed).ticketCloseout.currentFactsSignature, page.currentFactsSignature)
+})
+
+async function delegateBeforeRun(f, ticketIds) {
+  f.child.status = 'idle'
+  f.mounted.ports.flushSession = async () => true
+  f.mounted.ports.createContinuable = async (_, request) => {
+    const child = actualAgent(request.childId, { parent: 'root', managed: true })
+    const descriptor = child.session.ownEvents()[0]
+    child.session = createTestSession(child.id, [], child.session.header)
+    child.session.append(descriptor.type, descriptor.data)
+    child.status = 'idle'
+    f.agents.set(child.id, child)
+    await f.runtime.created(caller(child.id), signal(), child)
+    return { childId: child.id, messageId: 'accepted-for-later' }
+  }
+  const dispatched = await f.execute('mattpocock_delegate', { request: { description: 'Two ticket slice', prompt: 'Work across both assigned tasks.',
+    operationId: 'multi-closeout', workflowId: 'flow', ticketIds } })
+  assert.notEqual(dispatched.isError, true, dispatched.error?.message)
+  assert.equal(dispatched.value.assignment, 'granted')
+  return f.agents.get(dispatched.value.childId)
+}
+
+test('one accepted multi-ticket delegate covers both current held handles before its first run', async t => {
+  const f = await ready(t)
+  const live = await delegateBeforeRun(f, ['A', 'B'])
+  const [beforeRun] = owned(await propose(f, 1))
+  assert.equal(facts(beforeRun).windows.S.used, 0)
+  assert.equal(facts(beforeRun).windows.S.byState.accepted, 1)
+  assert.equal(facts(beforeRun).ticketCloseout.nativePendingCoverage, 'unknown')
+  assert.deepEqual(facts(beforeRun).ticketCloseout.rows.map(row => [row.localTicketId, row.runningCoverage, row.pendingDispatches]), [['A', 'none', 1], ['B', 'none', 1]])
+  confirm(f, beforeRun)
+  for (const action of ['release', 'reacquire']) await f.runtime.applyTicketWindow(caller('root'), 'root',
+    { action, workflowId: 'flow', localTicketId: 'A', generation: 1, operationId: 'pending-' + action }, signal())
+  const [reacquired] = owned(await propose(f, 2))
+  assert.deepEqual(facts(reacquired).ticketCloseout.rows.map(row => [row.localTicketId, row.generation, row.pendingDispatches]), [['A', 2, 1], ['B', 1, 1]])
+  confirm(f, reacquired)
+  await f.runtime.assign(caller('root'), { sessionId: live.id, workflowId: 'flow', ticketIds: ['B'] }, signal())
+  const [changedGrant] = owned(await propose(f, 3))
+  assert.deepEqual(facts(changedGrant).ticketCloseout.rows.map(row => [row.localTicketId, row.generation, row.pendingDispatches]), [['A', 2, null], ['B', 1, null]])
+})
+
+test('a regrant cannot relabel the same exact running managed dispatch', async t => {
+  const f = await ready(t)
+  const live = await delegateBeforeRun(f, ['A'])
+  live.status = 'running'
+  await f.runtime.observe({ kind: 'agent-status', status: 'running', actualAgent: live, sessionId: live.id })
+  await f.runtime.assign(caller('root'), { sessionId: live.id, workflowId: 'flow', ticketIds: ['B'] }, signal())
+  const [snapshot] = owned(await propose(f, 1))
+  assert.equal(facts(snapshot).windows.S.used, 1)
+  assert.equal(facts(snapshot).windows.S.byState.running, 1)
+  assert.deepEqual(dispatchRows(snapshot), [['flow', 'A', 1, 'unknown'], ['flow', 'B', 1, 'unknown']])
 })
