@@ -83,7 +83,207 @@ if (process.env.TASK_REFERENCE_CORE_CHILD === 'read') {
   } finally { await handle.close() }
   process.exit(0)
 }
+test('the first authored progress marker updates only the existing reference and upgrades it by CAS', async () => {
+  const f = await ready()
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference, references: ['reference evidence'] })
+  const before = await f.instruments.readCurrent('A', 'A')
+  assert.deepEqual(before.taskReferences[0].value, reference)
+  assert.equal((await f.storage.read(before.instance.instrumentInstanceId)).schemaVersion, 3)
+
+  const marker = { status: 'in-progress' }
+  const command = await f.command('set-task-progress', { localTicketId: 'T1', value: marker, references: ['progress evidence'] }, 'child', 'child')
+  const { appliedRevision, replayed, snapshot } = await reopen(f).apply('child', 'child', command)
+  const progress = { ...marker, author: { kind: 'agent', principalId: 'child', sessionId: 'child' }, recordedAt: 23456 }
+  assert.equal(appliedRevision, 3)
+  assert.equal(replayed, false)
+  assert.equal(snapshot.capabilities.taskReferenceProgress, true)
+  assert.deepEqual(snapshot.capabilities.storageVersions, [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(snapshot.taskReferences[0].value, { ...reference, progress })
+  assert.deepEqual(snapshot.changes.at(-1).command, command)
+  assert.deepEqual(snapshot.tickets, [])
+  const current = await f.instruments.readCurrent('child', 'child')
+  assert.deepEqual(current.taskReferences[0].value, { ...reference, progress })
+  assert.deepEqual(current.taskReferences[0].provenance, before.taskReferences[0].provenance)
+  const stored = await f.storage.read(before.instance.instrumentInstanceId)
+  assert.equal(stored.schemaVersion, 6)
+  assert.equal(stored.revision, 3)
+})
+
+test('compaction and JSON reopen retain marker history, retry receipt, and independent source provenance', async () => {
+  const f = await ready()
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference, references: ['original reference'] })
+  const sourceBefore = (await f.instruments.readCurrent('A', 'A')).taskReferences[0].provenance
+  const blocker = { reason: 'External service offline', owner: 'Named maintainer', resumeWhen: 'Maintainer restores service' }
+  const marker = await f.command('set-task-progress', { localTicketId: 'T1', value: { status: 'blocked', blocker }, references: ['blocked evidence'] }, 'child', 'child')
+  await reopen(f).apply('child', 'child', marker)
+  const compacted = await f.instruments.compact('A', 'A', { operationId: 'compact-marker', expectedRevision: 3 })
+  assert.equal(compacted.checkpointRevision, 4)
+  const stored = await f.storage.read(compacted.snapshot.instance.instrumentInstanceId)
+  const storage = { async read() { return JSON.parse(JSON.stringify(stored)) } }
+  const reader = new SessionInstruments(f.controls, storage, f.authority, () => 30000)
+  const row = (await reader.readCurrent('child', 'child')).taskReferences[0]
+  assert.deepEqual(row.provenance, sourceBefore)
+  const retry = await reader.apply('child', 'child', marker)
+  assert.equal(retry.replayed, true)
+  assert.equal(retry.appliedRevision, 3)
+  assert.deepEqual(retry.snapshot.taskReferences[0].history.map(version => [version.revision, version.value.progress?.status, version.references]), [
+    [2, undefined, ['original reference']], [3, 'blocked', ['blocked evidence']],
+  ])
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: { ...reference, locator: 'changed navigation' }, references: ['updated reference'] })
+  const rewritten = (await reopen(f).readCurrent('A', 'A')).taskReferences[0]
+  assert.deepEqual(rewritten.value, { ...row.value, locator: 'changed navigation' })
+  assert.deepEqual(rewritten.provenance.references, ['updated reference'])
+  await f.apply('set-task-progress', { localTicketId: 'T1', value: { status: 'in-progress' } })
+  assert.equal((await f.read()).taskReferences[0].value.progress.blocker, undefined)
+  const purged = await f.instruments.purgeHistory('A', 'A', { operationId: 'purge-older-marker', expectedRevision: 6,
+    targets: [{ kind: 'task-reference', workflowId: 'flow', localTicketId: 'T1' }], throughRevision: 5 })
+  assert.equal(purged.removedVersions, 3)
+  const afterPurge = (await reopen(f).readCurrent('A', 'A')).taskReferences[0]
+  assert.equal(afterPurge.value.progress.status, 'in-progress')
+  assert.equal(afterPurge.value.locator, 'changed navigation')
+  assert.deepEqual(afterPurge.provenance, { ...rewritten.provenance, references: [] })
+  const historicRetry = await f.instruments.apply('child', 'child', marker)
+  assert.equal(historicRetry.replayed, true)
+  assert.equal(historicRetry.appliedRevision, 3)
+  assert.equal(historicRetry.snapshot.taskReferences[0].history.length, 1)
+})
+
+test('narrow progress counts reflect only current authorized references by workflow', async () => {
+  const f = await ready()
+  await f.apply('put-workflow', { workflowId: 'second', value: { title: 'Second group', axes: [] } })
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference })
+  await f.apply('put-task-reference', { localTicketId: 'T2', value: { ...reference, source: { kind: 'unverified' } } })
+  await f.apply('put-task-reference', { workflowId: 'second', localTicketId: 'T1', value: reference })
+  await f.apply('put-ticket', { localTicketId: 'legacy', value: { title: 'Legacy report', statuses: {} } })
+  await f.apply('set-task-progress', { localTicketId: 'T1', value: { status: 'not-started' } })
+  await f.apply('set-task-progress', { workflowId: 'second', localTicketId: 'T1', value: { status: 'delivered' } })
+  const instance = (await f.read()).instance
+  const read = async (principal) => f.instruments.readInputProgressAtCut(instance, await f.authority.resolveAccess(principal, principal), new AbortController().signal)
+  const owner = await read('A')
+  assert.equal(owner.summary.totalTaskReferences, 3)
+  assert.equal(owner.summary.totalTickets, 1)
+  assert.deepEqual(owner.workflows.map(row => [row.workflowId, row.referenceCount, row.progressCounts]), [
+    ['second', 1, { unmarked: 0, 'not-started': 0, 'in-progress': 0, blocked: 0, delivered: 1 }],
+    ['flow', 2, { unmarked: 1, 'not-started': 1, 'in-progress': 0, blocked: 0, delivered: 0 }],
+  ])
+  const child = await read('child')
+  assert.equal(child.summary.countingScope, 'assignment')
+  assert.equal(child.summary.totalTaskReferences, 1)
+  assert.deepEqual(child.workflows.map(row => [row.workflowId, row.referenceCount, row.progressCounts]), [
+    ['flow', 1, { unmarked: 0, 'not-started': 1, 'in-progress': 0, blocked: 0, delivered: 0 }],
+  ])
+})
+
+test('a first marker cannot commit after its assignment is removed during write preparation', async () => {
+  const f = await ready()
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference })
+  const command = await f.command('set-task-progress', { localTicketId: 'T1', value: { status: 'in-progress' } }, 'child', 'child')
+  const authorityDuringRead = { async read() {
+    f.scopes.set('child', { kind: 'assigned', workflowId: 'flow', ticketIds: [] })
+    throw new Error('separate recommendation policy source unavailable')
+  } }
+  const instruments = new SessionInstruments(f.controls, f.storage, f.authority, () => 99, authorityDuringRead)
+  await assert.rejects(instruments.apply('child', 'child', command, undefined, () => assert.fail('revoked write reached CAS')), error => error.code === 'access-denied')
+  const saved = await f.read()
+  assert.equal(saved.taskReferences[0].value.progress, undefined)
+  assert.equal(saved.businessRevision, 2)
+  assert.deepEqual((await f.read('child', 'child')).taskReferences, [])
+})
+
 const nativeOptions = { skip: process.env.DSH_CONTROLS_HOST_ROOT ? false : 'set DSH_CONTROLS_HOST_ROOT for isolated native JSON reference probe' }
+test('invalid or out-of-scope marker attempts neither write nor upgrade a reference', async () => {
+  const f = await ready()
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference })
+  await f.apply('put-task-reference', { localTicketId: 'T2', value: { ...reference, source: { kind: 'unverified' } } })
+  await f.apply('put-ticket', { localTicketId: 'legacy', value: { title: 'Old report', statuses: {} } })
+  const mark = await f.command('set-task-progress', { localTicketId: 'T1', value: { status: 'in-progress' } })
+  const instanceId = (await f.read()).instance.instrumentInstanceId
+  const before = await f.storage.read(instanceId)
+  const fails = expected => error => error.code === expected
+  const deniedWrite = (principal, session, command, expected, signal) => assert.rejects(
+    f.instruments.apply(principal, session, command, signal, () => assert.fail('invalid marker issued CAS')), expected)
+  await deniedWrite('child', 'child', { ...mark, localTicketId: 'T2' }, fails('access-denied'))
+  await deniedWrite('child', 'child', { ...mark, workflowId: 'another' }, fails('access-denied'))
+  await deniedWrite('A', 'A', { ...mark, localTicketId: 'legacy' }, fails('invalid-input'))
+  await deniedWrite('A', 'A', { ...mark, localTicketId: 'missing' }, fails('invalid-input'))
+  await deniedWrite('A', 'A', { ...mark, expectedRevision: 1 }, fails('revision-conflict'))
+  const blocker = { reason: 'Open issue', owner: 'Maintainer', resumeWhen: 'Issue resolved' }
+  for (const value of [{ status: 'awaiting-review' }, { status: 'delivered', blocker }, { status: 'blocked', blocker: null },
+    { status: 'blocked', blocker: { ...blocker, owner: ' ' } }, { status: 'blocked', blocker: { ...blocker, reason: 'x'.repeat(257) } },
+    { status: 'blocked', blocker: { reason: 'Open issue', owner: 'Maintainer' } }, { ...mark.value, recordedAt: 123 },
+    { ...mark.value, author: { kind: 'agent', principalId: 'A', sessionId: 'A' } }]) {
+    await deniedWrite('A', 'A', { ...mark, value }, fails('invalid-input'))
+  }
+  await deniedWrite('A', 'A', { ...mark, action: 'put-task-reference', value: { ...reference, progress: mark.value } }, fails('invalid-input'))
+  const cancel = new Error('cancelled before marker CAS')
+  await deniedWrite('A', 'A', mark, error => error === cancel, AbortSignal.abort(cancel))
+  assert.deepEqual(await f.storage.read(instanceId), before)
+})
+
+test('first markers require configured progress; retained closeout, business CAS and idempotency stay independent', async () => {
+  const f = await ready()
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference })
+  await f.apply('put-task-reference', { localTicketId: 'T2', value: { ...reference, source: { kind: 'unverified' } } })
+  const mark = await f.command('set-task-progress', { localTicketId: 'T1', value: { status: 'blocked' } }, 'child', 'child')
+  const setEnabled = async enabled => f.controls.savePolicy('admin', { extensionEnabled: true,
+    defaults: { workspace: { enabled: true }, ticketProgress: { enabled }, pendingDecisions: { enabled: true } }, workspaceOverrides: {} }, (await f.controls.readPolicy('admin')).revision)
+  await setEnabled(false)
+  await assert.rejects(f.instruments.apply('child', 'child', mark), error => error.code === 'feature-disabled')
+  assert.equal((await f.storage.read((await f.read()).instance.instrumentInstanceId)).schemaVersion, 3)
+  await setEnabled(true)
+  const signal = new AbortController()
+  const durable = await f.instruments.apply('child', 'child', mark, signal.signal, async write => {
+    const saved = await write()
+    signal.abort(new Error('caller cancelled after a durable marker'))
+    return saved
+  })
+  assert.equal(durable.appliedRevision, 4)
+  const sameMark = await f.instruments.apply('child', 'child', mark)
+  assert.equal(sameMark.replayed, true)
+  await assert.rejects(f.instruments.apply('A', 'A', mark), error => error.code === 'operation-conflict')
+  await assert.rejects(f.instruments.apply('child', 'child', { ...mark, value: { status: 'delivered' } }), error => error.code === 'operation-conflict')
+  f.scopes.set('child', { kind: 'assigned', workflowId: 'flow', ticketIds: [] })
+  await assert.rejects(f.instruments.apply('child', 'child', mark), error => error.code === 'access-denied')
+  assert(!(await f.read('child', 'child', { afterRevision: 3 })).changes.length)
+  await setEnabled(false)
+  await assert.rejects(f.apply('set-task-progress', { localTicketId: 'T2', value: { status: 'not-started' } }), error => error.code === 'feature-disabled')
+  const closeout = await f.apply('set-task-progress', { localTicketId: 'T1', value: { status: 'delivered' } })
+  assert.equal(closeout.appliedRevision, 5)
+  assert.equal(closeout.snapshot.taskReferences[0].value.progress.status, 'delivered')
+})
+
+test('pre-V6 and inconsistent V6 marker storage is refused without rewriting it', async t => {
+  const f = await ready()
+  await f.apply('put-task-reference', { localTicketId: 'T1', value: reference })
+  const marked = await f.apply('set-task-progress', { localTicketId: 'T1', value: { status: 'in-progress' } })
+  const instanceId = marked.snapshot.instance.instrumentInstanceId
+  const tail = await f.storage.read(instanceId)
+  await f.instruments.compact('A', 'A', { operationId: 'strict-marker-compact', expectedRevision: marked.appliedRevision })
+  const compacted = await f.storage.read(instanceId)
+  const withVersion = (document, schemaVersion) => ({ ...document, schemaVersion })
+  const withProgress = alter => {
+    const doc = structuredClone(compacted), row = doc.checkpoint.state.taskReferences[0]
+    alter(row.value, doc)
+    row.history.at(-1).value = row.value
+    return doc
+  }
+  for (const [label, document] of [
+    ['V3 old tail', withVersion(tail, 3)], ['V4 old tail', withVersion(tail, 4)], ['V5 old tail', withVersion(tail, 5)],
+    ['V5 rejects compacted progress values', withVersion(compacted, 5)],
+    ['V5 rejects marker receipts even without payload', withProgress((value, doc) => { delete value.progress; doc.schemaVersion = 5 })],
+    ['missing current marker', withProgress(value => { delete value.progress })],
+    ['forged marker author', withProgress(value => { value.progress.author = { kind: 'user', principalId: 'user', sessionId: null } })],
+    ['forged marker time', withProgress(value => { value.progress.recordedAt += 1 })],
+    ['marker replaced navigation', withProgress(value => { value.locator = 'foreign navigation' })],
+  ]) {
+    await t.test(label, async () => {
+      const storage = { async read() { return structuredClone(document) }, async compareAndSwap() { assert.fail('invalid storage must never be overwritten') } }
+      const reader = new SessionInstruments(f.controls, storage, f.authority)
+      await assert.rejects(reader.read('A', 'A'), error => error.code === 'invalid-state')
+    })
+  }
+})
+
 test('native JSON persists V3 references and purge evidence through an independent process reopen', nativeOptions, async t => {
   const temporary = await mkdtemp(join(tmpdir(), 'dsh-reference-core-')), root = join(temporary, 'storage')
   let handle = await nativeOpen(root)
@@ -128,6 +328,30 @@ test('a lost native receipt on the first reference write latches uncertainty unt
   assert.equal(retry.replayed, true)
   assert.equal(retry.appliedRevision, 2)
   assert.equal(retry.snapshot.businessRevision, 2)
+})
+
+test('a lost first-marker native receipt latches uncertainty until a fresh V6 reopen', nativeOptions, async t => {
+  const temporary = await mkdtemp(join(tmpdir(), 'dsh-reference-core-')), root = join(temporary, 'storage')
+  let handle = await nativeOpen(root)
+  t.after(async () => { try { await handle?.close() } finally { assert(isAbsolute(temporary) && basename(temporary).startsWith('dsh-reference-core-')); await rm(temporary, { recursive: true, force: true }) } })
+  const f = nativeFixture(createDomainInstrumentStorage(handle.table))
+  await f.apply('put-workflow', { value: { title: 'Before first marker', axes: [] } })
+  await f.apply('put-task-reference', { localTicketId: 'R1', value: reference })
+  const marker = await f.command('set-task-progress', { localTicketId: 'R1', value: { status: 'delivered' } })
+  const table = { get: key => handle.table.get(key), put: (key, next) => handle.table.put(key, next),
+    async update(key, fn) { await handle.table.update(key, fn); throw new Error('marker durable receipt lost') } }
+  const uncertain = nativeFixture(createDomainInstrumentStorage(table))
+  await assert.rejects(uncertain.instruments.apply('A', 'A', marker), /marker durable receipt lost/)
+  await assert.rejects(uncertain.read(), error => error.code === 'storage-uncertain')
+  await handle.close(); handle = await nativeOpen(root)
+  const storage = createDomainInstrumentStorage(handle.table), recovered = nativeFixture(storage)
+  const saved = await recovered.read()
+  assert.equal((await storage.read(saved.instance.instrumentInstanceId)).schemaVersion, 6)
+  assert.equal(saved.taskReferences[0].value.progress.status, 'delivered')
+  const retry = await recovered.instruments.apply('A', 'A', marker)
+  assert.equal(retry.replayed, true)
+  assert.equal(retry.appliedRevision, 3)
+  assert.equal(retry.snapshot.businessRevision, 3)
 })
 
 test('reference association changes authorize each retained decision version and keep viewer and commitment state independent', async () => {
@@ -376,7 +600,7 @@ test('reference-only collaboration registers a V3 handle and exposes authored cu
   assert.equal(result.appliedRevision, 2)
   assert.equal((await f.storage.read(result.snapshot.instance.instrumentInstanceId)).schemaVersion, 3)
   const full = await f.read(), current = await reopen(f).readCurrent('A', 'A')
-  assert.deepEqual(full.capabilities, { taskReferences: true, storageVersions: [1, 2, 3, 4, 5], structuredDecisionResults: true, decisionRecommendationAdoption: false })
+  assert.deepEqual(full.capabilities, { taskReferences: true, taskReferenceProgress: true, storageVersions: [1, 2, 3, 4, 5, 6], structuredDecisionResults: true, decisionRecommendationAdoption: false })
   assert.deepEqual(current.capabilities, full.capabilities)
   assert.deepEqual(full.tickets, [])
   assert.equal(full.summary.totalTickets, 0)

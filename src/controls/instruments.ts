@@ -6,12 +6,12 @@ import type { InstrumentInstance } from './state.js'
 import type { InstrumentStorage } from './instrument-storage.js'
 import type { InputProgressRecords } from './remote-contract.js'
 import type { CleanupWriteProgress } from './versioned-storage.js'
-import { initialInstrumentDocument, parseAuthor, parseInstrumentCommand, parseInstrumentDocument, projectInstrumentDocument, upgradeInstrumentDocument, parseInstrumentHistoryTarget, instrumentCommandMetadata } from './instrument-state.js'
-import type { InstrumentAuthor, InstrumentCommand, InstrumentDocument, InstrumentEvent, InstrumentState, WorkflowRecord, TicketRecord, TicketValue, TaskReferenceRecord, DecisionRecord, DecisionViewValue, DecisionValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, InstrumentDocumentV2, InstrumentDocumentV3, InstrumentDocumentV4, InstrumentDocumentV5, InstrumentDedup, InstrumentHistoryTarget, Change } from './instrument-state.js'
+import { initialInstrumentDocument, parseAuthor, parseInstrumentCommand, parseInstrumentDocument, projectInstrumentDocument, upgradeInstrumentDocument, parseInstrumentHistoryTarget, instrumentCommandMetadata, checkpointReferenceProvenance } from './instrument-state.js'
+import type { InstrumentAuthor, InstrumentCommand, InstrumentDocument, InstrumentDocumentV1, InstrumentEvent, InstrumentState, WorkflowRecord, TicketRecord, TicketValue, TaskReferenceRecord, DecisionRecord, DecisionViewValue, DecisionValue, InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentCleanupCoverage, InstrumentDedup, InstrumentHistoryTarget, Change } from './instrument-state.js'
 import { array, ControlsError, freeze, id, increment, invalid, record, revision } from './validation.js'
 import { waitForAbort } from './read-wait.js'
 
-const RECORD_CAPABILITIES = freeze({ taskReferences: true as const, storageVersions: [1, 2, 3, 4, 5] as const, structuredDecisionResults: true as const, decisionRecommendationAdoption: true as const })
+const RECORD_CAPABILITIES = freeze({ taskReferences: true as const, taskReferenceProgress: true as const, storageVersions: [1, 2, 3, 4, 5, 6] as const, structuredDecisionResults: true as const, decisionRecommendationAdoption: true as const })
 
 export type InstrumentScope = { readonly kind: 'coordinator' }
   | { readonly kind: 'assigned'; readonly workflowId: string | null; readonly ticketIds: readonly string[] }
@@ -39,7 +39,7 @@ export interface InstrumentSnapshot {
   readonly workflows: readonly WorkflowRecord[]
   readonly tickets: readonly TicketRecord[]
   readonly taskReferences: readonly TaskReferenceRecord[]
-  readonly capabilities: { readonly taskReferences: true; readonly storageVersions: readonly [1, 2, 3, 4, 5]; readonly structuredDecisionResults: true; readonly decisionRecommendationAdoption: boolean }
+  readonly capabilities: { readonly taskReferences: true; readonly taskReferenceProgress: true; readonly storageVersions: readonly [1, 2, 3, 4, 5, 6]; readonly structuredDecisionResults: true; readonly decisionRecommendationAdoption: boolean }
   /** Unfiltered authorized obligations; focusing a new workflow never erases old matters. */
   readonly decisions: readonly (DecisionRecord & InstrumentDecisionTime & { readonly view: DecisionViewValue })[]
   readonly changes: readonly InstrumentEvent[]
@@ -118,7 +118,8 @@ function purgeInput(value:unknown):InstrumentPurgeHistoryInput {
   if(targets.length===0 || targets.length>100 || new Set(targets.map(t=>JSON.stringify(t))).size!==targets.length) invalid('source purge requires 1..100 unique explicit targets')
   return freeze({operationId:id(p.operationId,'operationId'),expectedRevision:revision(p.expectedRevision,'expected document revision'),throughRevision:revision(p.throughRevision,'throughRevision'),targets})
 }
-function checkpointPayload(document:InstrumentDocumentV2|InstrumentDocumentV3|InstrumentDocumentV4|InstrumentDocumentV5,state:InstrumentState):InstrumentState|Omit<InstrumentState,'taskReferences'> {
+type CheckpointDocument = Exclude<InstrumentDocument, InstrumentDocumentV1>
+function checkpointPayload(document:CheckpointDocument,state:InstrumentState):InstrumentState|Omit<InstrumentState,'taskReferences'> {
   const {taskReferences:_references,...legacy}=state
   return document.schemaVersion>=3 ? state : legacy
 }
@@ -290,8 +291,9 @@ function currentIndex(document: InstrumentDocument): InstrumentCurrentIndex {
     workflowId: row.workflowId, revision: row.revision, value: row.value, provenance: provenance(row.history.at(-1)!) })
   for (const row of base?.tickets ?? []) tickets.set(key(row.workflowId, row.localTicketId), {
     workflowId: row.workflowId, localTicketId: row.localTicketId, revision: row.revision, value: row.value, provenance: provenance(row.history.at(-1)!) })
-  for (const row of document.schemaVersion === 3 || document.schemaVersion === 4 || document.schemaVersion === 5 ? document.checkpoint.state.taskReferences : []) taskReferences.set(key(row.workflowId, row.localTicketId), {
-    workflowId: row.workflowId, localTicketId: row.localTicketId, revision: row.revision, value: row.value, provenance: provenance(row.history.at(-1)!) })
+  for (const row of document.schemaVersion === 1 || document.schemaVersion === 2 ? [] : document.checkpoint.state.taskReferences) taskReferences.set(key(row.workflowId, row.localTicketId), {
+    workflowId: row.workflowId, localTicketId: row.localTicketId, revision: row.revision, value: row.value,
+    provenance: checkpointReferenceProvenance(document, row.workflowId, row.localTicketId) ?? provenance(row.history.at(-1)!) })
   for (const row of base?.decisions ?? []) decisions.set(key(row.workflowId, row.decisionId), {
     workflowId: row.workflowId, decisionId: row.decisionId, revision: row.revision, value: row.value,
     creator: row.creator ?? row.history[0]!.author, provenance: provenance(row.history.at(-1)!),
@@ -316,6 +318,9 @@ function currentIndex(document: InstrumentDocument): InstrumentCurrentIndex {
     } else if (command.action === 'put-task-reference') {
       const target = key(workflowId, command.localTicketId), previous = taskReferences.get(target)
       taskReferences.set(target, { workflowId, localTicketId: command.localTicketId, ...metadata, value: { ...previous?.value, ...command.value } })
+    } else if (command.action === 'set-task-progress') {
+      const target = key(workflowId, command.localTicketId), previous = taskReferences.get(target)!
+      taskReferences.set(target, { ...previous, revision: event.revision, value: { ...previous.value, progress: { ...command.value, author: event.author, recordedAt: event.recordedAt } } })
     } else if(command.action==='adopt-decision-recommendation') {
       const target=key(workflowId,command.decisionId),previous=decisions.get(target)!
       decisions.set(target,{...previous,...metadata,value:{...previous.value,pending:false},provenance:{...metadata.provenance,references:[...new Set([...previous.provenance.references,...command.references??[]])]},...(event.decisionPolicy?.kind==='adopted'?{policySelection:event.decisionPolicy.selection}:{})})
@@ -477,7 +482,8 @@ export class SessionInstruments {
     const assigned = scope.kind === 'assigned' ? new Set(scope.ticketIds) : null
     const withinTicket = (row: { workflowId: string; localTicketId: string }) => withinWorkflow(row.workflowId) && (assigned === null || assigned.has(row.localTicketId))
     const workflows = state.workflows.filter(row => withinWorkflow(row.workflowId))
-    const group = new Map(workflows.map(row => [row.workflowId, { definition: row, tickets: [] as InstrumentCurrentTicket[], references: 0, lastActivity: row.revision }]))
+    const group = new Map(workflows.map(row => [row.workflowId, { definition: row, tickets: [] as InstrumentCurrentTicket[], references: 0, lastActivity: row.revision,
+      progressCounts: { unmarked: 0, 'not-started': 0, 'in-progress': 0, blocked: 0, delivered: 0 } }]))
     let totalTickets = 0, totalTaskReferences = 0
     for (const ticket of state.tickets) {
       if (!withinTicket(ticket)) continue
@@ -491,13 +497,14 @@ export class SessionInstruments {
       totalTaskReferences++
       const lane = group.get(reference.workflowId)!
       lane.references++; lane.lastActivity = Math.max(lane.lastActivity, reference.revision)
+      lane.progressCounts[reference.value.progress?.status ?? 'unmarked']++
       referenceOrder.add(reference.workflowId)
     }
     // Stable ties preserve the existing grouping order: first defined axes, then references-only workflows.
     const shown = new Set([...workflows.filter(row => row.value.axes.length !== 0).map(row => row.workflowId), ...referenceOrder])
     const progress = [...shown].map(workflowId => {
       const lane = group.get(workflowId)!
-      return { workflowId, lastActivity: lane.lastActivity, ticketCount: lane.tickets.length, referenceCount: lane.references,
+      return { workflowId, lastActivity: lane.lastActivity, ticketCount: lane.tickets.length, referenceCount: lane.references, progressCounts: lane.progressCounts,
         axes: statusCountsFor([lane.definition], lane.tickets).map(({ axisKey, label, counting, unreported, statuses }) =>
           ({ axisKey, label, counting, unreported, statuses: statuses.map(({ statusKey, label, count }) => ({ statusKey, label, count })) })) }
     }).sort((left, right) => right.lastActivity - left.lastActivity)
@@ -553,7 +560,7 @@ export class SessionInstruments {
       if(command.action==='adopt-decision-recommendation' && (!this.decisionPolicy||context.access.author.kind!=='agent')) throw new ControlsError('access-denied','recommendation adoption requires supported agent context')
       const policy=await this.policyState(context.controls.instance,signal)
       signal?.throwIfAborted()
-      if(this.decisionPolicy && (command.action==='put-decision'||command.action==='adopt-decision-recommendation')) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
+      if(this.decisionPolicy && (command.action==='put-decision'||command.action==='adopt-decision-recommendation'||command.action==='set-task-progress')) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
       this.checkFeature(context.controls,state,command)
       const finalTime=revision(this.now(),'recordedAt')
       let decisionPolicy:DecisionPolicyEventEffect|undefined
@@ -574,7 +581,7 @@ export class SessionInstruments {
         && typeof command.value.recommendation==='string' && command.value.options?.filter(o=>o.key===command.value.recommendation).length===1) {
         decisionPolicy={kind:'bound',binding:{createdRevision:increment(current.revision),optionKey:command.value.recommendation,policy:policy.epoch}}
       }
-      const candidate: InstrumentDocument = { ...upgradeInstrumentDocument(current, command.action === 'put-task-reference',decisionPolicy!==undefined,command.action==='put-decision' && command.value.result!==null && typeof command.value.result==='object'), revision: increment(current.revision),
+      const candidate: InstrumentDocument = { ...upgradeInstrumentDocument(current, command.action === 'put-task-reference',decisionPolicy!==undefined,command.action==='put-decision' && command.value.result!==null && typeof command.value.result==='object',command.action==='set-task-progress'), revision: increment(current.revision),
         events: [...current.events, { revision: increment(current.revision), recordedAt:finalTime, author: context.access.author, command,...(decisionPolicy?{decisionPolicy}:{}) }] }
       projectInstrumentDocument(candidate) // malformed references are input errors, not business rulings
       let next = parseInstrumentDocument(candidate)
@@ -629,7 +636,7 @@ export class SessionInstruments {
       const receipt:InstrumentDedup={operationId:command.operationId,author:context.access.author,digest:hash,kind:'compact',appliedRevision}
       const coverage:InstrumentCleanupCoverage={operationId:command.operationId,action:'compact',appliedRevision,author:context.access.author,recordedAt,throughRevision:current.revision,targets:[],removedVersions:0,removedRevisions:[]}
       const dedup=[...current.dedup,...current.events.map((event):InstrumentDedup=>({operationId:event.command.operationId,author:event.author,digest:digest(event.command,event.author),kind:'command',appliedRevision:event.revision,command:instrumentCommandMetadata(event)})),receipt]
-      const next=parseInstrumentDocument({...current,revision:appliedRevision,checkpoint:{throughRevision:appliedRevision,state:checkpointPayload(current,checkpointState)},events:[],dedup,coverage:[...current.coverage,coverage]}) as InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5
+      const next=parseInstrumentDocument({...current,revision:appliedRevision,checkpoint:{throughRevision:appliedRevision,state:checkpointPayload(current,checkpointState)},events:[],dedup,coverage:[...current.coverage,coverage]}) as CheckpointDocument
       signal?.throwIfAborted()
       // CAS has begun: cancellation cannot turn a durable acknowledgement into rollback.
       progress?.(true)
@@ -677,7 +684,7 @@ export class SessionInstruments {
       const appliedRevision=increment(current.revision),receipt:InstrumentDedup={operationId:command.operationId,author:context.access.author,digest:hash,kind:'purge-history',appliedRevision}
       const coverage:InstrumentCleanupCoverage={operationId:command.operationId,action:'purge-history',appliedRevision,author:context.access.author,recordedAt,throughRevision:command.throughRevision,targets:command.targets,removedVersions,removedRevisions:removedRevisions.sort((a,b)=>a-b)}
       const dedup=[...current.dedup,...current.events.map((event):InstrumentDedup=>({operationId:event.command.operationId,author:event.author,digest:digest(event.command,event.author),kind:'command',appliedRevision:event.revision,command:instrumentCommandMetadata(event)})),receipt]
-      const next=parseInstrumentDocument({...current,revision:appliedRevision,checkpoint:{throughRevision:appliedRevision,state:checkpointPayload(current,checkpointState)},events:[],dedup,coverage:[...current.coverage,coverage]}) as InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5
+      const next=parseInstrumentDocument({...current,revision:appliedRevision,checkpoint:{throughRevision:appliedRevision,state:checkpointPayload(current,checkpointState)},events:[],dedup,coverage:[...current.coverage,coverage]}) as CheckpointDocument
       signal?.throwIfAborted()
       // CAS has begun: cancellation cannot turn a durable acknowledgement into rollback.
       progress?.(true)
@@ -691,7 +698,7 @@ export class SessionInstruments {
   private cleanupAccess(context:{controls:SessionControlsView;access:InstrumentAccess},sessionId:string):void {
     if(context.access.scope.kind!=='coordinator' || sessionId!==context.controls.instance.ownerSessionId) throw new ControlsError('access-denied','source cleanup requires authenticated owner coordinator context')
   }
-  private cleanupResult(document:InstrumentDocumentV2|InstrumentDocumentV3|InstrumentDocumentV4|InstrumentDocumentV5,access:InstrumentAccess,appliedRevision:number,replayed:boolean,removedVersions:number):InstrumentCleanupResult {
+  private cleanupResult(document:CheckpointDocument,access:InstrumentAccess,appliedRevision:number,replayed:boolean,removedVersions:number):InstrumentCleanupResult {
     return freeze({appliedRevision,replayed,removedVersions,checkpointRevision:document.checkpoint.throughRevision,coverage:document.coverage,snapshot:this.snapshot(document,access,{})})
   }
   private async context(principal: string, sessionId: string, mode: 'read' | 'write', signal?:AbortSignal): Promise<{ controls: SessionControlsView; access: InstrumentAccess }> {
@@ -726,7 +733,7 @@ export class SessionInstruments {
     if (access.scope.kind === 'coordinator') return
     const denied = (): never => { throw new ControlsError('access-denied', 'change exceeds authenticated assignment') }
     if (command.workflowId !== access.scope.workflowId || command.action === 'put-workflow') denied()
-    if (command.action === 'put-ticket' || command.action === 'put-task-reference') {
+    if ('localTicketId' in command) {
       if (!access.scope.ticketIds.includes(command.localTicketId)) denied()
       return
     }
@@ -740,6 +747,7 @@ export class SessionInstruments {
     if (command.action === 'put-workflow' && !state.workflows.some(row => row.workflowId === command.workflowId)) allowed = controls.policy.features.ticketProgress.status === 'configured' || controls.policy.features.pendingDecisions.status === 'configured' || command.value.axes.length === 0 && controls.policy.features.windows?.status === 'configured'
     if (command.action === 'put-task-reference' && !state.taskReferences.some(row => row.workflowId === command.workflowId && row.localTicketId === command.localTicketId)) allowed = controls.policy.features.ticketProgress.status === 'configured' || controls.policy.features.pendingDecisions.status === 'configured' || controls.policy.features.windows?.status === 'configured'
     if (command.action === 'put-ticket' && !state.tickets.some(row => row.workflowId === command.workflowId && row.localTicketId === command.localTicketId)) allowed = controls.policy.features.ticketProgress.status === 'configured'
+    if (command.action === 'set-task-progress' && !state.taskReferences.some(row => row.workflowId === command.workflowId && row.localTicketId === command.localTicketId && row.value.progress)) allowed = controls.policy.features.ticketProgress.status === 'configured'
     if (command.action === 'put-decision' && !state.decisions.some(row => row.workflowId === command.workflowId && row.decisionId === command.decisionId)) allowed = controls.policy.features.pendingDecisions.status === 'configured'
     if (!allowed) throw new ControlsError('feature-disabled', 'new instrument records require the corresponding configured feature; retained records remain available')
   }
@@ -772,7 +780,7 @@ export class SessionInstruments {
       if (event.revision <= (filter.afterRevision ?? 0)) return false
       const command = event.command
       if (!withinWorkflow(command.workflowId)) return false
-      if (command.action === 'put-ticket' || command.action === 'put-task-reference') return withinTicket(command.workflowId, command.localTicketId)
+      if ('localTicketId' in command) return withinTicket(command.workflowId, command.localTicketId)
       if (command.action === 'put-decision' || command.action==='adopt-decision-recommendation') {
         const version = versions.get(event.revision)
         return !!version && visibleDecisions.has(keyOf(command.workflowId, command.decisionId)) && decisionAllowed(access, command.workflowId, version.value, version.creator)

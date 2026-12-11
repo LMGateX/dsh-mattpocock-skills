@@ -18,7 +18,7 @@ test('first structured result upgrades on demand to V5 and reopens without alter
   const applied = await f.instruments.apply('A', 'A', command)
   const stored = await f.storage.read(id)
   assert.equal(stored.schemaVersion, 5)
-  assert.deepEqual(applied.snapshot.capabilities.storageVersions, [1, 2, 3, 4, 5])
+  assert.deepEqual(applied.snapshot.capabilities.storageVersions, [1, 2, 3, 4, 5, 6])
   assert.equal(applied.snapshot.capabilities.structuredDecisionResults, true)
   const coldStorage = { read: async () => JSON.parse(JSON.stringify(stored)), compareAndSwap: async () => assert.fail('replay must not write') }
   const reopened = new SessionInstruments(f.controls, coldStorage, f.authority)

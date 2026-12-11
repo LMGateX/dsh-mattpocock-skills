@@ -23,7 +23,17 @@ export interface TicketValue {
 export type TaskReferenceSource = { readonly kind: 'external'; readonly instance: string; readonly project: string; readonly taskId: string }
   | { readonly kind: 'repository'; readonly repositoryAnchor: string; readonly relativePath: string; readonly anchor?: string }
   | { readonly kind: 'unverified' }
-export interface TaskReferenceValue { readonly source: TaskReferenceSource; readonly locator: string; readonly label?: string }
+export type TaskProgressStatus = 'not-started' | 'in-progress' | 'blocked' | 'delivered'
+export interface TaskProgressValue {
+  readonly status: TaskProgressStatus
+  readonly blocker?: { readonly reason: string; readonly owner: string; readonly resumeWhen: string }
+}
+export interface TaskProgress extends TaskProgressValue { readonly author: InstrumentAuthor; readonly recordedAt: number }
+interface TaskReferenceInput { readonly source: TaskReferenceSource; readonly locator: string; readonly label?: string }
+export interface TaskReferenceValue extends TaskReferenceInput {
+  /** Local authored overlay, not the current state of the source. */
+  readonly progress?: TaskProgress
+}
 export interface DecisionValue {
   readonly question: string
   readonly status: string
@@ -42,7 +52,8 @@ interface CommandBase { readonly operationId: string; readonly expectedRevision:
 export type InstrumentCommand = CommandBase & (
   | { readonly action: 'put-workflow'; readonly value: WorkflowValue }
   | { readonly action: 'put-ticket'; readonly localTicketId: string; readonly value: TicketValue }
-  | { readonly action: 'put-task-reference'; readonly localTicketId: string; readonly value: TaskReferenceValue }
+  | { readonly action: 'put-task-reference'; readonly localTicketId: string; readonly value: TaskReferenceInput }
+  | { readonly action: 'set-task-progress'; readonly localTicketId: string; readonly value: TaskProgressValue }
   | { readonly action: 'put-decision'; readonly decisionId: string; readonly value: DecisionValue }
   | { readonly action:'adopt-decision-recommendation';readonly decisionId:string;readonly value:{readonly optionKey:string;readonly decisionRevision:number;readonly policyEpochId:string;readonly policyRevision:number} }
   | { readonly action: 'set-decision-view'; readonly decisionId: string; readonly value: DecisionViewValue }
@@ -60,7 +71,8 @@ export interface InstrumentDocumentV3 extends Omit<InstrumentDocumentV2, 'schema
 }
 export interface InstrumentDocumentV4 extends Omit<InstrumentDocumentV3, 'schemaVersion'> { readonly schemaVersion:4 }
 export interface InstrumentDocumentV5 extends Omit<InstrumentDocumentV4, 'schemaVersion'> { readonly schemaVersion:5 }
-export type InstrumentDocument = InstrumentDocumentV1 | InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5
+export interface InstrumentDocumentV6 extends Omit<InstrumentDocumentV5, 'schemaVersion'> { readonly schemaVersion:6 }
+export type InstrumentDocument = InstrumentDocumentV1 | InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5 | InstrumentDocumentV6
 export interface InstrumentDedup {
   readonly operationId:string; readonly author:InstrumentAuthor; readonly digest:string
   readonly appliedRevision:number; readonly kind:'command'|'compact'|'purge-history'
@@ -72,7 +84,7 @@ export interface InstrumentCommandMetadata {
 }
 export function instrumentCommandMetadata(event:InstrumentEvent):InstrumentCommandMetadata {
   const c=event.command,workflowId=c.workflowId
-  const target:InstrumentHistoryTarget=c.action==='put-workflow' ? {kind:'workflow',workflowId} : c.action==='put-ticket' || c.action==='put-task-reference' ? {kind:c.action==='put-ticket'?'ticket':'task-reference',workflowId,localTicketId:c.localTicketId} : {kind:'decision',workflowId,decisionId:c.decisionId}
+  const target:InstrumentHistoryTarget=c.action==='put-workflow' ? {kind:'workflow',workflowId} : 'localTicketId' in c ? {kind:c.action==='put-ticket'?'ticket':'task-reference',workflowId,localTicketId:c.localTicketId} : {kind:'decision',workflowId,decisionId:c.decisionId}
   return {action:c.action,target,expectedRevision:c.expectedRevision,recordedAt:event.recordedAt,...(event.decisionPolicy ? {decisionPolicy:event.decisionPolicy} : {})}
 }
 export type InstrumentHistoryTarget = {readonly kind:'workflow';readonly workflowId:string}
@@ -87,7 +99,12 @@ export interface InstrumentCleanupCoverage {
 export interface InstrumentCompactInput {readonly operationId:string;readonly expectedRevision:number}
 export interface InstrumentPurgeHistoryInput extends InstrumentCompactInput {readonly throughRevision:number;readonly targets:readonly InstrumentHistoryTarget[]}
 const EMPTY_INSTRUMENT_STATE: InstrumentState = freeze({businessRevision:0,viewerRevisions:{},workflows:[],tickets:[],taskReferences:[],decisions:[],decisionViews:[]})
-export function upgradeInstrumentDocument(document: InstrumentDocument, references = false, policy = false, structuredResults = false): InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5 {
+export function upgradeInstrumentDocument(document: InstrumentDocument, references = false, policy = false, structuredResults = false, taskProgress = false): Exclude<InstrumentDocument, InstrumentDocumentV1> {
+  if (document.schemaVersion === 6) return document
+  if (taskProgress) {
+    const upgraded = upgradeInstrumentDocument(document, true, true, true)
+    return freeze({ ...upgraded, schemaVersion: 6, checkpoint: { ...upgraded.checkpoint, state: { ...upgraded.checkpoint.state, taskReferences: 'taskReferences' in upgraded.checkpoint.state ? upgraded.checkpoint.state.taskReferences : [] } } })
+  }
   if (document.schemaVersion === 5) return document
   if (structuredResults) { const upgraded=upgradeInstrumentDocument(document,true,true); return freeze({...upgraded,schemaVersion:5,checkpoint:{...upgraded.checkpoint,state:{...upgraded.checkpoint.state,taskReferences:'taskReferences' in upgraded.checkpoint.state ? upgraded.checkpoint.state.taskReferences : []}}}) }
   if (document.schemaVersion === 4) return document
@@ -105,8 +122,8 @@ export interface DecisionRecord { readonly workflowId: string; readonly decision
 export interface DecisionViewRecord { readonly workflowId: string; readonly decisionId: string; readonly principalId: string; readonly revision: number; readonly value: DecisionViewValue }
 export interface InstrumentState { readonly businessRevision: number; readonly viewerRevisions: Readonly<Record<string, number>>; readonly workflows: readonly WorkflowRecord[]; readonly tickets: readonly TicketRecord[]; readonly taskReferences: readonly TaskReferenceRecord[]; readonly decisions: readonly DecisionRecord[]; readonly decisionViews: readonly DecisionViewRecord[] }
 
-function text(value: unknown, where: string): string {
-  if (typeof value !== 'string' || value.trim().length === 0 || value.length > 65536 || value.includes('\0')) invalid(where + ' must be non-empty text, at most 65536 characters')
+function text(value: unknown, where: string, maxLength = 65536): string {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > maxLength || value.includes('\0')) invalid(where + ' must be non-empty text, at most ' + maxLength + ' characters')
   return value
 }
 function nullableText(value: unknown, where: string): string | null { return value === undefined || value === null ? null : text(value, where) }
@@ -164,8 +181,23 @@ function ticketValue(value: unknown): TicketValue {
     ...(Object.hasOwn(raw, 'disposition') ? { disposition: nullableText(raw.disposition, 'ticket disposition') } : {}),
     ...(Object.hasOwn(raw, 'suspicionMode') ? (raw.suspicionMode === 'auto' || raw.suspicionMode === 'off' ? { suspicionMode: raw.suspicionMode } : invalid('ticket suspicionMode must be auto or off')) : {}) }
 }
-function taskReferenceValue(value: unknown): TaskReferenceValue {
-  const raw = record(value, 'task reference', ['source', 'locator', 'label'])
+function taskProgressValue(value: unknown, persisted: true): TaskProgress
+function taskProgressValue(value: unknown, persisted?: false): TaskProgressValue
+function taskProgressValue(value: unknown, persisted = false): TaskProgressValue | TaskProgress {
+  const raw = record(value, 'task progress', ['status', 'blocker', ...(persisted ? ['author', 'recordedAt'] : [])])
+  const status = raw.status
+  if (status !== 'not-started' && status !== 'in-progress' && status !== 'blocked' && status !== 'delivered') invalid('unknown task progress status')
+  let blocker: TaskProgressValue['blocker']
+  if (Object.hasOwn(raw, 'blocker')) {
+    if (status !== 'blocked') invalid('blocker is only accepted for blocked progress')
+    const input = record(raw.blocker, 'task blocker', ['reason', 'owner', 'resumeWhen'])
+    blocker = { reason: text(input.reason, 'blocker reason', 256), owner: text(input.owner, 'blocker owner', 256), resumeWhen: text(input.resumeWhen, 'blocker resumeWhen', 256) }
+  }
+  const report: TaskProgressValue = { status, ...(blocker ? { blocker } : {}) }
+  return persisted ? { ...report, author: parseAuthor(raw.author), recordedAt: revision(raw.recordedAt, 'progress recordedAt') } : report
+}
+function taskReferenceValue(value: unknown, progress = false): TaskReferenceValue {
+  const raw = record(value, 'task reference', ['source', 'locator', 'label', ...(progress ? ['progress'] : [])])
   const input = record(raw.source, 'task reference source')
   let source: TaskReferenceSource
   if (input.kind === 'external') {
@@ -180,7 +212,8 @@ function taskReferenceValue(value: unknown): TaskReferenceValue {
   } else if (input.kind === 'unverified') {
     record(input, 'unverified source', ['kind']); source = { kind: 'unverified' }
   } else return invalid('task reference source kind must be external, repository or unverified')
-  return { source, locator: text(raw.locator, 'task reference locator'), ...(Object.hasOwn(raw, 'label') ? { label: text(raw.label, 'task reference label') } : {}) }
+  return { source, locator: text(raw.locator, 'task reference locator'), ...(Object.hasOwn(raw, 'label') ? { label: text(raw.label, 'task reference label') } : {}),
+    ...(Object.hasOwn(raw, 'progress') ? { progress: taskProgressValue(raw.progress, true) } : {}) }
 }
 function decisionValue(value: unknown, structuredResults = true): DecisionValue {
   const raw = record(value, 'decision', ['question', 'status', 'pending', 'awaitingImplementation', 'ticketIds', 'context', 'options', 'recommendation', 'impact', 'addressee', 'result'])
@@ -215,6 +248,7 @@ export function parseInstrumentCommand(value: unknown): InstrumentCommand {
     case 'put-workflow': record(raw, 'command', baseKeys); return freeze({ ...base, action: raw.action, value: shape('workflow value', WORKFLOW_VALUE_SHAPE, () => workflowValue(raw.value)) })
     case 'put-ticket': record(raw, 'command', [...baseKeys, 'localTicketId']); return freeze({ ...base, action: raw.action, localTicketId: id(raw.localTicketId, 'localTicketId'), value: shape('ticket value', TICKET_VALUE_SHAPE, () => ticketValue(raw.value)) })
     case 'put-task-reference': record(raw, 'command', [...baseKeys, 'localTicketId']); return freeze({ ...base, action: raw.action, localTicketId: id(raw.localTicketId, 'localTicketId'), value: shape('task reference value', '{source, locator, label?}', () => taskReferenceValue(raw.value)) })
+    case 'set-task-progress': record(raw, 'command', [...baseKeys, 'localTicketId']); return freeze({ ...base, action: raw.action, localTicketId: id(raw.localTicketId, 'localTicketId'), value: shape('task progress value', '{status:"not-started"|"in-progress"|"blocked"|"delivered", blocker?:{reason, owner, resumeWhen}}', () => taskProgressValue(raw.value)) })
     case 'put-decision': record(raw, 'command', [...baseKeys, 'decisionId']); return freeze({ ...base, action: raw.action, decisionId: id(raw.decisionId, 'decisionId'), value: shape('decision value', DECISION_VALUE_SHAPE, () => decisionValue(raw.value)) })
     case 'adopt-decision-recommendation': {
       record(raw,'command',[...baseKeys,'decisionId'])
@@ -228,7 +262,7 @@ export function parseInstrumentCommand(value: unknown): InstrumentCommand {
       const view = shape('decision view value', '{read, hidden}', () => record(raw.value, 'decision view', ['read', 'hidden']))
       return freeze({ ...base, action: raw.action, decisionId: id(raw.decisionId, 'decisionId'), value: { read: boolean(view.read, 'read'), hidden: boolean(view.hidden, 'hidden') } })
     }
-    default: return invalid('unknown instrument action; accepted actions: put-workflow, put-ticket, put-task-reference, put-decision, adopt-decision-recommendation, set-decision-view')
+    default: return invalid('unknown instrument action; accepted actions: put-workflow, put-ticket, put-task-reference, set-task-progress, put-decision, adopt-decision-recommendation, set-decision-view')
   }
 }
 
@@ -250,7 +284,7 @@ export function parseInstrumentHistoryTarget(value: unknown): InstrumentHistoryT
   if(r.kind==='decision') {record(value,'decision target',['kind','workflowId','decisionId']);return {kind:'decision',workflowId,decisionId:id(r.decisionId,'decisionId')}}
   return invalid('unknown instrument history target kind; accepted kinds: workflow, ticket, task-reference, decision')
 }
-function checkpointState(value: unknown, cut: number, references: boolean, policy = false, structuredResults = false): InstrumentState {
+function checkpointState(value: unknown, cut: number, references: boolean, policy: boolean, structuredResults: boolean, taskProgress: boolean): InstrumentState {
   const s=record(value,'checkpoint state',['businessRevision','viewerRevisions','workflows','tickets','decisions','decisionViews',...(references ? ['taskReferences'] : [])])
   const viewers=record(s.viewerRevisions,'viewer revisions')
   const viewerRevisions=Object.fromEntries(Object.entries(viewers).map(([key,value])=>[id(key,'viewer'),revision(value,'viewer revision')]))
@@ -267,7 +301,7 @@ function checkpointState(value: unknown, cut: number, references: boolean, polic
   })
   const workflows=parseRows(s.workflows,'workflow',workflowValue) as unknown as readonly WorkflowRecord[]
   const tickets=parseRows(s.tickets,'ticket',ticketValue) as unknown as readonly TicketRecord[]
-  const taskReferences=references ? parseRows(s.taskReferences,'task-reference',taskReferenceValue) as unknown as readonly TaskReferenceRecord[] : []
+  const taskReferences=references ? parseRows(s.taskReferences,'task-reference',value=>taskReferenceValue(value,taskProgress)) as unknown as readonly TaskReferenceRecord[] : []
   const decisions=parseRows(s.decisions,'decision',value=>decisionValue(value,structuredResults)) as unknown as readonly DecisionRecord[]
   const decisionViews=array(s.decisionViews,'decision views').map(value=>{
     const v=record(value,'decision view',['workflowId','decisionId','principalId','revision','value']),payload=record(v.value,'view value',['read','hidden'])
@@ -299,22 +333,22 @@ function checkpointState(value: unknown, cut: number, references: boolean, polic
   if(businessRevision+Object.values(viewerRevisions).reduce((sum,n)=>sum+n,0)>cut) invalid('checkpoint business/viewer revision exceeds source cut')
   return freeze({businessRevision,viewerRevisions,workflows,tickets,taskReferences,decisions,decisionViews})
 }
-function parseCommandMetadata(value:unknown,policy=false):InstrumentCommandMetadata {
+function parseCommandMetadata(value:unknown,policy:boolean,taskProgress:boolean):InstrumentCommandMetadata {
   const m=record(value,'technical command metadata',['action','target','expectedRevision','recordedAt',...(policy?['decisionPolicy']:[])])
-  if(m.action!=='put-workflow' && m.action!=='put-ticket' && m.action!=='put-task-reference' && m.action!=='put-decision' && m.action!=='set-decision-view' && !(policy&&m.action==='adopt-decision-recommendation')) invalid('unknown technical command action')
-  const target=parseInstrumentHistoryTarget(m.target),kind=m.action==='put-workflow'?'workflow':m.action==='put-ticket'?'ticket':m.action==='put-task-reference'?'task-reference':'decision'
+  if(m.action!=='put-workflow' && m.action!=='put-ticket' && m.action!=='put-task-reference' && m.action!=='put-decision' && m.action!=='set-decision-view' && !(policy&&m.action==='adopt-decision-recommendation') && !(taskProgress&&m.action==='set-task-progress')) invalid('unknown technical command action')
+  const target=parseInstrumentHistoryTarget(m.target),kind=m.action==='put-workflow'?'workflow':m.action==='put-ticket'?'ticket':m.action==='put-task-reference'||m.action==='set-task-progress'?'task-reference':'decision'
   if(target.kind!==kind) invalid('technical command action and target differ')
   const decisionPolicy=m.decisionPolicy===undefined?undefined:parseDecisionPolicyEventEffect(m.decisionPolicy)
   if(decisionPolicy && (decisionPolicy.kind==='bound' ? m.action!=='put-decision' : m.action!=='adopt-decision-recommendation') || m.action==='adopt-decision-recommendation'&&decisionPolicy?.kind!=='adopted') invalid('technical command/effect action mismatch')
   return {action:m.action as InstrumentCommand['action'],target,expectedRevision:revision(m.expectedRevision,'expectedRevision'),recordedAt:revision(m.recordedAt,'recordedAt'),...(decisionPolicy?{decisionPolicy}:{})}
 }
-function dedupRows(value: unknown, cut:number, policy=false): readonly InstrumentDedup[] {
+function dedupRows(value: unknown, cut:number, policy:boolean, taskProgress:boolean): readonly InstrumentDedup[] {
   const rows=array(value,'instrument dedup').map(value=>{
     const d=record(value,'dedup receipt',['operationId','author','digest','appliedRevision','kind','command'])
     if(typeof d.digest!=='string' || !/^[a-f0-9]{64}$/u.test(d.digest)) invalid('invalid SHA256 command digest')
     if(d.kind!=='command' && d.kind!=='compact' && d.kind!=='purge-history') invalid('invalid dedup receipt kind')
     if(d.kind!=='command' && d.command!==undefined) invalid('cleanup receipt must not carry command metadata')
-    return {operationId:id(d.operationId,'operationId'),author:parseAuthor(d.author),digest:d.digest,appliedRevision:revision(d.appliedRevision,'appliedRevision'),kind:d.kind,...(d.kind==='command'?{command:parseCommandMetadata(d.command,policy)}:{})} as InstrumentDedup
+    return {operationId:id(d.operationId,'operationId'),author:parseAuthor(d.author),digest:d.digest,appliedRevision:revision(d.appliedRevision,'appliedRevision'),kind:d.kind,...(d.kind==='command'?{command:parseCommandMetadata(d.command,policy,taskProgress)}:{})} as InstrumentDedup
   })
   if(rows.length!==cut || rows.some((d,i)=>d.appliedRevision!==i+1) || new Set(rows.map(d=>d.operationId)).size!==rows.length) invalid('checkpoint dedup receipt revision gap or duplicate')
   return rows
@@ -376,8 +410,41 @@ function validateCheckpointCounters(state:InstrumentState,dedup:readonly Instrum
   }
   if(state.decisionViews.length!==latestViews.size || state.decisionViews.some(view=>latestViews.get(JSON.stringify([view.workflowId,view.decisionId,view.principalId]))!==view.revision)) invalid('checkpoint personal view inventory/revision differs from actual viewer receipts')
 }
-function validateCheckpointAuthors(state:InstrumentState,dedup:readonly InstrumentDedup[]):void {
+type ReferenceProvenance = Pick<Change<TaskReferenceValue>, 'author' | 'recordedAt' | 'references'>
+function validateReferenceMarkerHistory(row: TaskReferenceRecord, sources: readonly InstrumentDedup[]): ReferenceProvenance | undefined {
+  const retained = new Map(row.history.map(version => [version.revision, version]))
+  let lastPut: InstrumentDedup | undefined, marker: InstrumentDedup | undefined, previous: Change<TaskReferenceValue> | undefined
+  for (const receipt of sources) {
+    const version = retained.get(receipt.appliedRevision)
+    if (receipt.command!.action === 'put-task-reference') lastPut = receipt
+    if (receipt.command!.action === 'set-task-progress') {
+      if (!lastPut) invalid('checkpoint task progress has no preceding task reference')
+      if (version && previous) {
+        const { progress: _before, ...before } = previous.value, { progress: _after, ...after } = version.value
+        if (JSON.stringify(before) !== JSON.stringify(after)) invalid('retained progress changed reference fields')
+      }
+      marker = receipt
+    } else if (version && previous && JSON.stringify(version.value.progress) !== JSON.stringify(previous.value.progress)) invalid('retained reference write changed task progress')
+    if (version) {
+      const progress = version.value.progress
+      if (marker ? !progress || progress.recordedAt !== marker.command!.recordedAt || JSON.stringify(progress.author) !== JSON.stringify(marker.author) : progress !== undefined) {
+        invalid('checkpoint task progress provenance differs from source receipt')
+      }
+      const original = marker && retained.get(marker.appliedRevision)
+      if (original && JSON.stringify(original.value.progress) !== JSON.stringify(progress)) invalid('checkpoint task progress differs from its retained report')
+    }
+    previous = version
+  }
+  if (lastPut && lastPut.appliedRevision !== row.revision) {
+    // A purge may remove the old reference version and its evidence, but its
+    // technical receipt still proves the author and time of the current source fields.
+    return freeze({ author: lastPut.author, recordedAt: lastPut.command!.recordedAt, references: retained.get(lastPut.appliedRevision)?.references ?? [] })
+  }
+  return undefined
+}
+function validateCheckpointAuthors(state:InstrumentState,dedup:readonly InstrumentDedup[],taskProgress:boolean): ReadonlyMap<string, ReferenceProvenance> {
   const receipts=new Map(dedup.map(d=>[d.appliedRevision,d])),firstCreators=new Map<string,InstrumentAuthor>(),byTarget=new Map<string,InstrumentDedup[]>()
+  const referenceProvenance = new Map<string, ReferenceProvenance>()
   // Cold validation indexes each ordered business receipt once. Re-scanning the
   // full dedup chain per decision makes both legacy and V4 checkpoints quadratic.
   for(const receipt of dedup) if(receipt.kind==='command' && receipt.command!.action!=='set-decision-view') {
@@ -389,6 +456,10 @@ function validateCheckpointAuthors(state:InstrumentState,dedup:readonly Instrume
   for(const group of groups) for(const row of group.rows) {
     const target:InstrumentHistoryTarget=group.kind==='workflow' ? {kind:'workflow',workflowId:row.workflowId} : (group.kind==='ticket' || group.kind==='task-reference') && 'localTicketId' in row ? {kind:group.kind,workflowId:row.workflowId,localTicketId:row.localTicketId} : 'decisionId' in row ? {kind:'decision',workflowId:row.workflowId,decisionId:row.decisionId} : invalid('invalid checkpoint object target')
     const targetKey=JSON.stringify(target)
+    if (taskProgress && target.kind === 'task-reference') {
+      const provenance = validateReferenceMarkerHistory(row as TaskReferenceRecord, byTarget.get(targetKey) ?? [])
+      if (provenance) referenceProvenance.set(entityKey(target.workflowId, target.localTicketId), provenance)
+    }
     if(group.kind==='decision') {
       const first=firstCreators.get(targetKey),creator='creator' in row ? row.creator : undefined
       if(!first || JSON.stringify(first)!==JSON.stringify(creator)) invalid('checkpoint decision creator differs from first source target receipt')
@@ -413,18 +484,23 @@ function validateCheckpointAuthors(state:InstrumentState,dedup:readonly Instrume
     }
     for(const version of row.history) {
       const receipt=receipts.get(version.revision),meta=receipt?.command
-      if(!receipt || receipt.kind!=='command' || !meta || (meta.action!=='put-'+group.kind && !(group.kind==='decision'&&meta.action==='adopt-decision-recommendation')) || JSON.stringify(meta.target)!==targetKey || meta.recordedAt!==version.recordedAt || JSON.stringify(receipt.author)!==JSON.stringify(version.author)) invalid('checkpoint retained version metadata differs from source receipt')
+      if(!receipt || receipt.kind!=='command' || !meta || (meta.action!=='put-'+group.kind && !(group.kind==='decision'&&meta.action==='adopt-decision-recommendation') && !(group.kind==='task-reference'&&meta.action==='set-task-progress')) || JSON.stringify(meta.target)!==targetKey || meta.recordedAt!==version.recordedAt || JSON.stringify(receipt.author)!==JSON.stringify(version.author)) invalid('checkpoint retained version metadata differs from source receipt')
       const expectedSelection=meta.decisionPolicy?.kind==='adopted'?meta.decisionPolicy.selection:undefined
       if(JSON.stringify(version.policySelection)!==JSON.stringify(expectedSelection)) invalid('retained policy selection differs from source receipt')
     }
   }
+  return referenceProvenance
 }
 /** Composite keys never alias opaque IDs containing separators. Map insertion order is
  * the source's first-insertion order, even when a later event replaces a row. */
 function entityKey(workflowId: string, localId: string): string { return JSON.stringify([workflowId, localId]) }
 // Only successful strict parses register identities here. This is pure source
 // state, never a principal/scope-authorized snapshot. Weak keys follow source life.
-const validatedDocuments = new WeakMap<object, { readonly document: InstrumentDocument; readonly state: InstrumentState }>()
+const validatedDocuments = new WeakMap<object, { readonly document: InstrumentDocument; readonly state: InstrumentState; readonly referenceProvenance: ReadonlyMap<string, ReferenceProvenance> | undefined }>()
+/** @internal Source reference author/time for a validated checkpoint whose latest change is a marker. */
+export function checkpointReferenceProvenance(document: InstrumentDocument, workflowId: string, localTicketId: string): ReferenceProvenance | undefined {
+  return validatedDocuments.get(document)?.referenceProvenance?.get(entityKey(workflowId, localTicketId))
+}
 function deeplyFrozenData(value: unknown, seen = new WeakSet<object>()): boolean {
   if (value === null || typeof value !== 'object') return true
   if (!Object.isFrozen(value)) return false
@@ -442,7 +518,7 @@ export function projectInstrumentDocument(document: InstrumentDocument): Instrum
   const base = document.schemaVersion !== 1 ? document.checkpoint.state : EMPTY_INSTRUMENT_STATE
   const workflows = new Map(base.workflows.map(row => [row.workflowId, row]))
   const tickets = new Map(base.tickets.map(row => [entityKey(row.workflowId, row.localTicketId), row]))
-  const taskReferences = new Map((document.schemaVersion >= 3 ? (document as InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5).checkpoint.state.taskReferences : []).map(row => [entityKey(row.workflowId, row.localTicketId), row]))
+  const taskReferences = new Map((document.schemaVersion === 1 || document.schemaVersion === 2 ? [] : document.checkpoint.state.taskReferences).map(row => [entityKey(row.workflowId, row.localTicketId), row]))
   const referenceSources = new Map<string, string>()
   const sourceKey = (workflowId: string, source: TaskReferenceSource): string => JSON.stringify([workflowId, source])
   for (const row of taskReferences.values()) if (row.value.source.kind !== 'unverified') referenceSources.set(sourceKey(row.workflowId, row.value.source), row.localTicketId)
@@ -494,7 +570,7 @@ export function projectInstrumentDocument(document: InstrumentDocument): Instrum
       const group = workflowTickets.get(command.workflowId) ?? new Map<string, TicketRecord>()
       group.set(command.localTicketId, row); workflowTickets.set(command.workflowId, group)
     } else if (command.action === 'put-task-reference') {
-      if (document.schemaVersion < 3) invalid('task references require instrument schemaVersion 3 or 4')
+      if (document.schemaVersion < 3) invalid('task references require instrument schemaVersion 3 or newer')
       const key = entityKey(command.workflowId, command.localTicketId), previous = taskReferences.get(key)
       if (tickets.has(key)) invalid('local task handle already has another record kind')
       if (previous && JSON.stringify(previous.value.source) !== JSON.stringify(command.value.source)) invalid('task reference source identity is immutable')
@@ -507,6 +583,12 @@ export function projectInstrumentDocument(document: InstrumentDocument): Instrum
       const value = { ...previous?.value, ...command.value }
       taskReferences.set(key, { workflowId: command.workflowId, localTicketId: command.localTicketId, revision: event.revision, value,
         history: append('task-reference' + key, previous?.history ?? [], change(value)) })
+    } else if (command.action === 'set-task-progress') {
+      if (document.schemaVersion < 6) invalid('task progress requires instrument schemaVersion 6')
+      const key = entityKey(command.workflowId, command.localTicketId), previous = taskReferences.get(key)
+      if (!previous) invalid('task progress requires an existing task reference')
+      const value = { ...previous.value, progress: { ...command.value, author: event.author, recordedAt: event.recordedAt } }
+      taskReferences.set(key, { ...previous, revision: event.revision, value, history: append('task-reference' + key, previous.history, change(value)) })
     } else if (command.action === 'adopt-decision-recommendation') {
       const key=entityKey(command.workflowId,command.decisionId),previous=decisions.get(key),effect=event.decisionPolicy
       if(document.schemaVersion<4||!previous||event.author.kind!=='agent'||effect?.kind!=='adopted') invalid('adoption requires a trusted V4 agent effect')
@@ -554,25 +636,26 @@ export const parseInstrumentDocument = immutableDocumentParser((value: unknown):
   }
   try {
     const raw=record(value,'instrument document',['schemaVersion','revision','instrumentInstanceId','ownerSessionId','controlWorkspaceId','events','checkpoint','dedup','coverage'])
-    if(raw.schemaVersion!==1 && raw.schemaVersion!==2 && raw.schemaVersion!==3 && raw.schemaVersion!==4 && raw.schemaVersion!==5) invalid('unsupported instrument schemaVersion')
+    if(raw.schemaVersion!==1 && raw.schemaVersion!==2 && raw.schemaVersion!==3 && raw.schemaVersion!==4 && raw.schemaVersion!==5 && raw.schemaVersion!==6) invalid('unsupported instrument schemaVersion')
     if(raw.schemaVersion===1) record(value,'V1 instrument document',['schemaVersion','revision','instrumentInstanceId','ownerSessionId','controlWorkspaceId','events'])
     const docRevision=revision(raw.revision,'instrument revision')
     let checkpoint:InstrumentDocumentV2['checkpoint']|InstrumentDocumentV3['checkpoint']|undefined, dedup:readonly InstrumentDedup[]=[], coverage:readonly InstrumentCleanupCoverage[]=[]
+    let referenceProvenance: ReadonlyMap<string, ReferenceProvenance> | undefined
     if(raw.schemaVersion!==1) {
       const c=record(raw.checkpoint,'instrument checkpoint',['throughRevision','state']),cut=revision(c.throughRevision,'checkpoint revision')
       if(cut>docRevision) invalid('checkpoint exceeds source revision')
-      const state=checkpointState(c.state,cut,raw.schemaVersion>=3,raw.schemaVersion>=4,raw.schemaVersion===5)
+      const state=checkpointState(c.state,cut,raw.schemaVersion>=3,raw.schemaVersion>=4,raw.schemaVersion>=5,raw.schemaVersion===6)
       const {taskReferences: _references,...legacy}=state
       checkpoint={throughRevision:cut,state:raw.schemaVersion>=3 ? state : legacy}
-      dedup=dedupRows(raw.dedup,cut,raw.schemaVersion>=4);coverage=cleanupCoverage(raw.coverage,dedup)
+      dedup=dedupRows(raw.dedup,cut,raw.schemaVersion>=4,raw.schemaVersion===6);coverage=cleanupCoverage(raw.coverage,dedup)
       if(raw.schemaVersion<3 && (dedup.some(d=>d.command?.action==='put-task-reference') || coverage.some(c=>c.targets.some(t=>t.kind==='task-reference')))) invalid('task reference receipts require instrument schemaVersion 3')
-      validateCheckpointAuthors(state,dedup)
+      referenceProvenance=validateCheckpointAuthors(state,dedup,raw.schemaVersion===6)
       validateCheckpointCounters(state,dedup)
       validateCheckpointHistory(state,dedup,coverage)
     }
     const cut=checkpoint?.throughRevision??0
     const events=array(raw.events,'instrument events').map((value,index):InstrumentEvent=>{
-      const event=record(value,'instrument event',['revision','recordedAt','author','command',...(raw.schemaVersion===4 || raw.schemaVersion===5?['decisionPolicy']:[])]),eventRevision=cut+index+1
+      const event=record(value,'instrument event',['revision','recordedAt','author','command',...(typeof raw.schemaVersion==='number' && raw.schemaVersion>=4?['decisionPolicy']:[])]),eventRevision=cut+index+1
       if(revision(event.revision,'event revision')!==eventRevision) invalid('instrument event revision gap')
       return {revision:eventRevision,recordedAt:revision(event.recordedAt,'recordedAt'),author:parseAuthor(event.author),command:parseInstrumentCommand(event.command),...(event.decisionPolicy===undefined?{}:{decisionPolicy:parseDecisionPolicyEventEffect(event.decisionPolicy)})}
     })
@@ -581,7 +664,7 @@ export const parseInstrumentDocument = immutableDocumentParser((value: unknown):
     const identity={instrumentInstanceId:id(raw.instrumentInstanceId,'instrumentInstanceId'),ownerSessionId:id(raw.ownerSessionId,'ownerSessionId'),controlWorkspaceId:id(raw.controlWorkspaceId,'controlWorkspaceId'),revision:docRevision,events}
     const result:InstrumentDocument=checkpoint ? raw.schemaVersion>=3 ? {schemaVersion:raw.schemaVersion,...identity,checkpoint:checkpoint as InstrumentDocumentV3['checkpoint'],dedup,coverage} : {schemaVersion:2,...identity,checkpoint,dedup,coverage} : {schemaVersion:1,...identity}
     const state = projectInstrumentDocument(result)
-    const document = freeze(result), entry = { document, state }
+    const document = freeze(result), entry = { document, state, referenceProvenance }
     validatedDocuments.set(document, entry)
     // A storage snapshot may be detached from the parser's own result. It can be
     // reused only AFTER strict parsing and proof that the entire input graph is
