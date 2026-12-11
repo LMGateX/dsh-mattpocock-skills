@@ -4,6 +4,14 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="ticket-closeout-gates"></a>
+
+## alpha.14：逐票收口与轻量标记验收
+
+- 真实挂载模型工具和业务存储公开接缝做 RED/GREEN：无标记旧引用、部分更新、来源保留、真实作者、分组计数、状态历史与压缩、原错误和幂等，以及 assignment 撤销、跨范围、关闭与 CAS。原生输入摘要验证按已授权引用分组、未标记不算未开始、未知不算空、旧票/T/S 不串计数。
+- 真实 Host/Session 的 `agent/pre-step` 与有效投影验收：受影响票覆盖在结算同一步可见，S 数不变但换票、运行关联缺失/截断、可信零、被拒或迟到、同义去重、撤权/OFF、子代理隔离、纯 timeout 和后续获证。对照局部验收等待但有可派切片、真具名停点、已受理待执行；只有真实派发或具体原因算模型处置，不以提示合格宣称生产遵循率改善。
+- 精确 DSH `0.2.3-alpha.4` 独立 Standards/Spec 与界面复核、源码与严格 Host/Client、锁定 vendor、生成物、唯一冻结归档与 stable/beta 隔离原生 Headless。全绿后非强制原子推送主线与新 annotated tag，GitHub 预发布不替换 stable latest，五资产下载逐件回验，经官方管理器安装同一制品并核对应用状态与原服务，无重启。
+
 <a id="summary-reading-performance-gates"></a>
 
 ## alpha.13：续读与读取性能门禁

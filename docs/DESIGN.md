@@ -12,6 +12,10 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 0.24.0-alpha.14：轻量任务标记与逐票收口（2026-12-11）
+
+所有者已认可[轻量标记及 root 调度合同](<TICKET_CLOSEOUT.md>)：agent 只在关键转换标记既有引用，不重写票；结算后逐票检查，优先验收交付在办票，局部停点不能当成整票暂停。模型提示不取代项目约定，也不设通用业务审批。获准隔离实施、测试、独立复核、非强制推送、GitHub 预发布、同一下载回验归档原位安装到现有本机 DSH Web Profile。首次真实标记的 V6 CAS 是按操作新增表示，非后台迁移或历史重写；保持旧数据可读，不改宿主、vendor、provider、channel，不自动重启、不迁移生产票、不 npm publish。
+
 ## 0.24.0-alpha.13：输入摘要续读与插件读取性能（2026-12-11）
 
 所有者已认可[续读与读取性能合同](SUMMARY_READING_PERFORMANCE.md)及[交付门禁](IMPLEMENTATION_PLAN.md#summary-reading-performance-gates)。本节替代旧的「任何失读恢复均清空阅读选择」行为：同一席位的可恢复短暂失读后，重新证明同一授权可按新正文恢复阅读位置；当前许可未知、真实撤权、不同阅读身份时不展示旧正文或动作。保持原授权期限、持久格式和模型语义。授权隔离实施、复核、非强制推送、`v0.24.0-alpha.13` GitHub 预发布及回验原包本机原位安装；不重启、改宿主、迁移业务数据或 npm publish。旧 alpha.12 记录中的未授权安装是该批历史边界，不改写。
