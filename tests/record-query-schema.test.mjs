@@ -39,3 +39,21 @@ test('mounted record machine schema accepts only one matching selector form', as
     assert.match(result.error.message, repair)
   }
 })
+
+test('the admitted schema advertises a narrow progress marker, not a second ticket', async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  const toolStep = sdk.ToolStep.capture(f.ctx.tools, f.root)
+  const assembled = await f.ctx.systemPrompt.assemble({ scope: f.root, toolStep })
+  const tool = assembled.tools.find(tool => tool.name === 'mattpocock_record')
+  assert.ok(tool)
+  const validate = value => sdk.validateJsonSchemaValue(tool.parameters, { request: { action: 'apply', command: {
+    action: 'set-task-progress', workflowId: 'flow', localTicketId: 'task-1', expectedRevision: 2, operationId: 'marker-1', value,
+  } } })
+  const blocker = { reason: 'Fixture unavailable', owner: 'Maintainer', resumeWhen: 'Open the test source' }
+  for (const status of ['not-started', 'in-progress', 'delivered']) assert.deepEqual(validate({ status }), [])
+  assert.deepEqual(validate({ status: 'blocked', blocker }), [])
+  for (const value of [{ status: 'blocked' }, { status: 'paused' }, { status: 'delivered', blocker },
+    { status: 'in-progress', title: 'Duplicate task' }, { status: 'in-progress', author: {} }])
+    assert.notEqual(validate(value).length, 0, JSON.stringify(value))
+})
