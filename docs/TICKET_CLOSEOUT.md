@@ -5,7 +5,7 @@
 ## 轻量状态标记
 
 - 复用现有任务引用的 `(instance, workflowId, localTicketId)`，不新建 legacy 票或状态字典。使用 `mattpocock_record` 现有 `apply`，命令 `set-task-progress` 带 `operationId`、`expectedRevision`、`workflowId`、`localTicketId` 与 `value`。`value.status` 为 `not-started` / `in-progress` / `blocked` / `delivered`。开工、整票确认阻塞、解除阻塞、整票验收交付时各标一次；不是每个子代理回报、换人、提交或测试都写。旧引用没有标记即「未标记」，不当作未开始。
-- `blocked` 是 agent 按该项目约定声明的整票停点；普通 named blocker 说明用 `value.blocker: { reason, owner, resumeWhen }`，每项非空有界文本（最多 256 字符）。只在 blocked 使用 blocker；其他状态不收该字段。输入不是业务证明；支持维护者明确停工指令时把其依据填在同一说明，无须新审批通道。来源证据沿已有 `references`（可省略）。不由插件决定代码是否验收、阻塞真假、该不该恢复。
+- `blocked` 是 agent 按该项目约定声明的整票停点；必须带具名说明 `value.blocker: { reason, owner, resumeWhen }`，每项非空有界文本（最多 256 字符）。只在 blocked 使用 blocker；其他状态不收该字段。输入不是业务证明；支持维护者明确停工指令时把其依据填在同一说明，无须新审批通道。来源证据沿已有 `references`（可省略）。不由插件决定代码是否验收、阻塞真假、该不该恢复。
 - 只更新既有可写引用，按 coordinator / 当前任务授权、业务 CAS、幂等、取消与 durable frontier 原合同执行。首次标记需要票进度已启用；已有标记的合法旧记录更新仍走原有授权及 OFF 规则。登记/修改引用的来源、定位、标签不覆盖已报状态；写状态不改这些字段、不动 T/S、原票、裁决或 DAG。读回 `TaskReferenceValue.progress` 是有界的 `status`、可选 blocker、真实认证 `author` 和持久 `recordedAt`；来源读取仍为未核验。状态写入可单独回放、历史续读与压缩；新表示使用业务文档 V6，首次有效标记才在原 CAS 切到新版本；旧文档读取不迁移、不回填；老版不识别新格式时应拒读，不允许以降级覆盖已标数据。
 - 摘要对**当前已授权的任务引用**按 workflow 显示未开始、进行中、阻塞、已交付、未标记；与 legacy 业务报告、T、S 分列。受限、未知、范围不完整不伪称全量，已知旧包无该能力继续原展示。继续只读既有 UI 席位；无新按钮、外部抓取、URL 推断或轮询。模型同样得到有界计数／醒目标记及既有受权续读；小写回执不附全量投影。
 

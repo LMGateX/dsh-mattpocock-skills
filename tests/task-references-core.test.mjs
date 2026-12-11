@@ -208,7 +208,7 @@ test('invalid or out-of-scope marker attempts neither write nor upgrade a refere
   await deniedWrite('A', 'A', { ...mark, localTicketId: 'missing' }, fails('invalid-input'))
   await deniedWrite('A', 'A', { ...mark, expectedRevision: 1 }, fails('revision-conflict'))
   const blocker = { reason: 'Open issue', owner: 'Maintainer', resumeWhen: 'Issue resolved' }
-  for (const value of [{ status: 'awaiting-review' }, { status: 'delivered', blocker }, { status: 'blocked', blocker: null },
+  for (const value of [{ status: 'awaiting-review' }, { status: 'delivered', blocker }, { status: 'blocked' }, { status: 'blocked', blocker: null },
     { status: 'blocked', blocker: { ...blocker, owner: ' ' } }, { status: 'blocked', blocker: { ...blocker, reason: 'x'.repeat(257) } },
     { status: 'blocked', blocker: { reason: 'Open issue', owner: 'Maintainer' } }, { ...mark.value, recordedAt: 123 },
     { ...mark.value, author: { kind: 'agent', principalId: 'A', sessionId: 'A' } }]) {
@@ -224,7 +224,7 @@ test('first markers require configured progress; retained closeout, business CAS
   const f = await ready()
   await f.apply('put-task-reference', { localTicketId: 'T1', value: reference })
   await f.apply('put-task-reference', { localTicketId: 'T2', value: { ...reference, source: { kind: 'unverified' } } })
-  const mark = await f.command('set-task-progress', { localTicketId: 'T1', value: { status: 'blocked' } }, 'child', 'child')
+  const mark = await f.command('set-task-progress', { localTicketId: 'T1', value: { status: 'blocked', blocker: { reason: 'Open issue', owner: 'Maintainer', resumeWhen: 'Issue resolved' } } }, 'child', 'child')
   const setEnabled = async enabled => f.controls.savePolicy('admin', { extensionEnabled: true,
     defaults: { workspace: { enabled: true }, ticketProgress: { enabled }, pendingDecisions: { enabled: true } }, workspaceOverrides: {} }, (await f.controls.readPolicy('admin')).revision)
   await setEnabled(false)

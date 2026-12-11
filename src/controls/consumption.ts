@@ -357,8 +357,9 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
   const summary = records === null ? null : Object.fromEntries(Object.entries(records.summary).filter(([key]) => key !== 'taskReferenceProgressCounts'))
   const progress = records === null ? undefined : referenceProgressGroups(snapshot, records)
   return {
+    sessionId: snapshot.sessionId,
     ...(closeout === undefined ? {} : { ticketCloseout: category(closeout, { kind: 'ticket-closeout' }) }),
-    sessionId: snapshot.sessionId, instance: snapshot.instance, delegateRegistered: snapshot.delegateRegistered === true,
+    instance: snapshot.instance, delegateRegistered: snapshot.delegateRegistered === true,
     ownerDecisionPolicy: snapshot.ownerDecisionPolicy ?? null,
     policy: brief({ configRevision: snapshot.policy.configurationRevision, extensionEnabled: snapshot.policy.extensionEnabled, workspaceEnabled: snapshot.policy.workspaceEnabled,
       workspaceVerified: snapshot.policy.workspaceVerified, features: snapshot.policy.features, windows: snapshot.policy.windows,

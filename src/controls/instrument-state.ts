@@ -24,11 +24,9 @@ export type TaskReferenceSource = { readonly kind: 'external'; readonly instance
   | { readonly kind: 'repository'; readonly repositoryAnchor: string; readonly relativePath: string; readonly anchor?: string }
   | { readonly kind: 'unverified' }
 export type TaskProgressStatus = 'not-started' | 'in-progress' | 'blocked' | 'delivered'
-export interface TaskProgressValue {
-  readonly status: TaskProgressStatus
-  readonly blocker?: { readonly reason: string; readonly owner: string; readonly resumeWhen: string }
-}
-export interface TaskProgress extends TaskProgressValue { readonly author: InstrumentAuthor; readonly recordedAt: number }
+export type TaskProgressValue = { readonly status: Exclude<TaskProgressStatus, 'blocked'>; readonly blocker?: never }
+  | { readonly status: 'blocked'; readonly blocker: { readonly reason: string; readonly owner: string; readonly resumeWhen: string } }
+export type TaskProgress = TaskProgressValue & { readonly author: InstrumentAuthor; readonly recordedAt: number }
 interface TaskReferenceInput { readonly source: TaskReferenceSource; readonly locator: string; readonly label?: string }
 export interface TaskReferenceValue extends TaskReferenceInput {
   /** Local authored overlay, not the current state of the source. */
@@ -187,13 +185,14 @@ function taskProgressValue(value: unknown, persisted = false): TaskProgressValue
   const raw = record(value, 'task progress', ['status', 'blocker', ...(persisted ? ['author', 'recordedAt'] : [])])
   const status = raw.status
   if (status !== 'not-started' && status !== 'in-progress' && status !== 'blocked' && status !== 'delivered') invalid('unknown task progress status')
-  let blocker: TaskProgressValue['blocker']
-  if (Object.hasOwn(raw, 'blocker')) {
-    if (status !== 'blocked') invalid('blocker is only accepted for blocked progress')
+  let report: TaskProgressValue
+  if (status === 'blocked') {
     const input = record(raw.blocker, 'task blocker', ['reason', 'owner', 'resumeWhen'])
-    blocker = { reason: text(input.reason, 'blocker reason', 256), owner: text(input.owner, 'blocker owner', 256), resumeWhen: text(input.resumeWhen, 'blocker resumeWhen', 256) }
+    report = { status, blocker: { reason: text(input.reason, 'blocker reason', 256), owner: text(input.owner, 'blocker owner', 256), resumeWhen: text(input.resumeWhen, 'blocker resumeWhen', 256) } }
+  } else {
+    if (Object.hasOwn(raw, 'blocker')) invalid('blocker is only accepted for blocked progress')
+    report = { status }
   }
-  const report: TaskProgressValue = { status, ...(blocker ? { blocker } : {}) }
   return persisted ? { ...report, author: parseAuthor(raw.author), recordedAt: revision(raw.recordedAt, 'progress recordedAt') } : report
 }
 function taskReferenceValue(value: unknown, progress = false): TaskReferenceValue {
