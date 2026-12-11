@@ -14,6 +14,8 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { NativeSubagentTree, createSubagentNavigationSource } from './client-subagents.js'
 import { CompactInputProgress, useInputProgress } from './client-input-progress.js'
+import { countTaskMarkers, taskMarkerCountsLine } from './client-task-progress.js'
+import type { TaskMarkerCounts } from './client-task-progress.js'
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
 import type { RecommendationRemote } from './controls/recommendation-contract.js'
 import { BrowserNotificationPreferencesPanel, DecisionNotifications, notificationScope } from './client-notifications.js'
@@ -995,6 +997,7 @@ interface InputSummaryWorkflow {
   readonly lastActivity: number
   readonly ticketCount: number | null
   readonly referenceCount: number | null
+  readonly markerCounts: TaskMarkerCounts | null | undefined
   readonly order: number
 }
 /** Order the compact summary by real activity, not by the order workflows first appeared.
@@ -1017,6 +1020,11 @@ function inputSummaryWorkflows(records: InstrumentSnapshot): readonly InputSumma
     else rows.push(ticket)
   }
   const references = taskReferenceRows(records)
+  const markerSupport = taskReferenceMarkersSupported(records)
+  const markerInventoryKnown = references !== null && references.length === records.summary.totalTaskReferences
+    && (records.scope?.kind === 'coordinator' && records.summary.countingScope === 'instance'
+      || records.scope?.kind === 'assigned' && records.summary.countingScope === 'assignment')
+    && new Set(references.map(row => JSON.stringify([row.workflowId, row.localTicketId]))).size === references.length
   const referencesByWorkflow = new Map<string, NonNullable<typeof references>[number][]>()
   for (const reference of references ?? []) {
     if (!axesByWorkflow.has(reference.workflowId)) axesByWorkflow.set(reference.workflowId, [])
@@ -1031,7 +1039,8 @@ function inputSummaryWorkflows(records: InstrumentSnapshot): readonly InputSumma
     const workflow = workflowById.get(workflowId)
     if (workflow !== undefined) revisions.push(workflow.revision)
     const lastActivity = revisions.reduce((latest, revision) => revision > latest ? revision : latest, 0)
-    return { workflowId, axes, lastActivity, ticketCount: ticketInventoryKnown ? scopedTickets.length : null, referenceCount: references === null ? null : scopedReferences.length, order }
+    const markerCounts = !markerSupport ? undefined : markerInventoryKnown ? countTaskMarkers(scopedReferences) : null
+    return { workflowId, axes, lastActivity, ticketCount: ticketInventoryKnown ? scopedTickets.length : null, referenceCount: references === null ? null : scopedReferences.length, markerCounts, order }
   }).sort((left, right) => right.lastActivity - left.lastActivity || left.order - right.order)
 }
 function workflowSummaryLine(workflowId: string, axis: InputSummaryAxis): ReactElement {
@@ -1219,6 +1228,11 @@ function workflowIdentity(records: InstrumentSnapshot | null, workflowId: string
 /** Capability absence is an old endpoint, never evidence of zero references. */
 function taskReferenceRows(records: InstrumentSnapshot | null): InstrumentSnapshot['taskReferences'] | null {
   return records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences) ? records.taskReferences : null
+}
+function taskReferenceMarkersSupported(records: InstrumentSnapshot | null): boolean {
+  // Older endpoints do not guarantee that the absence of a marker means unmarked.
+  const capabilities: (InstrumentSnapshot['capabilities'] & { readonly taskReferenceProgress?: true }) | undefined = records?.capabilities
+  return capabilities?.taskReferences === true && capabilities.taskReferenceProgress === true
 }
 function taskReferenceCount(records: InstrumentSnapshot | null): string {
   return records?.capabilities?.taskReferences === true ? countText(records.summary.totalTaskReferences) : '未知'
@@ -1724,7 +1738,9 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         props.readingControl?.returnToCompact ? h('button', { type: 'button', style: inputTextButtonStyle, onClick: props.readingControl.returnToCompact }, '返回轻量摘要') : null)),
     h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%', minHeight: 0 } },
       ...visible.flatMap(workflow => workflow.referenceCount !== null && workflow.referenceCount > 0
-        ? [h('div', { key: workflow.workflowId + ':references' }, workflow.workflowId + ' · 任务引用 ' + workflow.referenceCount + ' · 旧票 ' + countText(workflow.ticketCount) + '（业务报告）'), ...workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))]
+        ? [h('div', { key: workflow.workflowId + ':references' }, workflow.workflowId + ' · 任务引用 ' + workflow.referenceCount,
+          workflow.markerCounts === undefined ? null : h('span', null, ' · 任务标记：', taskMarkerCountsLine(workflow.workflowId, workflow.markerCounts)),
+          ' · 旧票 ' + countText(workflow.ticketCount) + '（业务报告）'), ...workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))]
         : workflow.ticketCount === 0
         ? [h('div', { key: workflow.workflowId + ':no-tickets' }, workflow.workflowId + ' / ' + workflow.axes.map(axis => axis.label).join(' / ') + ' · 暂无票')]
         : workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))),

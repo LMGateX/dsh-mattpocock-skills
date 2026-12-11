@@ -40,6 +40,6 @@ test('native full input groups current reference markers separately from legacy 
   assert.match(workflowMarkers(f, 'Secondary')?.textContent ?? '', /^已交付 2$/)
   assert.match(f.container.querySelector('[aria-label="工作流进度"]').textContent, /旧票 1（业务报告）.*Legacy phase（互斥统计） · 阻塞 1/)
   assert.match(f.container.querySelector('[aria-label="查看 T 票窗口"]').textContent, /T 未知/)
-  assert.match(f.container.querySelector('[aria-label="查看 S 执行窗口"]').textContent, /S 未知/)
+  assert.match(f.container.querySelector('[aria-label="查看 S 在跑子代理"]').textContent, /S 未知/)
   assert.equal(f.initial.fullCalls.length, 1, 'only the established full seat read was used')
 })
