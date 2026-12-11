@@ -134,6 +134,8 @@ test('mounted progress command marks an existing reference without rewriting the
   assert.equal(receipt.read.query.kind, 'task-reference')
   assert.equal(receipt.read.query.recordId, '["flow","R"]')
   const row = dto(await f.execute('mattpocock_record', { request: { action: 'read', query: receipt.read.query } })).rows[0]
+  assert.equal(row.progressStatus, 'blocked')
+  assert.doesNotMatch(JSON.stringify(row), /Upstream maintainer/, 'blocker detail is not in the page preview')
   const exact = dto(await f.execute('mattpocock_record', { request: { action: 'detail', locator: row.detail.locator } }))
   const saved = JSON.parse(exact.data).value
   assert.equal(saved.locator, reference().locator)
