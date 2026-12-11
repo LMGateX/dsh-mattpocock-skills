@@ -41,6 +41,27 @@ test('native full input groups current reference markers separately from legacy 
   assert.equal(f.initial.fullCalls.length, 1, 'only the established full seat read was used')
 })
 
+test('native full input exposes incomplete authorized reference coverage without calling missing rows unmarked', native, async t => {
+  const incomplete = withReferences([])
+  incomplete.records.summary.totalTaskReferences = 2
+  const f = await mount(t, { view: incomplete, components: [0] })
+  const workflows = () => f.container.querySelector('[aria-label="工作流进度"]')?.textContent ?? ''
+  assert.match(workflows(), /任务标记未知.*覆盖不完整/)
+  assert.doesNotMatch(workflows(), /暂无票|未标记|未开始/)
+
+  const one = withReferences([row('Primary', 'only-visible', 2)])
+  one.records.summary.totalTaskReferences = 2
+  f.initial.view = one; await f.refresh()
+  assert.match(workflowMarkers(f, 'Primary')?.textContent ?? '', /标记未知/)
+  assert.doesNotMatch(workflows(), /未标记|未开始/)
+
+  const old = withReferences([row('Primary', 'only-visible', 2)])
+  delete old.records.capabilities.taskReferenceProgress
+  f.initial.view = old; await f.refresh()
+  assert.match(workflows(), /Primary · 任务引用 1 · 旧票 0（业务报告）/)
+  assert.doesNotMatch(workflows(), /任务标记|未标记|未开始/)
+})
+
 test('native T reference disclosure reads the exact current marker and names the blocker without changing source provenance', native, async t => {
   const blocked = row('Primary', 'same-id', 7, 'blocked')
   blocked.value.progress.blocker = { reason: 'Waiting for signed fixtures', owner: 'Release engineering', resumeWhen: 'Fixture signature is published' }
@@ -72,6 +93,11 @@ test('native T reference disclosure reads the exact current marker and names the
   assert.match((await openReference('Primary/blank')).textContent, /任务标记：未标记/)
   assert.doesNotMatch((await openReference('Primary/blank')).textContent, /任务标记：未开始/)
   assert.equal(f.initial.fullCalls.length, 1)
+  const denied = structuredClone(view)
+  denied.health.push({ scope: 'records', status: 'restricted', reason: 'fixture authorization withdrawn' })
+  f.initial.view = denied; await f.refresh()
+  assert.equal(f.container.querySelector('[aria-label="任务标记详情"]'), null)
+  assert.doesNotMatch(f.container.textContent, /Waiting for signed fixtures|marker-author|未标记 1/)
 })
 
 function narrowProgress(view) {
@@ -102,4 +128,15 @@ test('native compact input shows assigned-scope markers without loading full det
   assert.equal(workflow.querySelector('button,a'), null, 'no extra workflow action')
   assert.deepEqual(calls.map(row => row.sessionId), [view.sessionId])
   assert.deepEqual(f.initial.fullCalls, [], 'collapsed progress never starts a full read')
+})
+
+test('native compact input preserves old workflow reports when marker fields are absent', native, async t => {
+  const view = snapshot()
+  const progress = narrowProgress(view)
+  delete progress.records.workflows[0].progressCounts
+  const f = await mount(t, { view, components: [0], readInputProgress: async () => ok(progress) })
+  const workflow = f.container.querySelector('[aria-label="工作流进度"]')
+  assert.match(workflow?.textContent ?? '', /Assignment · 任务引用 4 · 旧票 1（业务报告）.*旧报告已交付 1/)
+  assert.doesNotMatch(workflow.textContent, /任务标记|未标记|未开始/)
+  assert.deepEqual(f.initial.fullCalls, [])
 })
