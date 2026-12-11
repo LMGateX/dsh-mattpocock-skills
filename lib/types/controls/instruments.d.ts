@@ -44,7 +44,9 @@ export interface InstrumentSnapshot {
     readonly focusedWorkflowId: string | null;
     readonly workflows: readonly WorkflowRecord[];
     readonly tickets: readonly TicketRecord[];
-    readonly taskReferences: readonly TaskReferenceRecord[];
+    readonly taskReferences: readonly (TaskReferenceRecord & {
+        readonly provenance?: Pick<InstrumentCurrentProvenance, 'author' | 'recordedAt'>;
+    })[];
     readonly capabilities: {
         readonly taskReferences: true;
         readonly taskReferenceProgress: true;

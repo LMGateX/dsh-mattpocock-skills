@@ -88,7 +88,8 @@ export interface TicketCloseoutRow {
     readonly localTicketId: string;
     readonly generation: number;
     readonly runningCoverage: 'running' | 'none' | 'unknown';
-    readonly pendingDispatches: number;
+    /** Known managed pending count only; null when managed proof is incomplete. */
+    readonly pendingDispatches: number | null;
 }
 /** Construction-only object capability. This is NOT a model tool or a child-result reader. */
 export interface ConsumptionProgramPort {
