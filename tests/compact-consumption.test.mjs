@@ -302,3 +302,37 @@ test('OFF known-empty categories share [] without confusing restricted or unknow
   snapshot.health[1] = { scope: 'resources', status: 'unknown', reason: 'read failed' }
   assert.equal(parse((await feedFor(snapshot).readForConsumption(identity)).text).resources.coverage, 'unknown')
 })
+
+test('lightweight task markers reflect authorized groups, exact evidence and not a second ticket ledger', async () => {
+  const snapshot = fixture(true)
+  const author = { kind: 'agent', principalId: 'agent:child', sessionId: 'child' }
+  const blocker = { reason: 'Await upstream schema', owner: 'maintainer', resumeWhen: 'Schema is published' }
+  const reference = (workflowId, localTicketId, progress) => ({ workflowId, localTicketId, revision: 1,
+    value: { label: localTicketId, source: { kind: 'working-set' }, locator: { kind: 'manual', value: localTicketId }, ...(progress === undefined ? {} : { progress }) },
+    provenance: { author, references: [], recordedAt: 1 } })
+  snapshot.records.capabilities.taskReferenceProgress = true
+  snapshot.records.taskReferences = [reference('F', 'A', { status: 'blocked', blocker, author, recordedAt: 42 }),
+    reference('F', 'B'), reference('G', 'not-assigned', { status: 'delivered', author, recordedAt: 43 })]
+  snapshot.records.summary.totalTaskReferences = 3
+  const feed = feedFor(snapshot)
+  const first = await feed.readForConsumption(identity)
+  const { records } = parse(first.text)
+  assert.deepEqual(records.taskReferenceProgress.groups.rows.map(row => [row.workflowId, row.counts]),
+    [['F', { unmarked: 1, 'not-started': 0, 'in-progress': 0, blocked: 1, delivered: 0 }],
+      ['G', { unmarked: 0, 'not-started': 0, 'in-progress': 0, blocked: 0, delivered: 1 }]])
+  assert.deepEqual(records.taskReferences.rows.find(row => row.localTicketId === 'A').value.progress, { status: 'blocked', blocker, author, recordedAt: 42 })
+  assert.equal(records.tickets.length, 0)
+  assert.match(first.text, /set-task-progress.*only.*key transitions/i)
+  snapshot.records.taskReferences[0].value.progress.recordedAt = 44
+  assert.equal((await feed.readForConsumption(identity)).actionKey, first.actionKey, 'no action changed when only the report time did')
+
+  const assigned = { kind: 'assigned', workflowId: 'F', ticketIds: ['A'] }
+  snapshot.sessionId = 'child'
+  snapshot.records.scope = snapshot.windows.scope = snapshot.authorizationScope = assigned
+  const worker = (await feed.readForConsumption({ ...identity, sessionId: 'child', principalId: 'agent:child' })).text
+  const workerFacts = JSON.parse(worker.split('\n')[1])
+  assert.deepEqual(workerFacts.records.taskReferenceProgress.counts, { unmarked: 0, 'not-started': 0, 'in-progress': 0, blocked: 1, delivered: 0 })
+  assert.equal(workerFacts.records.taskReferences.rows[0].progress.status, 'blocked')
+  assert.doesNotMatch(worker, /not-assigned|Root closeout/)
+  assert.ok(Buffer.byteLength(worker) <= 4096)
+})

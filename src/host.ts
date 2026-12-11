@@ -780,12 +780,13 @@ class NativeRunningCounter {
     return freeze({ direct, deeper, unknown, levels: freeze(published) })
   }
   #running(owner: string, live: Map<string, Agent>, membership: NativeRunningMembership): Set<string> {
+    return this.#runningIds(live, this.#runtimeMembership(owner, membership, live).ids)
+  }
+  #runningIds(live: ReadonlyMap<string, Agent>, members: ReadonlySet<string>): Set<string> {
     const running = new Set<string>()
-    const proof = this.#runtimeMembership(owner, membership, live)
-    for (const agent of live.values()) {
-      if (agent.session.header.origin !== 'subagent' || agent.status !== 'running') continue
-      const sessionId = String(agent.id)
-      if (proof.ids.has(sessionId)) running.add(sessionId)
+    for (const sessionId of members) {
+      const agent = live.get(sessionId)
+      if (agent?.session.header.origin === 'subagent' && agent.status === 'running') running.add(sessionId)
     }
     return running
   }
@@ -1193,9 +1194,11 @@ class NativeRunningCounter {
       memberSessionIds: [], liveMembershipToken: '', reason: available ? 'native-subagent-membership-unestablished' : 'native-subagent-service-unavailable' }
     const membership = this.#members.get(owner)
     const foreign = new Set<string>()
-    const proof = this.#runtimeMembership(owner, membership ?? { ids: new Set(), known: false, reason: null, total: 0 }, live ?? this.#liveIndex(), foreign)
+    const current = live ?? this.#liveIndex()
+    const proof = this.#runtimeMembership(owner, membership ?? { ids: new Set(), known: false, reason: null, total: 0 }, current, foreign)
     return { revision: this.revision(owner), available, known: available && membership?.known === true && proof.reason === null,
       memberSessionIds: [...new Set([...(membership?.ids ?? []), ...(this.#lister()?.rootOf === undefined ? [] : proof.ids)])], liveMembershipToken: proof.token,
+      ...(available && membership !== undefined ? { runningSessionIds: [...this.#runningIds(current, proof.ids)] } : {}),
       foreignSessionIds: foreign,
       reason: !available ? 'native-subagent-service-unavailable' : proof.reason ?? membership?.reason ?? (membership === undefined ? 'native-subagent-membership-unestablished' : null) }
   }
@@ -1482,6 +1485,8 @@ export interface NativeSubagentCountState {
   readonly reason: string | null
   readonly available: boolean
   readonly memberSessionIds?: readonly string[]
+  /** Same-source subset used by the native counter, complete only when known. */
+  readonly runningSessionIds?: readonly string[]
   readonly liveMembershipToken?: string
   /** Separate exact native root, not an authorization or creator-ancestry grant. */
   readonly foreignSessionIds?: ReadonlySet<string>

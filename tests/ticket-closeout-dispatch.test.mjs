@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { actualAgent, caller, mountedFixture, policy, sdk, signal, ticket, workflow } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
+
+const factsMarker = 'Current runtime facts (null means unavailable/unknown, not zero):\n'
+const owned = decision => decision.messages.filter(message => message.source.kind === 'mattpocock-controls')
+const body = message => message.content[0].text
+const facts = message => JSON.parse(body(message).split(factsMarker)[1])
+const propose = (f, step, messages = [], agent = f.root) => f.ctx.waterfall('agent/pre-step',
+  { agent, messages, turn: 1, step, signal: signal() }, async () => ({ kind: 'enter', messages }))
+const confirm = (f, message) => f.root.session.append('user/message', message, { surfaceOp: 'append' })
+
+async function ready(t, lister = { async listDescendants() { return [] } }) {
+  const f = await mountedFixture(t, { async configureBeforeMount({ ctx, agents, root, child }) {
+    const sibling = actualAgent('sibling', { parent: 'root', managed: true })
+    const spare = actualAgent('spare', { parent: 'root', managed: true })
+    agents.set(sibling.id, sibling); agents.set(spare.id, spare)
+    for (const agent of [root, child, sibling, spare]) {
+      const descriptor = agent.session.ownEvents()[0]
+      agent.session = createTestSession(agent.id, [], agent.session.header)
+      if (descriptor !== undefined) agent.session.append(descriptor.type, descriptor.data)
+      agent.status = agent === child ? 'running' : 'idle'
+    }
+    if (lister !== null) ctx.provide('subagents', lister)
+  } })
+  await f.saveEnabledFixturePolicy(policy())
+  const root = caller('root')
+  const write = (expectedRevision, command) => f.runtime.applyInstrument(root, 'root', { workflowId: 'flow', expectedRevision, ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'flow', value: workflow })
+  for (const [index, localTicketId] of ['A', 'B'].entries()) {
+    await write(index + 1, { action: 'put-ticket', operationId: 'ticket-' + localTicketId, localTicketId, value: ticket() })
+    await f.runtime.applyTicketWindow(root, 'root', { operationId: 'hold-' + localTicketId, workflowId: 'flow', action: 'reserve', localTicketId }, signal())
+  }
+  await f.runtime.assign(root, { sessionId: 'child', workflowId: 'flow', ticketIds: ['A'] }, signal())
+  await f.runtime.assign(root, { sessionId: 'sibling', workflowId: 'flow', ticketIds: ['B'] }, signal())
+  return f
+}
+
+const dispatchRows = message => facts(message).ticketCloseout.rows.map(row => [row.workflowId, row.localTicketId, row.generation, row.runningCoverage])
+
+test('the admitted native settlement prioritizes a same-count change in per-ticket running coverage', async t => {
+  const f = await ready(t)
+  const first = owned(await propose(f, 1))
+  assert.equal(first.length, 1)
+  assert.equal(facts(first[0]).windows.S.used, 1)
+  assert.deepEqual(dispatchRows(first[0]), [['flow', 'B', 1, 'none'], ['flow', 'A', 1, 'running']])
+  confirm(f, first[0])
+
+  f.child.status = 'idle'
+  f.agents.get('sibling').status = 'running'
+  const settled = sdk.createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child', stopReason: 'completed', summary: 'Settled' },
+    content: [{ type: 'text', text: 'A validation slice returned.' }] })
+  const peer = sdk.createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep native order.' }] })
+  const decision = await propose(f, 2, [settled, peer])
+  assert.equal(decision.messages[0], settled)
+  assert.equal(decision.messages[1], peer)
+  const changed = owned(decision)
+  assert.equal(changed.length, 1)
+  assert.equal(facts(changed[0]).windows.S.used, 1)
+  assert.deepEqual(dispatchRows(changed[0]), [['flow', 'A', 1, 'none'], ['flow', 'B', 1, 'running']])
+  assert.match(body(changed[0]), /Root closeout:.*independent.*do not release T to open a new ticket/i)
+  confirm(f, changed[0])
+  assert.equal(owned(await propose(f, 3)).length, 0, 'the equivalent effective snapshot is visible')
+})
+
+test('known running members without an association preserve unknown; authorized continuation shares that cut', async t => {
+  const f = await ready(t)
+  f.agents.get('spare').status = 'running'
+  const [partial] = owned(await propose(f, 1))
+  assert.equal(facts(partial).windows.S.countKnown, true)
+  assert.equal(facts(partial).windows.S.used, 2)
+  assert.deepEqual(dispatchRows(partial), [['flow', 'B', 1, 'unknown'], ['flow', 'A', 1, 'running']])
+  const locator = facts(partial).ticketCloseout.query
+  const read = agent => f.execute(locator.tool, { request: { action: locator.action, query: locator.query } }, agent)
+  const rootRead = await read(f.root)
+  assert.notEqual(rootRead.isError, true, rootRead.error?.message)
+  assert.deepEqual(rootRead.value.rows.map(row => [row.localTicketId, row.runningCoverage]).sort(), [['A', 'running'], ['B', 'unknown']])
+  const workerRead = await read(f.child)
+  assert.notEqual(workerRead.isError, true, workerRead.error?.message)
+  assert.deepEqual(workerRead.value.rows.map(row => [row.localTicketId, row.runningCoverage]), [['A', undefined]])
+  const [worker] = await f.runtime.preStep(caller('child'), signal(), [], 'direct:1')
+  assert.doesNotMatch(body(worker), /Root closeout|ticketCloseout|runningCoverage/)
+
+  confirm(f, partial)
+  f.child.status = f.agents.get('spare').status = 'idle'
+  const [zero] = owned(await propose(f, 2))
+  assert.equal(facts(zero).windows.S.used, 0)
+  assert.equal(facts(zero).windows.S.countKnown, true)
+  assert.deepEqual(dispatchRows(zero), [['flow', 'A', 1, 'none'], ['flow', 'B', 1, 'none']])
+})
+
+test('unproved zero is unknown, and release/reacquire changes the held generation', async t => {
+  const f = await ready(t, null)
+  f.child.status = 'idle'
+  const [initial] = owned(await propose(f, 1))
+  assert.equal(facts(initial).windows.S.used, 0)
+  assert.equal(facts(initial).windows.S.countKnown, false)
+  assert.deepEqual(dispatchRows(initial), [['flow', 'A', 1, 'unknown'], ['flow', 'B', 1, 'unknown']])
+  confirm(f, initial)
+  for (const action of ['release', 'reacquire']) await f.runtime.applyTicketWindow(caller('root'), 'root',
+    { action, workflowId: 'flow', localTicketId: 'A', generation: 1, operationId: 'A-' + action }, signal())
+  const [reacquired] = owned(await propose(f, 2))
+  assert.equal(facts(reacquired).windows.T.used, 2)
+  assert.deepEqual(dispatchRows(reacquired), [['flow', 'A', 2, 'unknown'], ['flow', 'B', 1, 'unknown']])
+})
+
+test('budget omissions retain a real owner continuation and full per-ticket refresh semantics', async t => {
+  const f = await ready(t)
+  const who = caller('root')
+  // Ensure enough exact opaque handles to exceed only the closeout page, not the native message budget.
+  const ids = Array.from({ length: 8 }, (_, index) => String(index) + '-extra-ticket'.repeat(16))
+  for (const [index, localTicketId] of ids.entries()) {
+    await f.runtime.applyInstrument(who, 'root', { action: 'put-ticket', workflowId: 'flow', localTicketId, expectedRevision: index + 3,
+      operationId: 'extra-ref-' + index, value: ticket() }, signal())
+    await f.runtime.applyTicketWindow(who, 'root', { action: 'reserve', workflowId: 'flow', localTicketId, operationId: 'extra-hold-' + index }, signal())
+  }
+  const [initial] = owned(await propose(f, 1))
+  confirm(f, initial)
+  const page = facts(initial).ticketCloseout
+  assert.equal(page.total, 10)
+  assert.equal(page.more, true)
+  const omitted = ids.find(id => !page.rows.some(row => row.localTicketId === id))
+  assert.ok(omitted)
+  const loc = page.query
+  const recovered = await f.execute(loc.tool, { request: { action: loc.action, query: { ...loc.query, target: { workflowId: 'flow', localTicketId: omitted } } } })
+  assert.notEqual(recovered.isError, true, recovered.error?.message)
+  assert.deepEqual(recovered.value.rows.map(row => [row.recordId, row.generation, row.runningCoverage]), [[JSON.stringify(['flow', omitted]), 1, 'none']])
+  for (const action of ['release', 'reacquire']) await f.runtime.applyTicketWindow(who, 'root',
+    { action, workflowId: 'flow', localTicketId: omitted, generation: 1, operationId: 'omitted-' + action }, signal())
+  const [changed] = owned(await propose(f, 2))
+  assert.deepEqual(facts(changed).ticketCloseout.rows, page.rows, 'same visible prefix after the hidden generation advances')
+  assert.notEqual(facts(changed).ticketCloseout.currentFactsSignature, page.currentFactsSignature)
+})

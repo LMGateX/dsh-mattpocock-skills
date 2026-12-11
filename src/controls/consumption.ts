@@ -3,6 +3,7 @@ import type { DecisionResultValue } from './decision-result.js'
 import type { OwnerDecisionPolicyPublic, DecisionPolicySelection, RecommendationOutcome } from './recommendation-contract.js'
 import type { EffectivePolicy } from './policy.js'
 import type { InstrumentSnapshot, InstrumentCurrentSnapshot, InstrumentCurrentProvenance, InstrumentScope } from './instruments.js'
+import type { InstrumentAuthor } from './instrument-state.js'
 import type { WindowSnapshot } from './windows.js'
 import type { ResourceRecord, ResourceView } from './resources.js'
 import type { WorktreeBindingCurrent } from './worktree-bindings.js'
@@ -29,6 +30,8 @@ export interface ConsumptionIdentity {
 export interface ConsumptionSnapshot {
   /** Held T slots whose ticket already sits in a terminal status; the agent releases them. */
   readonly pendingRelease?: readonly { readonly workflowId: string; readonly localTicketId: string; readonly generation: number; readonly label: string | null }[]
+  /** Internal only. Computed before any native execution or ticket display is paged. */
+  readonly ticketCloseout?: readonly TicketCloseoutRow[]
   readonly sessionId: string
   readonly instance: InstrumentInstance
   readonly policy: EffectivePolicy
@@ -36,6 +39,8 @@ export interface ConsumptionSnapshot {
   readonly authorizationScope?: InstrumentScope
   readonly ownerDecisionPolicy?: OwnerDecisionPolicyPublic
   readonly records: InstrumentSnapshot | InstrumentCurrentSnapshot | null
+  /** The automatic context view may intentionally omit authorized references. */
+  readonly taskReferenceProgressCoverage?: 'partial-current'
   readonly windows: WindowSnapshot | null
   readonly resources: readonly ResourceView[]
   /** Re-established native count provenance; null means no window facts were read. */
@@ -57,6 +62,13 @@ export interface ConsumptionSnapshot {
     readonly sourceRevision: number; readonly source: unknown }[]
   readonly capabilities: readonly { readonly key: string; readonly status: string; readonly reason: string | null }[]
   readonly health: readonly { readonly scope: string; readonly status: string; readonly reason: string | null }[]
+}
+export interface TicketCloseoutRow {
+  readonly workflowId: string
+  readonly localTicketId: string
+  readonly generation: number
+  readonly runningCoverage: 'running' | 'none' | 'unknown'
+  readonly pendingDispatches: number
 }
 /** Construction-only object capability. This is NOT a model tool or a child-result reader. */
 export interface ConsumptionProgramPort {
@@ -149,14 +161,15 @@ const recordOverview = { tool: 'mattpocock_record', action: 'read' } as const
 interface QueryLocator { readonly [key: string]: unknown }
 // Continuations recover the current authorized representation, never coordinator-only history.
 const CURRENT_KINDS: Readonly<Record<string, string>> = { workflows: 'workflow', tickets: 'ticket', decisions: 'decision',
-  taskReferences: 'task-reference', 'status-summary': 'status-count', 'ticket-window': 'window-ticket', executions: 'window-execution',
+  taskReferences: 'task-reference', 'status-summary': 'status-count', 'ticket-window': 'window-ticket', 'ticket-closeout': 'window-ticket', executions: 'window-execution',
+  'task-reference-progress': 'task-reference',
   resources: 'resource', worktree: 'worktree-binding', 'worktree-observations': 'worktree-observation', 'native-stops': 'native-stop',
   nativeExecutions: 'native-execution', 'pending-release': 'pending-release', capabilities: 'capability', health: 'health' }
 function currentLocator(kind: string, row?: Record<string, unknown>): QueryLocator | undefined {
   const name = CURRENT_KINDS[kind]
   if (name === undefined) return undefined
   let recordId: string | undefined
-  if (row) {
+  if (row && kind !== 'task-reference-progress') {
     if (typeof row.bindingId === 'string') recordId = row.bindingId
     else if (typeof row.observationId === 'string') recordId = row.observationId
     else if (typeof row.resourceId === 'string') recordId = row.resourceId
@@ -167,7 +180,8 @@ function currentLocator(kind: string, row?: Record<string, unknown>): QueryLocat
     else if (typeof row.axisKey === 'string') recordId = JSON.stringify([row.workflowId, row.axisKey])
     else if (typeof row.workflowId === 'string') recordId = row.workflowId
   }
-  return { tool: 'mattpocock_record', action: 'read', query: { kind: name, ...(recordId === undefined ? {} : { recordId }), limit: 20 } }
+  return { tool: 'mattpocock_record', action: 'read', query: { kind: name, ...(recordId === undefined ? {} : { recordId }),
+    ...(kind === 'task-reference-progress' && typeof row?.workflowId === 'string' ? { workflowId: row.workflowId } : {}), limit: 20 } }
 }
 function brief(value: unknown, query: QueryLocator | undefined, depth = 0, textBudget = FIELD_TEXT_BUDGET): unknown {
   const located = query === undefined ? {} : { query }
@@ -240,6 +254,12 @@ function category(rows: readonly unknown[], location: QueryLocator, counts: unkn
   for (let index = 0; index < rows.length; index++) {
     const raw = rows[index] as Record<string, unknown>
     const locator = currentLocator(kind, raw)
+    if (kind === 'ticket-closeout') {
+      // Held handles are opaque. If a row does not fit, omit it whole and keep the authorized page locator.
+      shown.push({ ...raw, query: locator })
+      if (canonical(envelope()).length > textBudget) shown.pop()
+      continue
+    }
     if (kind === 'decisions') {
       shown.push(decisionRow(raw, locator))
       if (canonical(envelope()).length <= textBudget) continue
@@ -264,7 +284,7 @@ function category(rows: readonly unknown[], location: QueryLocator, counts: unkn
         ...(kind === 'taskReferences' ? ['sourceEvidence', 'sourceState'] : [])]
       const value = raw.value !== null && typeof raw.value === 'object' ? raw.value as Record<string, unknown> : null
       const details = ['title', 'question', 'status', 'pending', 'awaitingImplementation', 'result', 'business', 'acceptance', 'outcome',
-        ...(kind === 'taskReferences' ? ['label', 'locator', 'source'] : [])]
+        ...(kind === 'taskReferences' ? ['label', 'locator', 'source', 'progress'] : [])]
       row = { ...Object.fromEntries(keys.filter(key => Object.hasOwn(raw, key)).map(key => [key, key.endsWith('Id') ? raw[key] : brief(raw[key], locator, 0, 96)])),
         ...(value ? { value: brief(Object.fromEntries(details.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]])), locator, 0, 96) } : {}),
         ...(typeof raw.result === 'string' ? { result: brief(raw.result, locator, 0, 96) } : {}),
@@ -330,11 +350,14 @@ function nativeExecutionFacts(snapshot: ConsumptionSnapshot, important: readonly
       ? { historyQuery: { tool: 'mattpocock_history', action: 'query', query: { kind: 'native-execution', limit: 20 } } } : {}),
     currentFactsSignature: currentSignature(sorted(rows, row => row.sessionId)) }
 }
-function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tickets: TicketClaimRows) {
+function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tickets: TicketClaimRows, closeout: readonly TicketCloseoutRow[] | undefined) {
   const records = snapshot.records
   const windows = snapshot.windows
   const taskReferencesAvailable = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
+  const summary = records === null ? null : Object.fromEntries(Object.entries(records.summary).filter(([key]) => key !== 'taskReferenceProgressCounts'))
+  const progress = records === null ? undefined : referenceProgressGroups(snapshot, records)
   return {
+    ...(closeout === undefined ? {} : { ticketCloseout: category(closeout, { kind: 'ticket-closeout' }) }),
     sessionId: snapshot.sessionId, instance: snapshot.instance, delegateRegistered: snapshot.delegateRegistered === true,
     ownerDecisionPolicy: snapshot.ownerDecisionPolicy ?? null,
     policy: brief({ configRevision: snapshot.policy.configurationRevision, extensionEnabled: snapshot.policy.extensionEnabled, workspaceEnabled: snapshot.policy.workspaceEnabled,
@@ -343,7 +366,8 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
       detailsSignature: currentSignature([snapshot.policy.sources]) }, recordOverview),
     records: records === null ? null : { scope: brief(records.scope, recordOverview),
       capabilities: records.capabilities ?? null,
-      summary: { ...records.summary, totalTaskReferences: taskReferencesAvailable ? records.summary.totalTaskReferences ?? null : null,
+      ...(progress === undefined ? {} : { taskReferenceProgress: progress }),
+      summary: { ...summary, totalTaskReferences: taskReferencesAvailable ? records.summary.totalTaskReferences ?? null : null,
         statusCounts: category(records.summary.statusCounts, { kind: 'status-summary' }) },
       workflows: category(sorted<InstrumentSnapshot['workflows'][number] | InstrumentCurrentSnapshot['workflows'][number]>(records.workflows, row => row.workflowId).map(row => ({ workflowId: row.workflowId, sourceRevision: row.revision, value: row.value, source: provenance(row) })), { kind: 'workflows' }),
       tickets: category(tickets, { kind: 'tickets' }),
@@ -395,8 +419,52 @@ function claim(row: { readonly value: unknown } & Parameters<typeof provenance>[
   return { value: row.value, source: source === undefined ? null : { author: source.author, references: source.references } }
 }
 type ActionRecords = NonNullable<ConsumptionSnapshot['records']>
+type ReferenceRow = ActionRecords['taskReferences'][number]
+type ReferenceProgressStatus = 'not-started' | 'in-progress' | 'blocked' | 'delivered'
+interface ReferenceProgress {
+  readonly status: ReferenceProgressStatus
+  readonly blocker?: { readonly reason: string; readonly owner: string; readonly resumeWhen: string }
+  readonly author: InstrumentAuthor
+  readonly recordedAt: number
+}
+const referenceProgress = (row: ReferenceRow): ReferenceProgress | undefined =>
+  (row.value as ReferenceRow['value'] & { readonly progress?: ReferenceProgress }).progress
+const hasReferenceProgress = (records: ActionRecords): boolean => records.capabilities?.taskReferences === true
+  && (records.capabilities as { readonly taskReferenceProgress?: true }).taskReferenceProgress === true && Array.isArray(records.taskReferences)
+const emptyProgressCounts = () => ({ unmarked: 0, 'not-started': 0, 'in-progress': 0, blocked: 0, delivered: 0 })
+function referenceProgressCounts(rows: readonly ReferenceRow[]): ReturnType<typeof emptyProgressCounts> {
+  const counts = emptyProgressCounts()
+  for (const row of rows) counts[referenceProgress(row)?.status ?? 'unmarked']++
+  return counts
+}
+function referenceProgressGroups(snapshot: ConsumptionSnapshot, records: ActionRecords) {
+  if (!hasReferenceProgress(records)) return undefined
+  const status = coverage(snapshot, 'records')
+  if (status !== 'current') return { coverage: status, query: currentLocator('taskReferences') }
+  const byWorkflow = new Map<string, ReferenceRow[]>()
+  for (const row of records.taskReferences) {
+    if (records.scope.kind === 'assigned' && (row.workflowId !== records.scope.workflowId || !records.scope.ticketIds.includes(row.localTicketId))) continue
+    const group = byWorkflow.get(row.workflowId)
+    if (group === undefined) byWorkflow.set(row.workflowId, [row])
+    else group.push(row)
+  }
+  const groups = sorted([...byWorkflow].map(([workflowId, rows]) => ({ workflowId, counts: referenceProgressCounts(rows) })), row => row.workflowId)
+  return { coverage: snapshot.taskReferenceProgressCoverage ?? 'local-current', scope: records.scope.kind, groups: category(groups, { kind: 'task-reference-progress' }) }
+}
+function referenceAction(row: ReferenceRow): unknown {
+  const marker = referenceProgress(row)
+  if (marker === undefined) return claim(row)
+  const { recordedAt: _time, ...progress } = marker
+  return claim({ ...row, value: { ...row.value, progress } })
+}
 const ticketKey = (row: { readonly workflowId: string; readonly localTicketId: string }): string => canonical([row.workflowId, row.localTicketId])
 const decisionKey = (row: { readonly workflowId: string; readonly decisionId: string }): string => canonical([row.workflowId, row.decisionId])
+function closeoutRows(snapshot: ConsumptionSnapshot): readonly TicketCloseoutRow[] | undefined {
+  if (snapshot.sessionId !== snapshot.instance.ownerSessionId || !snapshot.policy.extensionEnabled || snapshot.policy.workspaceEnabled === false
+    || [snapshot.authorizationScope, snapshot.windows?.scope, snapshot.records?.scope].some(scope => scope?.kind === 'assigned')
+    || !snapshot.ticketCloseout?.length) return undefined
+  return sorted(snapshot.ticketCloseout, row => canonical([row.runningCoverage === 'none' ? 0 : row.runningCoverage === 'unknown' ? 1 : 2, row.workflowId, row.localTicketId]))
+}
 // Share ordering and captured identities between bounded display and complete claim comparison.
 function ticketClaimRows(rows: readonly ActionRecords['tickets'][number][]) {
   return sorted(rows.map(row => ({ workflowId: row.workflowId, localTicketId: row.localTicketId, sourceRevision: row.revision,
@@ -410,7 +478,8 @@ function recordActions(records: ActionRecords, inScope: (row: ActionRecords['tic
     tickets: tickets.map(({ workflowId, localTicketId, value, source }) => [workflowId, localTicketId, value,
       source === null ? null : { author: source.author, references: source.references }]),
     taskReferences: records.capabilities?.taskReferences !== true || !Array.isArray(records.taskReferences) ? null
-      : sorted<ActionRecords['taskReferences'][number]>(records.taskReferences.filter(inScope), ticketKey).map(row => [row.workflowId, row.localTicketId, claim(row)]),
+      : sorted<ActionRecords['taskReferences'][number]>(records.taskReferences.filter(inScope), ticketKey).map(row => [row.workflowId, row.localTicketId, referenceAction(row)]),
+    taskReferenceProgress: hasReferenceProgress(records),
     // Pending/awaiting versions are actionable: exact-key adoption and follow-through must
     // not reuse an out-of-date version. The general ticket/report CAS is not this signal.
     decisions: sorted(records.decisions.filter(row => pendingDecision(row) && relevant(row)), decisionKey).map(row => ({
@@ -430,7 +499,8 @@ function conclusionActions(rows: readonly ContextConclusion[] | undefined, relev
 }
 
 /** Compare recipient actions, never claims that historic messages are ours or still visible. */
-function ownerActionKey(snapshot: ConsumptionSnapshot, resources: unknown, important: readonly NativeExecutionView[], tickets: TicketClaimRows): string {
+function ownerActionKey(snapshot: ConsumptionSnapshot, resources: unknown, important: readonly NativeExecutionView[], tickets: TicketClaimRows,
+  closeout: readonly TicketCloseoutRow[] | undefined): string {
   const { records, windows } = snapshot
   const { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions, windows: effectiveLimits } = snapshot.policy
   const decisionPolicy = snapshot.ownerDecisionPolicy
@@ -460,6 +530,8 @@ function ownerActionKey(snapshot: ConsumptionSnapshot, resources: unknown, impor
     nativeStops: snapshot.nativeStops === undefined ? null : sorted(snapshot.nativeStops, row => row.itemId),
     nativeExecutionCoverage: coverage(snapshot, 'native-executions', snapshot.nativeExecutions !== undefined),
     nativeExecutions: important.map(({ recordedAt: _, ...row }) => row),
+    ticketCloseout: closeout,
+    referenceProgressCoverage: records !== null && hasReferenceProgress(records) ? snapshot.taskReferenceProgressCoverage : undefined,
     pendingRelease: snapshot.pendingRelease === undefined ? null : sorted(snapshot.pendingRelease, ticketKey),
     capabilities: sorted(snapshot.capabilities, row => row.key), health,
   })
@@ -470,6 +542,7 @@ const observationBoundary = 'Point-in-time only; use authoritative reads when th
 const overviewCall = `${recordOverview.tool}({"request":{"action":"${recordOverview.action}"}})`
 const detailCall = 'mattpocock_record({request:{action:"detail",locator}})'
 const assignedScopeRecovery = `For exact assigned scope, use the returned scopeDetail.locator, if present, in ${detailCall}.`
+const referenceProgressGuidance = 'Use mattpocock_record set-task-progress only at key transitions: start, whole-ticket block/unblock, and accepted delivery. The task source remains authoritative.'
 
 /** One common decision protocol; only the presentation/wait fragments differ by preference. */
 function decisionGuidance(snapshot: ConsumptionSnapshot): string {
@@ -501,7 +574,7 @@ function referenceGuidance(snapshot: ConsumptionSnapshot): string {
   return sourceLimits + 'When association/T/instrument access is needed, register with mattpocock_record put-task-reference using source+locator (empty workflow axes allowed). Tracker/spec owns task body/acceptance/completion. Unreferenced native research needs no reference/T.'
 }
 
-function protocol(snapshot: ConsumptionSnapshot): string {
+function protocol(snapshot: ConsumptionSnapshot, closeout: boolean): string {
   const p = snapshot.policy
   const managementOn = p.extensionEnabled && p.workspaceEnabled !== false
   const lines = ['Instrument state: current effective policy supersedes earlier instrument instructions.', observationBoundary,
@@ -511,12 +584,15 @@ function protocol(snapshot: ConsumptionSnapshot): string {
     ...(managementOn || (snapshot.worktreeBindings?.length ?? 0) + (snapshot.worktreeObservations?.length ?? 0) + (snapshot.nativeExecutions?.length ?? 0) > 0 ? ['Worktree bindings differ from observations. A worktree observation lane is inferred from assignment/binding at read time; cleaned/notes are authored, and created-tree only proves that child created the tree. A tree you detached but did not clean up still needs a disposition. Native execution lanes are inferred, not strong bindings or task-completion proof; header cwd is a recorded source value, not proof of the effective initial directory. Ended/completed proves neither business completion nor resource release.'] : ['A worktree observation lane is inferred; tree/cleanup reports are authored, not directory-use or physical cleanup proof.'])]
   // Management ON adds action guidance. Management OFF keeps existing records, obligations and source
   // limits visible, but does not command new managed trees, bindings or reservations.
+  if (closeout) lines.splice(1, 0,
+    'Root closeout: finish held tickets before filling slots. This turn, natively dispatch/resume an independent, verifiable slice or take it yourself. Pause only dependent work. Unknown is not idle; check accepted or pending work before duplicating it. Whole-ticket stop needs a project-permitted, verified external blocker with no independent slice (name the owner and resume condition), or explicit maintainer instruction; do not release T to open a new ticket. A child result is not delivery.')
   lines.push(decisionGuidance(snapshot))
   const ownerPolicy = snapshot.ownerDecisionPolicy
   if (ownerPolicy === undefined) lines.push('Recommendation support: unsupported. Missing owner policy capability is not active authorization; continue the ordinary user-question flow.')
   else if (ownerPolicy.status !== 'active' || !p.extensionEnabled || p.workspaceEnabled === false || p.features.pendingDecisions.status !== 'configured') lines.push('Recommendation support: ' + (ownerPolicy.status === 'active' ? 'feature-disabled' : ownerPolicy.status) + '. No new adoption authorization; continue the ordinary user-question flow. Historical adoption remains an agent-authored source, not a new permission.')
   else lines.push('Recommendation support: active for this owner instance and currently authorized descendants, new decisions only. First put-decision must state a genuine pending user question with recommendation exactly equal to one unique options key. A candidate is not adoption: use mattpocock_record apply action=adopt-decision-recommendation on the SAME decisionId with the returned exact optionKey/decisionRevision/policyEpochId/policyRevision and current business CAS. Only an adopted receipt records selection; preserve result, references, awaitingImplementation and task constraints. Do not request repeated human confirmation for the same preauthorized path choice: explicitly adopt a valid candidate. Path selection does not supply missing external input, expand execution permissions or prove task completion; wait for required input without asking for the same choice again. Higher-priority or task requirements for personal item-by-item confirmation still prevail. On recovery, read the current decision via mattpocock_record read before adoption to obtain current support and businessRevision CAS; sourceRevision is not business CAS. Conflict, expiry, revocation or a prior human reply: reread current state; no retry loop or stale authorization replay. It is prior operator authorization, not a fresh human reply or additional operation permission; do not self-enable, extend or replay it as new authorization.')
   lines.push(referenceGuidance(snapshot))
+  if (snapshot.records !== null && hasReferenceProgress(snapshot.records) && managementOn) lines.push(referenceProgressGuidance)
   if (managementOn || (snapshot.records?.decisions.length ?? 0) + (snapshot.contextConclusions?.length ?? 0) > 0) {
     lines.push('Replies: SAME decisionId + source; agent author stays agent. pending=false only for explicit resolution; partial replies stay pending; refusal/withdrawal is not approval. Answers preserve awaitingImplementation=true; no default new await. awaitingImplementationCount: raw compatibility markers, not unfinished tasks; review task evidence. Handoff is not completion. Clear explicitly only under effective commitments/constraints/source pointers. Preserve result/included/excluded/contextConclusions. Structured replies use result.answer/result.source/result.included/result.excluded (not top-level); legacy text/null remain valid. Applicability/exclusions must be reviewed in context, not treated as authenticated approval or operation permission. Old agent/unspecified/no-addressee updates legal; OFF no new records.')
   } else lines.push('Legacy decisions: preserve pending/awaiting/result applicability and exclusions; no inferred clearance or new records.')
@@ -535,7 +611,7 @@ function protocol(snapshot: ConsumptionSnapshot): string {
     lines.push('Reference discipline: every handle used for T reserve/reacquire or instrument assignment must already exist in this instrument as an authorized task reference or retained legacy ticket. mattpocock_window reserve rejects an unregistered handle'
       + (snapshot.delegateRegistered === true ? ', and an opted-in mattpocock_delegate does too' : '')
       + '; the rejection names it. Do not mirror tickets for this.')
-    lines.push('Work-in-progress discipline: the T window counts selected local task handles, not external status or S. Follow task agreements; explicit release may mean pause or handoff. Source completion/child end never releases T/S or clears pending; T requires explicit release.')
+    lines.push('The T window counts selected local task handles, not external status or S. Source completion/child end never releases T/S or clears pending; T release is explicit, not business proof.')
   }
   else if (p.features.windows.status === 'disabled') lines.push('Windows are OFF: preserve existing execution facts and records.')
   else lines.push('Windows are unsupported for this policy: usage coverage remains explicit in capabilities; missing facts are not known/free slots.')
@@ -597,6 +673,7 @@ function workerActionKey(snapshot: ConsumptionSnapshot, partition: WorkerPartiti
   const records = snapshot.records
   return canonical({ assignment: { workflowId: scope.workflowId, ticketIds },
     records: records === null ? null : recordActions(records, inScope, row => relevant(row.workflowId, row.value.ticketIds)),
+    referenceProgressCoverage: records !== null && hasReferenceProgress(records) ? snapshot.taskReferenceProgressCoverage : undefined,
     contextConclusions: records === null ? null : conclusionActions(snapshot.contextConclusions,
       row => relevant(row.workflowId, row.ticketIds) && (row.result !== null || row.policySelection !== undefined)),
   })
@@ -607,6 +684,8 @@ function workerText(snapshot: ConsumptionSnapshot, partition: WorkerPartition): 
   if (partition === null) return guidance + readGuidance + '\n{"assignment":null,"records":null}'
   const { scope, ticketIds, inScope, relevant } = partition
   const records = snapshot.records
+  const marked = records !== null && hasReferenceProgress(records)
+  const referenceRows = (records?.taskReferences ?? []).filter(inScope)
   // Section limits account for serialized UTF-8, including escaping; the fixed header/keys
   // and all section budgets below together stay below 4 KiB.
   const assignmentBudget = 540
@@ -625,8 +704,9 @@ function workerText(snapshot: ConsumptionSnapshot, partition: WorkerPartition): 
     sourceRevision: row.revision, title: row.value.title, statuses: row.value.statuses, summary: row.value.summary, disposition: row.value.disposition,
   })), row => row.localTicketId)
   const hasReferences = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
-  const references = hasReferences ? sorted(records.taskReferences.filter(inScope).map(row => ({ localTicketId: row.localTicketId,
+  const references = hasReferences ? sorted(referenceRows.map(row => ({ localTicketId: row.localTicketId,
     sourceRevision: row.revision, label: row.value.label, locator: row.value.locator, sourceKind: row.value.source.kind,
+    ...(marked ? { progress: referenceProgress(row) } : {}),
   })), row => row.localTicketId) : null
   const obligations = sorted((records?.decisions ?? []).filter(row => relevant(row.workflowId, row.value.ticketIds)
     && (row.value.pending === true || row.value.awaitingImplementation === true)).map(row => ({
@@ -645,12 +725,16 @@ function workerText(snapshot: ConsumptionSnapshot, partition: WorkerPartition): 
   const ticketHandle = (row: { localTicketId: string }) => ({ localTicketId: row.localTicketId, excerptOmitted: true })
   const decisionHandle = (row: { decisionId: string }) => ({ decisionId: row.decisionId, excerptOmitted: true })
   const recovery = assignment.omitted > 0 ? `${overviewCall} returns your scope. ${assignedScopeRecovery}` : readGuidance
-  return guidance + recovery + '\n' + JSON.stringify({ assignment,
+  const progressCoverage = coverage(snapshot, 'records')
+  const progress = !marked ? undefined : progressCoverage !== 'current' ? { coverage: progressCoverage } :
+    { coverage: snapshot.taskReferenceProgressCoverage ?? 'local-current', counts: referenceProgressCounts(referenceRows) }
+  return guidance + (marked ? referenceProgressGuidance + ' ' : '') + recovery + '\n' + JSON.stringify({ assignment,
     records: records === null ? null : {
       tickets: workerPage(tickets, 600, simple, currentLocator('tickets'), ticketHandle),
-      taskReferences: references === null ? null : workerPage(references, 550, simple, currentLocator('taskReferences'), ticketHandle),
-      obligations: workerPage(obligations, 745, simple, currentLocator('decisions'), decisionHandle),
-      contextConclusions: conclusions === null ? null : workerPage(conclusions, 585, simple, currentLocator('decisions'), decisionHandle),
+      ...(progress === undefined ? {} : { taskReferenceProgress: progress }),
+      taskReferences: references === null ? null : workerPage(references, 550, simple, currentLocator('taskReferences'), row => ({ ...ticketHandle(row), status: row.progress?.status })),
+      obligations: workerPage(obligations, marked ? 650 : 745, simple, currentLocator('decisions'), decisionHandle),
+      contextConclusions: conclusions === null ? null : workerPage(conclusions, marked ? 500 : 585, simple, currentLocator('decisions'), decisionHandle),
     },
   })
 }
@@ -787,12 +871,13 @@ export class InstrumentConsumption {
       const owner = identity.sessionId === identity.ownerSessionId
       const important = owner ? actionableExecutions(snapshot) : []
       const tickets = owner ? ticketClaimRows(snapshot.records?.tickets ?? []) : []
-      const projection = owner ? facts(snapshot, important, tickets) : null
+      const closeout = owner ? closeoutRows(snapshot) : undefined
+      const projection = owner ? facts(snapshot, important, tickets, closeout) : null
       const partition = owner ? null : workerPartition(snapshot)
       const text = projection === null ? workerText(snapshot, partition)
-        : protocol(snapshot) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
+        : protocol(snapshot, closeout !== undefined) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
           + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + JSON.stringify(projection)
-      const actionKey = projection === null ? workerActionKey(snapshot, partition) : ownerActionKey(snapshot, projection.resources, important, tickets)
+      const actionKey = projection === null ? workerActionKey(snapshot, partition) : ownerActionKey(snapshot, projection.resources, important, tickets, closeout)
       // Notices such as pending release can change without changing the facts JSON. Compare
       // the complete representation so adding or clearing an obligation is never consumed.
       const changed = !previous?.valid || previous.text !== text

@@ -21,7 +21,7 @@ import type { RecordQueryKind } from './model-tool-contract.js'
 import { SessionWindows, parseWindowDocument } from './controls/windows.js'
 import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest, WindowModelRows } from './controls/windows.js'
 import { InstrumentConsumption } from './controls/consumption.js'
-import type { ConsumptionIdentity, ConsumptionProgramPort, ConsumptionReadTiming, ConsumptionSnapshot } from './controls/consumption.js'
+import type { ConsumptionIdentity, ConsumptionProgramPort, ConsumptionReadTiming, ConsumptionSnapshot, TicketCloseoutRow } from './controls/consumption.js'
 import { createResourceModule, ResourceError, parseResourceDocument } from './controls/resources.js'
 import { concreteGitAdapter, probeWorktree } from './controls/git-worktrees.js'
 import { INITIAL_RUNTIME_DOCUMENT, parseRuntimeDocument } from './controls/runtime-state.js'
@@ -344,7 +344,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       }
     }
     const countRevision=ports.nativeSubagentCountRevision?.(owner)??0
-    const countToken=countState===undefined?null:[countState.revision,countState.known,countState.reason,countState.available,members,countState.liveMembershipToken??null]
+    const runningSessionIds=countState?.runningSessionIds?.slice().sort()
+    const countToken=countState===undefined?null:[countState.revision,countState.known,countState.reason,countState.available,members,countState.liveMembershipToken??null,runningSessionIds??null]
     const capabilities=Object.entries(ports.capabilities).map(([key,value])=>[key,value])
     const rowToken=(sid:string):readonly unknown[]|null=>{
       const row=rows.get(sid)
@@ -354,7 +355,51 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     const token=(dependencies:readonly string[]):string=>sourceVersion([countRevision,countToken,capabilities,
       [...new Set([...related,...dependencies,...(reusable?[]:[...rows.keys()].filter(sid=>!foreign?.has(sid)))])].sort().map(sid=>[sid,rowToken(sid)])])
-    return {reusable,token}
+    return {reusable,token,rows,countKnown:countState?.known===true,runningSessionIds}
+  }
+  /** Start from the count-source roster, not recent execution rows or a set of the same size.
+   * Each counted member needs a verifiable, effective assignment before proving a negative. */
+  const ticketCloseoutAtCut=(owner:string, instanceId:string, runtime:RuntimeDocument,
+    windows:Pick<NonNullable<RuntimeSnapshot['windows']>,'tickets'|'executions'>, cut:ReturnType<typeof captureLiveCut>,
+    usage?:NonNullable<RuntimeSnapshot['windows']>['S']):readonly TicketCloseoutRow[]=>{
+    const held=windows.tickets.filter(row=>row.held)
+    if(held.length===0)return []
+    const assignments=new Map(runtime.assignments.map(row=>[row.sessionId,row]))
+    const key=(workflowId:string,localTicketId:string)=>JSON.stringify([workflowId,localTicketId])
+    const running=new Set<string>(),pending=new Map<string,number>()
+    const memberIds=cut.runningSessionIds, counted=new Set(memberIds)
+    // The actual S cut may independently attest zero even on adapters without roster support.
+    const zero=usage?.countKnown===true && usage.used===0
+    let complete=zero||memberIds!==undefined&&cut.countKnown&&(usage===undefined||usage.countKnown&&usage.used===counted.size)
+    if(!zero)for(const childId of counted){
+      const child=cut.rows.get(childId)
+      const assignment=assignments.get(childId)
+      if(child?.status!=='running'||assignment===undefined||assignment.workflowId===null||assignment.ticketIds.length===0){complete=false;continue}
+      const ticketIds=new Set(assignment.ticketIds),seen=new Set<string>()
+      let cursor=childId
+      while(cursor!==owner){
+        const live=cut.rows.get(cursor),grant=assignments.get(cursor)
+        if(seen.has(cursor)||seen.size>=64||live?.origin!=='subagent'||live.parent===undefined
+          ||grant?.instrumentInstanceId!==instanceId||grant.parentSessionId!==live.parent||grant.workflowId!==assignment.workflowId)break
+        seen.add(cursor)
+        if(cursor!==childId){const allowed=new Set(grant.ticketIds);for(const ticket of ticketIds)if(!allowed.has(ticket))ticketIds.delete(ticket)}
+        cursor=live.parent
+      }
+      if(cursor!==owner||ticketIds.size===0){complete=false;continue}
+      for(const ticketId of ticketIds)running.add(key(assignment.workflowId,ticketId))
+    }
+    // A pending audit lease is not a running association. Do not claim acceptance for an
+    // idle child or replay an old runtime lease as pending in this runtime.
+    const countedBindings=new Set(runtime.bindings.filter(row=>row.instrumentInstanceId===instanceId&&!row.released&&counted.has(row.sessionId)).map(row=>row.leaseId))
+    for(const lease of windows.executions){
+      if(lease.workflowId===null||lease.localTicketId===null||countedBindings.has(lease.leaseId)
+        ||!(['reserved','accepted','scheduled'] as readonly string[]).includes(lease.state))continue
+      const lane=key(lease.workflowId,lease.localTicketId);pending.set(lane,(pending.get(lane)??0)+1)
+    }
+    return held.map(({workflowId,localTicketId,generation})=>{
+      const lane=key(workflowId,localTicketId)
+      return {workflowId,localTicketId,generation,runningCoverage:running.has(lane)?'running':complete?'none':'unknown',pendingDispatches:pending.get(lane)??0}
+    })
   }
   const touchState=(instanceId?:string):void=>{project.touch(instanceId);modelEpoch.touch(instanceId)}
   const pendingState=new Map<string|undefined,number>()
@@ -1134,18 +1179,18 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       try{return ports.nativeSubagentStops?.(view.instance.ownerSessionId)}catch(error){checkSourceFailure(error);return undefined}
     }
     let stopFacts=withHealth?undefined:readStops()
-    const needTickets=wants('window-ticket')||wants('pending-release'),needExecutions=wants('window-execution')||(stopFacts?.length??0)>0
+    const recoverCloseout=selectedKind==='window-ticket'&&coordinator&&sessionId===view.instance.ownerSessionId&&caller.kind==='agent'
+    const needTickets=wants('window-ticket')||wants('pending-release'),needExecutions=wants('window-execution')||recoverCloseout||(stopFacts?.length??0)>0
     if(withHealth||needTickets||needExecutions){
       try{
         windowRows=withHealth?(windowView=await windows.read(caller.principalId,sessionId,signal)):await windowsProgram.readModelRows(caller.principalId,sessionId,{tickets:needTickets,executions:needExecutions},signal)
       }catch(error){checkSourceFailure(error);health.push({scope:'windows',status:'unknown',reason:modelDiagnosticCode(error,'source-unavailable')})}
     }
-    if(wants('window-ticket'))add('window-ticket',windowRows?.tickets?.map(row=>({...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowRows!.revision,row),recordId:JSON.stringify([row.workflowId,row.localTicketId]),workflowId:row.workflowId,durable:true,preview:{...row}}))??[],windowRows?.revision??null,windowRows?.tickets===undefined?'unknown':'current')
     if(wants('window-execution'))add('window-execution',windowRows?.executions?.map(row=>({...modelSource('windows',['execution',row.executionId],windowRows!.revision,row),recordId:row.executionId,durable:true,preview:{...row}}))??[],windowRows?.revision??null,windowRows?.executions===undefined?'unknown':'current')
     if(withHealth)stopFacts=readStops()
     const enrichStops=(stopFacts?.length??0)>0
     let runtime:RuntimeDocument|undefined,runtimeMissing:string|undefined
-    if(withHealth||(coordinator&&(wants('worktree-observation')||wants('native-execution')||enrichStops))){
+    if(withHealth||recoverCloseout||(coordinator&&(wants('worktree-observation')||wants('native-execution')||enrichStops))){
       // Initial and final scope proof remain fail-closed. The full aggregate requires
       // its runtime ledger unless we have an independent terminal outcome to preserve.
       try{runtime=await load(signal)}catch(error){
@@ -1153,6 +1198,19 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         if(overview&&!enrichStops)throw error
         runtimeMissing='runtime-source-unavailable'
       }
+    }
+    const closeoutCut=recoverCloseout&&runtime!==undefined&&windowRows?.tickets!==undefined&&windowRows.executions!==undefined
+      ?captureLiveCut(sessionId):undefined
+    if(wants('window-ticket')){
+      const rows=windowRows?.tickets
+      const annotations=closeoutCut===undefined?[]:ticketCloseoutAtCut(sessionId,view.instance.instrumentInstanceId,runtime!,
+        {tickets:rows!,executions:windowRows!.executions!},closeoutCut)
+      const byTicket=new Map(annotations.map(row=>[JSON.stringify([row.workflowId,row.localTicketId]),row]))
+      add('window-ticket',rows?.map(row=>{
+        const recordId=JSON.stringify([row.workflowId,row.localTicketId]),annotation=byTicket.get(recordId)
+        return {...modelSource('windows',['ticket',row.workflowId,row.localTicketId],windowRows!.revision,row),recordId,workflowId:row.workflowId,durable:true,
+          preview:{...row,...(annotation===undefined?{}:{runningCoverage:annotation.runningCoverage,pendingDispatches:annotation.pendingDispatches})}}
+      })??[],annotations.length===0?windowRows?.revision??null:[windowRows?.revision,annotations],rows===undefined?'unknown':'current')
     }
     signal.throwIfAborted()
     for(const kind of ['worktree-binding','worktree-observation','resource','native-execution','native-stop'] as const)if(!coordinator&&wants(kind)){
@@ -1252,6 +1310,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     assertProjectionScope({records,windows:windowRows},who.scope)
     if([records,windowRows].some(row=>row!==null&&canonical(row.instance)!==canonical(who.instance)))throw new ControlsError('revision-conflict','model source instance changed')
     await validateModelIdentity(caller,sessionId,who,signal)
+    if(closeoutCut!==undefined&&closeoutCut.token([])!==captureLiveCut(sessionId).token([]))throw new ControlsError('revision-conflict','running coverage changed during the page read')
     if(ownerDecisionPolicy!==undefined&&sourceVersion(ownerDecisionPolicy)!==sourceVersion(await readOwnerPolicy((await modelIdentity(caller,sessionId,signal)).view,signal)))throw new ControlsError('revision-conflict','owner policy source changed during model projection')
     return {...who,...(overview&&ownerDecisionPolicy!==undefined?{ownerDecisionPolicy}:{}),policy:view.policy,revisions:{configuration:view.policy.configurationRevision,records:records?.revision??null,business:records?.businessRevision??null,viewer:records?.viewerRevision??null,windows:windowRows?.revision??null},records:records===null||!('summary' in records)?null:{capabilities:records.capabilities,localCoverage:'local-current',sourceObservation:'authored-unverified',revision:records.revision,businessRevision:records.businessRevision,viewerRevision:records.viewerRevision,summary:{...records.summary,statusCounts:undefined}},windows:windowView===null?null:{revision:windowView.revision,configurationRevision:windowView.configurationRevision,status:windowView.status,reason:windowView.reason,runtimeKnowledge:windowView.runtimeKnowledge,T:windowView.T,S:windowView.S},nativeCount:windowView?.nativeBaseline??null,collections}
   }).catch(error=>{signal.throwIfAborted();throw error})
@@ -1498,7 +1557,9 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       resources=resources.map(modelBackendDiagnostic)
       worktreeBindings=worktreeBindings.map(row=>({...row,value:modelBackendDiagnostic(row.value)}))
     }
-    const draft={sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),
+    const ticketCloseout=currentOnly&&sessionId===view.instance.ownerSessionId&&permission.kind==='coordinator'&&windowView!==null
+      ?ticketCloseoutAtCut(sessionId,view.instance.instrumentInstanceId,runtimeDocument,windowView,liveCut,windowView.S):undefined
+    const draft={sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),...(ticketCloseout===undefined?{}:{ticketCloseout}),
       capabilities:Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null})),health}
     const value=observed?draft:freeze(draft)
     await validateProjection(caller,value,permission,signal,currentOnly||observed)
@@ -1579,7 +1640,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const taskReferences=records.taskReferences.filter(row=>required.has(JSON.stringify([row.workflowId,row.localTicketId]))||included.has(JSON.stringify(['task-reference',JSON.stringify([row.workflowId,row.localTicketId])])) )
       const contextConclusions=records.decisions.filter(row=>row.value.pending!==true&&row.value.awaitingImplementation!==true&&(row.value.result!=null||row.policySelection!==undefined)&&included.has(JSON.stringify(['decision',JSON.stringify([row.workflowId,row.decisionId])]))).map(row=>({decisionId:row.decisionId,workflowId:row.workflowId,result:row.value.result??null,references:row.provenance.references,...(row.value.ticketIds===undefined?{}:{ticketIds:row.value.ticketIds}),...(row.policySelection===undefined?{}:{policySelection:row.policySelection}),sourceRevision:row.revision,source:{kind:'authored',domain:'instruments',author:row.provenance.author,recordedAt:row.provenance.recordedAt}}))
       const statusCounts=records.summary.statusCounts.filter(row=>workflows.some(w=>w.workflowId===row.workflowId)).map(row=>{const active=tickets.filter(ticket=>ticket.workflowId===row.workflowId);return {...row,unreported:active.filter(ticket=>(ticket.value.statuses[row.axisKey]??[]).length===0).length,statuses:row.statuses.map(status=>({...status,count:active.filter(ticket=>ticket.value.statuses[row.axisKey]?.includes(status.statusKey)).length}))}})
-      return withCut({...current,records:{...records,workflows,tickets,taskReferences,decisions,summary:{...records.summary,totalTickets:tickets.length,totalTaskReferences:taskReferences.length,statusCounts}},contextConclusions},proof)
+      return withCut({...current,records:{...records,workflows,tickets,taskReferences,decisions,summary:{...records.summary,totalTickets:tickets.length,totalTaskReferences:taskReferences.length,statusCounts}},
+        ...(taskReferences.length===records.taskReferences.length?{}:{taskReferenceProgressCoverage:'partial-current' as const}),contextConclusions},proof)
     }catch(error){signal.throwIfAborted();return withCut({...current,health:[...current.health,{scope:'active-context',status:'unknown',reason:modelDiagnosticCode(error,'active-context-unavailable')}]})}
   }
   const consumption=new InstrumentConsumption({...(options.consumptionTimeoutMs===undefined?{}:{timeoutMs:options.consumptionTimeoutMs}),
