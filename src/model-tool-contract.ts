@@ -112,12 +112,17 @@ const workflowStatus = closed({
 const workflowAxis = closed({
   axisKey: required(text), label: required(text), counting: required(enumeration(['exclusive', 'overlapping'])), statuses: required(listOf(workflowStatus)),
 })
+const progressBlocker = closed({ reason: required(text), owner: required(text), resumeWhen: required(text) })
 
 // All branches are disjoint by their required action. The DSL cannot constrain
 // arbitrary axis-name map entries; the instrument parser still checks their values.
 const recordCommandValues = {
   'put-workflow': closed({ title: required(text), axes: required(listOf(workflowAxis)) }),
   'put-task-reference': closed({ source: required(source), locator: required(text), label: text }),
+  'set-task-progress': choice(
+    closed({ status: required(enumeration(['not-started', 'in-progress', 'delivered'])) }),
+    closed({ status: required(literal('blocked')), blocker: required(progressBlocker) }),
+  ),
   'put-ticket': closed({
     title: required(text), statuses: required({ type: 'object', additionalProperties: true, description: 'Map of axis keys to arrays of status keys.' }),
     externalRef: textOrNull, summary: textOrNull, disposition: textOrNull, suspicionMode: enumeration(['auto', 'off']),
@@ -136,7 +141,7 @@ const recordCommandValues = {
 type RecordCommandAction = keyof typeof recordCommandValues
 
 function commandTarget(action: RecordCommandAction) {
-  if (action === 'put-ticket' || action === 'put-task-reference') return 'localTicketId'
+  if (action === 'put-ticket' || action === 'put-task-reference' || action === 'set-task-progress') return 'localTicketId'
   if (action !== 'put-workflow') return 'decisionId'
   return undefined
 }
@@ -169,7 +174,7 @@ export const recordToolParameters: ParameterSchemaSpec = {
     closed({ action: required(literal('read')), query: recordQuerySchema }),
     closed({ action: required(literal('detail')), locator: required(text), offset: choice(integer, nil) }),
     closed({ action: required(literal('apply')), command: required(choice(
-      commandSchema('put-workflow'), commandSchema('put-task-reference'), commandSchema('put-ticket'),
+      commandSchema('put-workflow'), commandSchema('put-task-reference'), commandSchema('set-task-progress'), commandSchema('put-ticket'),
       commandSchema('put-decision'), commandSchema('set-decision-view'), commandSchema('adopt-decision-recommendation'),
     )) }),
   )),
@@ -221,6 +226,9 @@ const recordApplyContracts: Record<RecordCommandAction, Omit<ActionContract, 'sh
     rules: 'terminal is a boolean, not a status name or completion receipt. A workflow value replaces its title and axes; [] is allowed for a workflow used only as a reference group.' },
   'put-task-reference': { valueShape: '{source: object, locator: string, label?: string}',
     rules: 'source is exactly {kind:"external",instance:string,project:string,taskId:string}, {kind:"repository",repositoryAnchor:string,relativePath:string,anchor?:string}, or {kind:"unverified"}. Source identity is immutable; locator and label are nonempty navigation/report text, not authority. No statuses/summary/disposition/claim/body/author/time are accepted.' },
+  'set-task-progress': { valueShape: '{status:"not-started"|"in-progress"|"delivered"} | {status:"blocked",blocker:{reason:string,owner:string,resumeWhen:string}}',
+    rules: 'Use capabilities.taskReferenceProgress=true, an existing authorized task reference, and current businessRevision. With ticket progress enabled, mark only key transitions, not every tool result or child return. Report delivered only after whole-ticket acceptance. Blocked requires a whole-ticket blocker under task agreements; each blocker field is nonempty and at most 256 characters. The marker is an authored report, not source status, admission, or permission to release T.',
+    example: { action: 'apply', command: { operationId: 'mark-start-task-1', expectedRevision: 2, workflowId: 'flow', action: 'set-task-progress', localTicketId: 'task-1', value: { status: 'in-progress' } } } },
   'put-ticket': { valueShape: '{title: string, statuses:{[axisKey:string]:string[]}, externalRef?:string|null, summary?:string|null, disposition?:string|null, suspicionMode?:"auto"|"off"}',
     rules: 'Legacy ticket title/statuses are required, optional fields preserve existing values when omitted; nullable text clears with null. Do not create a duplicate business ticket to work around missing task-reference capability.' },
   'put-decision': { valueShape: '{question: string, status: string, pending?: boolean, awaitingImplementation?: boolean, ticketIds?: string[], context?: string|null, options?: {key:string,label:string}[], recommendation?: string|null, impact?: string|null, addressee?:{kind:"user"|"agent"|"unspecified",principalId?:string|null,label?:string|null}, result?: string|DecisionResult|null}',
@@ -266,7 +274,7 @@ const contracts: Readonly<Record<string, ToolContract>> = {
       { shape: '{action:"reserve", operationId: string, workflowId: string, localTicketId: string}', example: { action: 'reserve', operationId: 'reserve-task-1', workflowId: 'flow', localTicketId: 'task-1' } },
       { shape: '{action:"release"|"reacquire", operationId: string, workflowId: string, localTicketId: string, generation: number}', rules: 'generation is the existing positive safe-integer generation returned for this handle, not guessed. Reserve omits it; a stale generation is ignored rather than applying to a newer occupancy.' },
     ],
-    rules: ['No read action. Use mattpocock_record current window-ticket/window-execution/pending-release queries when permitted, not coordinator-only history for an assigned child. Reuse operationId only for the same request; release is separate from source completion and never implicitly reacquires.'],
+    rules: ['No read action. Use mattpocock_record current window-ticket/window-execution/pending-release queries when permitted, not coordinator-only history for an assigned child. Reuse operationId only for the same request; release is separate from source completion and never implicitly reacquires. A successful release is a window effect, not permission to park a partially completed ticket or proof that its dependencies are satisfied.'],
   },
   mattpocock_resource: {
     actions: [{ shape: '{action:"read", resourceId: string}', example: { action: 'read', resourceId: 'existing-resource-id' } }],

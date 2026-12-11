@@ -23,6 +23,37 @@ test('independent Runtime input progress reads work and T/S without returning re
 const enabling = policy(undefined, { display: { inputSummary: true } })
 const progressRead = (f, who = operator, sessionId = 'root', control = signal()) => f.runtime.readInputProgress(who, sessionId, control)
 
+test('the narrow Remote projection accepts only complete counts for authorized references', async t => {
+  const f = await fixture(t, { initialPolicy: enabling })
+  await f.apply('put-workflow', { value: workflow })
+  await f.apply('put-task-reference', { localTicketId: 'A', value: { source: { kind: 'unverified' }, locator: 'task:A' } })
+  const { parseInputProgress } = await import('../src/controls/remote-contract.ts')
+  const withCounts = structuredClone(await progressRead(f))
+  const counts = { unmarked: 1, 'not-started': 0, 'in-progress': 0, blocked: 0, delivered: 0 }
+  withCounts.records.workflows[0].progressCounts = counts
+  assert.deepEqual(parseInputProgress(withCounts).records.workflows[0].progressCounts, counts)
+  withCounts.records.workflows[0].progressCounts = { ...counts, blocked: 1 }
+  assert.throws(() => parseInputProgress(withCounts), /inconsistent task reference progress counts/)
+  delete withCounts.records.workflows[0].progressCounts
+  assert.equal(parseInputProgress(withCounts).records.workflows[0].progressCounts, undefined, 'older hosts may omit the field')
+})
+
+test('lightweight progress groups only authorized marked and unmarked references', async t => {
+  const f = await fixture(t, { initialPolicy: enabling })
+  await f.apply('put-workflow', { value: workflow })
+  for (const localTicketId of ['A', 'B', 'C']) await f.apply('put-task-reference', { localTicketId, value: { source: { kind: 'unverified' }, locator: `task:${localTicketId}` } })
+  await f.apply('set-task-progress', { localTicketId: 'A', value: { status: 'in-progress' } })
+  await f.apply('set-task-progress', { localTicketId: 'B', value: { status: 'blocked', blocker: { reason: 'withheld test flag', owner: 'deploy operator', resumeWhen: 'new fixture approved' } } })
+  await f.assign('old-child', 'flow', ['A', 'C'])
+  const scoped = await progressRead(f, caller('old-child'), 'old-child')
+  assert.equal(scoped.records.workflows[0].referenceCount, 2)
+  assert.deepEqual(scoped.records.workflows[0].progressCounts, { unmarked: 1, 'not-started': 0, 'in-progress': 1, blocked: 0, delivered: 0 })
+  const global = await progressRead(f)
+  assert.deepEqual(global.records.workflows[0].progressCounts, { unmarked: 1, 'not-started': 0, 'in-progress': 1, blocked: 1, delivered: 0 })
+  assert.doesNotMatch(JSON.stringify(global), /withheld test flag|task:[ABC]/, 'input projection returns counts, not marker or source bodies')
+  assert.equal(global.records.summary.totalTickets, 0)
+})
+
 test('progress scopes counts to the actual caller, retains the reference grouping, and refuses display OFF', async t => {
   const f = await fixture(t, { initialPolicy: enabling })
   await f.apply('put-workflow', { value: workflow })

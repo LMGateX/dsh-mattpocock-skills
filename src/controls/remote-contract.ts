@@ -173,9 +173,11 @@ export interface InputProgressAxis {
   readonly unreported: number
   readonly statuses: readonly { readonly statusKey: string; readonly label: string; readonly count: number }[]
 }
+const taskProgressKeys = ['unmarked', 'not-started', 'in-progress', 'blocked', 'delivered'] as const
+export type InputTaskProgressCounts = Readonly<Record<(typeof taskProgressKeys)[number], number>>
 export interface InputProgressRecords {
   readonly summary: Pick<InstrumentSnapshot['summary'], 'countingScope' | 'totalTickets' | 'totalTaskReferences' | 'pendingUserDecisionCount' | 'awaitingImplementationCount'>
-  readonly workflows: readonly { readonly workflowId: string; readonly lastActivity: number; readonly ticketCount: number; readonly referenceCount: number; readonly axes: readonly InputProgressAxis[] }[]
+  readonly workflows: readonly { readonly workflowId: string; readonly lastActivity: number; readonly ticketCount: number; readonly referenceCount: number; readonly axes: readonly InputProgressAxis[]; readonly progressCounts?: InputTaskProgressCounts }[]
   readonly needsRecordCheck: boolean
 }
 export interface InputProgress extends Pick<SessionSummary, 'sessionId' | 'caller' | 'instance' | 'policy'> {
@@ -224,7 +226,7 @@ export function parseInputProgress(value: unknown): InputProgress {
     const countingScope = scope.kind === 'coordinator' ? 'instance' : 'assignment'
     if (summary.countingScope !== countingScope) invalid('progress counts do not belong to the authorized scope')
     const workflows = summaryArray(r.workflows, 'progress workflows', INPUT_PROGRESS_RESPONSE_LIMIT).map(value => {
-      const w = record(value, 'progress workflow', ['workflowId', 'lastActivity', 'ticketCount', 'referenceCount', 'axes'])
+      const w = record(value, 'progress workflow', ['workflowId', 'lastActivity', 'ticketCount', 'referenceCount', 'axes', 'progressCounts'])
       const workflowId = id(w.workflowId, 'progress workflow')
       if (scope.kind === 'assigned' && workflowId !== scope.workflowId) invalid('progress workflow exceeds the authorized scope')
       const axes = summaryArray(w.axes, 'progress axes', 64).map((value): InputProgressAxis => {
@@ -236,7 +238,14 @@ export function parseInputProgress(value: unknown): InputProgress {
         })
         return { axisKey: id(a.axisKey, 'progress axis'), label: progressLabel(a.label), counting: a.counting, unreported: num(a.unreported), statuses }
       })
-      return { workflowId, lastActivity: num(w.lastActivity), ticketCount: num(w.ticketCount), referenceCount: num(w.referenceCount), axes }
+      const referenceCount = num(w.referenceCount)
+      let progressCounts: InputTaskProgressCounts | undefined
+      if (w.progressCounts !== undefined) {
+        const c = record(w.progressCounts, 'task reference progress counts', taskProgressKeys)
+        progressCounts = { unmarked: num(c.unmarked), 'not-started': num(c['not-started']), 'in-progress': num(c['in-progress']), blocked: num(c.blocked), delivered: num(c.delivered) }
+        if (taskProgressKeys.reduce((sum, key) => sum + progressCounts![key], 0) !== referenceCount) invalid('inconsistent task reference progress counts')
+      }
+      return { workflowId, lastActivity: num(w.lastActivity), ticketCount: num(w.ticketCount), referenceCount, axes, ...(progressCounts === undefined ? {} : { progressCounts }) }
     })
     records = { summary: { countingScope, totalTickets: num(summary.totalTickets), totalTaskReferences: num(summary.totalTaskReferences),
       pendingUserDecisionCount: num(summary.pendingUserDecisionCount), awaitingImplementationCount: num(summary.awaitingImplementationCount) },

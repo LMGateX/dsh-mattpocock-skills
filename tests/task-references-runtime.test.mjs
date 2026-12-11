@@ -114,6 +114,35 @@ function dto(result) {
   assert.ok(Buffer.byteLength(JSON.stringify(result.value)) <= (result.value.kind === 'receipt' ? 8192 : 65536))
   return result.value
 }
+test('mounted progress command marks an existing reference without rewriting the source or T', async t => {
+  const f = await mountedFixture(t)
+  await f.saveEnabledFixturePolicy(policy())
+  const apply = (command, expectedRevision, agent) => f.execute('mattpocock_record', { request: { action: 'apply', command: {
+    workflowId: 'flow', operationId: 'progress-' + expectedRevision + '-' + command.action, expectedRevision, ...command,
+  } } }, agent)
+  dto(await apply({ action: 'put-workflow', value: { title: 'References', axes: [] } }, 0))
+  dto(await apply({ action: 'put-task-reference', localTicketId: 'R', value: reference() }, 1))
+  dto(await f.execute('mattpocock_window', { request: { action: 'reserve', operationId: 'hold-R', workflowId: 'flow', localTicketId: 'R' } }))
+  dto(await f.execute('mattpocock_assign', { request: { sessionId: 'child', workflowId: 'flow', ticketIds: ['R'] } }))
+  const mark = { action: 'set-task-progress', localTicketId: 'R', value: { status: 'blocked',
+    blocker: { reason: 'Contract unavailable', owner: 'Upstream maintainer', resumeWhen: 'Receive the signed contract' } } }
+  const rejected = await apply({ ...mark, value: { status: 'blocked' } }, 2, f.child)
+  assert.equal(rejected.isError, true)
+  assert.match(rejected.content[0].text, /blocker/i)
+  const receipt = dto(await apply(mark, 2, f.child))
+  assert.equal(receipt.kind, 'receipt')
+  assert.equal(receipt.read.query.kind, 'task-reference')
+  assert.equal(receipt.read.query.recordId, '["flow","R"]')
+  const row = dto(await f.execute('mattpocock_record', { request: { action: 'read', query: receipt.read.query } })).rows[0]
+  const exact = dto(await f.execute('mattpocock_record', { request: { action: 'detail', locator: row.detail.locator } }))
+  const saved = JSON.parse(exact.data).value
+  assert.equal(saved.locator, reference().locator)
+  assert.equal(saved.progress.status, 'blocked')
+  assert.deepEqual(saved.progress.blocker, mark.value.blocker)
+  assert.equal(saved.progress.author.sessionId, 'child')
+  assert.equal(dto(await f.execute('mattpocock_record', { request: { action: 'read' } })).windows.T.used, 1)
+})
+
 test('mounted reference receipts query the reference kind and locators/cursors fence a narrowed effective grant', async t => {
   const f = await mountedFixture(t)
   await f.saveEnabledFixturePolicy(policy())

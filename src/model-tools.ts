@@ -324,7 +324,7 @@ export function createModelTools(runtime: RuntimeFacade) {
     for(const key of ['revision','businessRevision','viewerRevision'])if(snapshot[key]!==undefined)facts[key]=snapshot[key]
     Object.assign(facts,recommendationFacts(data,command))
     if(data.scope!==undefined)facts.sourceScope=data.scope
-    if(name==='mattpocock_record')facts.read={tool:'mattpocock_record',action:'read',query:{kind:command.action==='put-workflow'?'workflow':command.action==='put-ticket'?'ticket':command.action==='put-task-reference'?'task-reference':'decision',workflowId:command.workflowId,recordId:command.action==='put-workflow'?command.workflowId:JSON.stringify([command.workflowId,command.localTicketId??command.decisionId])}}
+    if(name==='mattpocock_record')facts.read={tool:'mattpocock_record',action:'read',query:{kind:command.action==='put-workflow'?'workflow':command.action==='put-ticket'?'ticket':command.action==='put-task-reference'||command.action==='set-task-progress'?'task-reference':'decision',workflowId:command.workflowId,recordId:command.action==='put-workflow'?command.workflowId:JSON.stringify([command.workflowId,command.localTicketId??command.decisionId])}}
     if(name==='mattpocock_window')facts.read={tool:'mattpocock_record',action:'read',query:{kind:'window-ticket',workflowId:raw.workflowId,recordId:JSON.stringify([raw.workflowId,raw.localTicketId])}}
     if(name==='mattpocock_history')facts.read={tool:'mattpocock_history',action:'query',query:{limit:20}}
     if(name==='mattpocock_delegate')facts.read={tool:'mattpocock_worktree',action:'read',query:{kind:'binding',limit:20}}
