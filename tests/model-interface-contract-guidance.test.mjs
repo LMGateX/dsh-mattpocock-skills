@@ -15,13 +15,13 @@ test('record publishes typed action values and result replacement semantics with
   assert.ok(description.includes('included?: string | string[]'))
   assert.ok(description.includes('excluded?: string | string[]'))
   assert.ok(description.includes('selectedOptionKey?: string'))
-  assert.match(description, /omitting result preserves the existing result; a supplied result replaces it as a whole; null clears it/u)
+  assert.match(description, /Omitting result preserves it; a supplied result replaces it as a whole; null clears it/u)
   assert.ok(description.includes('terminal?: boolean'))
-  assert.match(description, /source is an authored report, not an authenticated user event/u)
+  assert.match(description, /Result source is authored, not an authenticated user event/u)
   assert.match(description, /selectedOptionKey does not adopt a recommendation/u)
-  assert.match(description, /Ordinary put-\* updates use references as this operation's declarations, not an automatic union/u)
-  assert.match(description, /adopt-decision-recommendation retains the original references and adds the supplied declarations/u)
-  assert.match(description, /included and excluded belong inside result/u)
+  assert.match(description, /put-\* declares this operation’s references without merging history/u)
+  assert.match(description, /adopt-decision-recommendation retains originals and adds new declarations/u)
+  assert.match(description, /included\/excluded belong inside result only/u)
 })
 
 test('all mounted tools expose only their own action contract and share truthful output guidance', async t => {
