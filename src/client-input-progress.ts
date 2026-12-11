@@ -1,6 +1,7 @@
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactElement } from 'react'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import { workflowReferenceSummaryLine } from './client-task-progress.js'
 import { parseInputProgress } from './controls/remote-contract.js'
 import type { InputProgress } from './controls/remote-contract.js'
 
@@ -126,7 +127,7 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
           const counts = axis.statuses.filter(item => item.count !== 0).map(item => item.label + ' ' + item.count)
           return h('div', { key: row.workflowId + ':' + axis.axisKey }, row.workflowId + ' / ' + axis.label + (axis.counting === 'exclusive' ? '（互斥统计）' : '（可重叠统计）') + ' · ' + (counts.join(' · ') || '当前无非零状态计数'))
         })
-        if (row.referenceCount > 0) return [h('div', { key: row.workflowId + ':references' }, row.workflowId + ' · 任务引用 ' + row.referenceCount + ' · 旧票 ' + row.ticketCount + '（业务报告）'), ...lines]
+        if (row.referenceCount > 0) return [workflowReferenceSummaryLine(row.workflowId, row.referenceCount, String(row.ticketCount), row.progressCounts), ...lines]
         if (row.ticketCount === 0) return [h('div', { key: row.workflowId + ':no-tickets' }, row.workflowId + ' / ' + row.axes.map(axis => axis.label).join(' / ') + ' · 暂无票')]
         return lines
       }),

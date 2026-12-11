@@ -14,8 +14,7 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { NativeSubagentTree, createSubagentNavigationSource } from './client-subagents.js'
 import { CompactInputProgress, useInputProgress } from './client-input-progress.js'
-import { countTaskMarkers, readTaskMarker, taskMarkerCountsLine, taskMarkerLabel } from './client-task-progress.js'
-import type { TaskMarkerCounts } from './client-task-progress.js'
+import { countTaskMarkers, readTaskMarker, taskMarkerLabel, workflowReferenceSummaryLine } from './client-task-progress.js'
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
 import type { RecommendationRemote } from './controls/recommendation-contract.js'
 import { BrowserNotificationPreferencesPanel, DecisionNotifications, notificationScope } from './client-notifications.js'
@@ -34,7 +33,7 @@ import type { WorktreeBindingCurrent } from './controls/worktree-bindings.js'
 import type { WorktreeObservationView } from './controls/worktree-observations.js'
 import type { NativeExecutionView } from './controls/native-executions.js'
 import { REMOTE_CONTRIBUTION, parseHostJson, parsePolicyGrants, SUMMARY_BATCH_LIMIT, SUMMARY_RESPONSE_LIMIT, parseSessionSummaryBatch, parseSessionSummaryRequest, parseObservedSessionEnvelope } from './controls/remote-contract.js'
-import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, InputProgress, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch, ObservedSessionRequest } from './controls/remote-contract.js'
+import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, InputProgress, InputTaskProgressCounts, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch, ObservedSessionRequest } from './controls/remote-contract.js'
 
 export const PACKAGE_NAME = '@lmgatex/dsh-mattpocock-skills'
 export const TAB_KIND = 'mattpocock-collaboration'
@@ -997,7 +996,7 @@ interface InputSummaryWorkflow {
   readonly lastActivity: number
   readonly ticketCount: number | null
   readonly referenceCount: number | null
-  readonly markerCounts: TaskMarkerCounts | null | undefined
+  readonly markerCounts: InputTaskProgressCounts | null | undefined
   readonly order: number
 }
 /** Order the compact summary by real activity, not by the order workflows first appeared.
@@ -1021,7 +1020,7 @@ function inputSummaryWorkflows(records: InstrumentSnapshot): readonly InputSumma
   }
   const references = taskReferenceRows(records)
   const markerSupport = taskReferenceMarkersSupported(records)
-  const markerInventoryKnown = references !== null && references.length === records.summary.totalTaskReferences
+  const markerInventoryKnown = markerSupport && references !== null && references.length === records.summary.totalTaskReferences
     && (records.scope?.kind === 'coordinator' && records.summary.countingScope === 'instance'
       || records.scope?.kind === 'assigned' && records.summary.countingScope === 'assignment')
     && new Set(references.map(row => JSON.stringify([row.workflowId, row.localTicketId]))).size === references.length
@@ -1753,9 +1752,8 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         props.readingControl?.returnToCompact ? h('button', { type: 'button', style: inputTextButtonStyle, onClick: props.readingControl.returnToCompact }, '返回轻量摘要') : null)),
     h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%', minHeight: 0 } },
       ...visible.flatMap(workflow => workflow.referenceCount !== null && workflow.referenceCount > 0
-        ? [h('div', { key: workflow.workflowId + ':references' }, workflow.workflowId + ' · 任务引用 ' + workflow.referenceCount,
-          workflow.markerCounts === undefined ? null : h('span', null, ' · 任务标记：', taskMarkerCountsLine(workflow.workflowId, workflow.markerCounts)),
-          ' · 旧票 ' + countText(workflow.ticketCount) + '（业务报告）'), ...workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))]
+        ? [workflowReferenceSummaryLine(workflow.workflowId, workflow.referenceCount, countText(workflow.ticketCount), workflow.markerCounts),
+          ...workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))]
         : workflow.ticketCount === 0
         ? [h('div', { key: workflow.workflowId + ':no-tickets' }, workflow.workflowId + ' / ' + workflow.axes.map(axis => axis.label).join(' / ') + ' · 暂无票')]
         : workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))),

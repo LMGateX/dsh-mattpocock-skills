@@ -1,10 +1,10 @@
 import { createElement as h } from 'react'
 import type { ReactElement } from 'react'
 import type { InstrumentAuthor } from './controls/instrument-state.js'
+import type { InputTaskProgressCounts } from './controls/remote-contract.js'
 
 const markerLabels = { 'not-started': '未开始', 'in-progress': '进行中', blocked: '阻塞', delivered: '已交付', unmarked: '未标记' } as const
 type MarkerStatus = Exclude<keyof typeof markerLabels, 'unmarked'>
-export type TaskMarkerCounts = Readonly<Record<keyof typeof markerLabels, number>>
 export function taskMarkerLabel(status: keyof typeof markerLabels): string { return markerLabels[status] }
 interface TaskProgress {
   readonly status: MarkerStatus
@@ -41,7 +41,7 @@ export function readTaskMarker(value: unknown): TaskProgress | 'unmarked' | null
   return { ...provenance, blocker: { reason, owner, resumeWhen } }
 }
 
-export function countTaskMarkers(rows: readonly { readonly value: unknown }[]): TaskMarkerCounts | null {
+export function countTaskMarkers(rows: readonly { readonly value: unknown }[]): InputTaskProgressCounts | null {
   const counts = { 'not-started': 0, 'in-progress': 0, blocked: 0, delivered: 0, unmarked: 0 }
   for (const { value } of rows) {
     const marker = readTaskMarker(value)
@@ -51,8 +51,10 @@ export function countTaskMarkers(rows: readonly { readonly value: unknown }[]): 
   return counts
 }
 
-export function taskMarkerCountsLine(workflowId: string, counts: TaskMarkerCounts | null): ReactElement {
+export function workflowReferenceSummaryLine(workflowId: string, referenceCount: number, legacyCount: string, counts: InputTaskProgressCounts | null | undefined): ReactElement {
   const statuses = Object.keys(markerLabels) as (keyof typeof markerLabels)[]
-  return h('span', { 'aria-label': workflowId + ' 任务标记' }, counts === null ? '标记未知' :
-    statuses.filter(status => counts[status] > 0).map(status => markerLabels[status] + ' ' + counts[status]).join(' · '))
+  return h('div', { key: workflowId + ':references' }, workflowId + ' · 任务引用 ' + referenceCount,
+    counts === undefined ? null : h('span', null, ' · 任务标记：', h('span', { role: 'group', 'aria-label': workflowId + ' 任务标记' },
+      counts === null ? '标记未知' : statuses.filter(status => counts[status] > 0).map(status => markerLabels[status] + ' ' + counts[status]).join(' · '))),
+    ' · 旧票 ' + legacyCount + '（业务报告）')
 }
