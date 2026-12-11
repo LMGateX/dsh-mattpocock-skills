@@ -35,7 +35,7 @@ test('mounted structured writes retain scoped results through bounded current an
     assert.equal(receipt.businessRevision, revision)
     const current = await execute('mattpocock_record', { action: 'read' })
     assert.equal(current.records.capabilities.structuredDecisionResults, true)
-    assert.deepEqual(current.records.capabilities.storageVersions, [1, 2, 3, 4, 5])
+    assert.deepEqual(current.records.capabilities.storageVersions, [1, 2, 3, 4, 5, 6])
     const page = await execute('mattpocock_record', { action: 'read', query: {
       kind: 'decision', target: { workflowId: 'flow', decisionId: 'D' },
     } })

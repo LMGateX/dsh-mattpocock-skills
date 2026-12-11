@@ -256,7 +256,7 @@ test('authored task references join held T and pending questions without creatin
   const feed = new InstrumentConsumption({ readSnapshot: async () => current })
   const result = await feed.readForConsumption(who)
   const facts = JSON.parse(result.text.split(factsMarker)[1])
-  assert.deepEqual(facts.records.capabilities, { taskReferences: true, storageVersions: [1, 2, 3, 4, 5], structuredDecisionResults: true, decisionRecommendationAdoption: false })
+  assert.deepEqual(facts.records.capabilities, { taskReferences: true, taskReferenceProgress: true, storageVersions: [1, 2, 3, 4, 5, 6], structuredDecisionResults: true, decisionRecommendationAdoption: false })
   assert.equal(facts.records.summary.totalTaskReferences, 1)
   assert.equal(facts.records.summary.totalTickets, 0)
   assert.deepEqual(facts.records.tickets, [])

@@ -1,5 +1,9 @@
 # 协作仪器：设置、派发、当前状态与历史清理
 
+## 0.24.0-alpha.14：任务状态与逐票补派
+
+有 `capabilities.taskReferenceProgress=true` 且票进度启用时，agent 可用 `mattpocock_record` 的 `apply / set-task-progress` 标记已登记引用，仅在开工、整票受阻、解阻或验收交付等关键变化时写入。摘要按可见任务引用分组统计，旧引用没有标记就显示「未标记」。不用再建旧票，也不会从 S、测试或子代理结束猜业务状态。Root 的结算提示优先服务在办票的收口；整票停工与显式释放仍遵照项目约定。参见[工具与调度契约](<docs/TICKET_CLOSEOUT.md>)。
+
 > **模型工具输出（0.10.0 起）：** [插件模型工具输出减负](<docs/BOUNDED_TOOL_OUTPUTS.md>) 已实施：默认 schema-2 有界当前视图/小回执、按授权版本分段取正文，覆盖插件各工具的同类大返回。它不要求 DSH 补丁、改宿主配置或清理旧 spill；历史 snapshot 返回不作为当前调用格式。
 
 ## 0.24.0-alpha.11：工具调用排错与续读

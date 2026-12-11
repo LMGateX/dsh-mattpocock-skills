@@ -1,5 +1,10 @@
 # Migrating an existing repository across Skills v1.3
 
+## Plugin 0.24.0-alpha.14 — task progress
+
+- Installation does not migrate, backfill or reclassify records, turn on collaboration, or wake agents. Existing references without progress remain unmarked. Refresh an already-open Web page to load the current companion client.
+- **Downgrade is not necessarily package-only after a progress write.** The first successful `set-task-progress` for an instrument instance writes records schema V6. Earlier packages can reject the instrument document after that write; do not strip fields or overwrite current production data to downgrade. Use a compatible build or a separately authorized verified restore. See the [contract](<docs/TICKET_CLOSEOUT.md>).
+
 ## Plugin 0.24.0-alpha.13 — input summary reading
 
 - No plugin-owned data migration is required. Install only on DSH `0.2.3-alpha.4`. The bundle does not enable collaboration, trigger model work, or restart the Web service. Any browser reading position is temporary and cannot be restored by an installation or rollback.
