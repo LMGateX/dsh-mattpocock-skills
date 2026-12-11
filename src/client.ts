@@ -1252,7 +1252,7 @@ function TaskReferenceMarker(props: { readonly value: unknown }): ReactElement {
     marker === null || marker === 'unmarked' ? null : h('p', { style: decisionBodyStyle },
       '标记作者：' + marker.author.kind + ' / ' + marker.author.principalId + ' · ', decisionTime('标记时间', marker.recordedAt, '标记时间未知')),
     marker !== null && marker !== 'unmarked' && marker.status === 'blocked'
-      ? marker.blocker === undefined ? diagnostic('未返回具名阻塞说明。') : h('div', null,
+      ? h('div', null,
         h('p', { style: decisionBodyStyle }, '阻塞原因：' + marker.blocker.reason),
         h('p', { style: decisionBodyStyle }, '阻塞负责人：' + marker.blocker.owner),
         h('p', { style: decisionBodyStyle }, '恢复条件：' + marker.blocker.resumeWhen)) : null)

@@ -9,9 +9,10 @@ const native = { skip: !hostRoot ? 'No native SDK root; no substitute ran' : fal
 const author = { kind: 'agent', principalId: 'marker-author', sessionId: 'marker-session' }
 const recordedAt = 1_800_000_000_000
 function row(workflowId, localTicketId, revision, status) {
+  const blocker = status === 'blocked' ? { reason: 'Waiting for input', owner: 'Fixture operator', resumeWhen: 'Input becomes available' } : undefined
   return { workflowId, localTicketId, revision, value: {
     label: 'Reference ' + localTicketId, source: { kind: 'unverified' }, locator: 'fixture/' + localTicketId,
-    ...(status === undefined ? {} : { progress: { status, author, recordedAt } }),
+    ...(status === undefined ? {} : { progress: { status, author, recordedAt, ...(blocker === undefined ? {} : { blocker }) } }),
   }, history: [] }
 }
 function withReferences(rows) {
@@ -98,6 +99,21 @@ test('native T reference disclosure reads the exact current marker and names the
   f.initial.view = denied; await f.refresh()
   assert.equal(f.container.querySelector('[aria-label="任务标记详情"]'), null)
   assert.doesNotMatch(f.container.textContent, /Waiting for signed fixtures|marker-author|未标记 1/)
+})
+
+test('native blocked marker without required named explanation is unknown in summary and detail', native, async t => {
+  const incomplete = row('Primary', 'waiting', 5, 'blocked')
+  delete incomplete.value.progress.blocker
+  const view = withReferences([incomplete])
+  const T = { capacity: null, used: 1, available: null, gap: null, overage: null, overcommitted: false }
+  view.windows = { instance: view.instance, scope: { kind: 'coordinator' }, T, S: { ...T, used: 0, countKnown: true },
+    tickets: [{ workflowId: 'Primary', localTicketId: 'waiting', held: true, generation: 1 }], executions: [] }
+  const f = await mount(t, { view, components: [0] })
+  assert.equal(workflowMarkers(f, 'Primary')?.textContent, '标记未知')
+  await React.act(async () => f.container.querySelector('[aria-label="查看 T 票窗口"]').click())
+  const reference = f.container.querySelector('[aria-label="T 票窗口详情"] article details')
+  await React.act(async () => reference.querySelector('summary').click())
+  assert.equal(reference.querySelector('[aria-label="任务标记详情"]')?.textContent, '任务标记未知')
 })
 
 function narrowProgress(view) {

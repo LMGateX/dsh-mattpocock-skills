@@ -6,12 +6,13 @@ import type { InputTaskProgressCounts } from './controls/remote-contract.js'
 const markerLabels = { 'not-started': '未开始', 'in-progress': '进行中', blocked: '阻塞', delivered: '已交付', unmarked: '未标记' } as const
 type MarkerStatus = Exclude<keyof typeof markerLabels, 'unmarked'>
 export function taskMarkerLabel(status: keyof typeof markerLabels): string { return markerLabels[status] }
-interface TaskProgress {
-  readonly status: MarkerStatus
-  readonly blocker?: { readonly reason: string; readonly owner: string; readonly resumeWhen: string }
+interface MarkerProvenance {
   readonly author: InstrumentAuthor
   readonly recordedAt: number
 }
+type TaskProgress = MarkerProvenance & (
+  | { readonly status: Exclude<MarkerStatus, 'blocked'> }
+  | { readonly status: 'blocked'; readonly blocker: { readonly reason: string; readonly owner: string; readonly resumeWhen: string } })
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
@@ -32,13 +33,13 @@ export function readTaskMarker(value: unknown): TaskProgress | 'unmarked' | null
   if (typeof recordedAt !== 'number' || !Number.isSafeInteger(recordedAt) || recordedAt < 0 || !Number.isFinite(new Date(recordedAt).getTime())) return null
   const { kind, principalId, sessionId } = author
   if (!text(principalId) || !(kind === 'agent' && text(sessionId) || kind === 'user' && sessionId === null)) return null
-  const provenance = { status, recordedAt, author: { kind, principalId, sessionId } } satisfies TaskProgress
-  if (!Object.hasOwn(marker, 'blocker')) return provenance
+  const provenance = { recordedAt, author: { kind, principalId, sessionId } } satisfies MarkerProvenance
+  if (status !== 'blocked') return Object.hasOwn(marker, 'blocker') ? null : { ...provenance, status }
   const blocker = object(marker.blocker)
-  if (status !== 'blocked' || blocker === null) return null
+  if (blocker === null) return null
   const { reason, owner, resumeWhen } = blocker
   if (!text(reason) || !text(owner) || !text(resumeWhen) || reason.length > 256 || owner.length > 256 || resumeWhen.length > 256) return null
-  return { ...provenance, blocker: { reason, owner, resumeWhen } }
+  return { ...provenance, status, blocker: { reason, owner, resumeWhen } }
 }
 
 export function countTaskMarkers(rows: readonly { readonly value: unknown }[]): InputTaskProgressCounts | null {
