@@ -5,6 +5,7 @@ import type { InstrumentAuthor } from './controls/instrument-state.js'
 const markerLabels = { 'not-started': '未开始', 'in-progress': '进行中', blocked: '阻塞', delivered: '已交付', unmarked: '未标记' } as const
 type MarkerStatus = Exclude<keyof typeof markerLabels, 'unmarked'>
 export type TaskMarkerCounts = Readonly<Record<keyof typeof markerLabels, number>>
+export function taskMarkerLabel(status: keyof typeof markerLabels): string { return markerLabels[status] }
 interface TaskProgress {
   readonly status: MarkerStatus
   readonly blocker?: { readonly reason: string; readonly owner: string; readonly resumeWhen: string }

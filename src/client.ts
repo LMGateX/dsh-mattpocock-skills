@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { NativeSubagentTree, createSubagentNavigationSource } from './client-subagents.js'
 import { CompactInputProgress, useInputProgress } from './client-input-progress.js'
-import { countTaskMarkers, taskMarkerCountsLine } from './client-task-progress.js'
+import { countTaskMarkers, readTaskMarker, taskMarkerCountsLine, taskMarkerLabel } from './client-task-progress.js'
 import type { TaskMarkerCounts } from './client-task-progress.js'
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
 import type { RecommendationRemote } from './controls/recommendation-contract.js'
@@ -1237,7 +1237,19 @@ function taskReferenceMarkersSupported(records: InstrumentSnapshot | null): bool
 function taskReferenceCount(records: InstrumentSnapshot | null): string {
   return records?.capabilities?.taskReferences === true ? countText(records.summary.totalTaskReferences) : '未知'
 }
-function TaskReferenceItem(props: { readonly row: InstrumentSnapshot['taskReferences'][number] | InstrumentCurrentTaskReference }): ReactElement {
+function TaskReferenceMarker(props: { readonly value: unknown }): ReactElement {
+  const marker = readTaskMarker(props.value)
+  return h('div', { role: 'group', 'aria-label': '任务标记详情' },
+    h('p', { style: decisionBodyStyle }, marker === null ? '任务标记未知' : '任务标记：' + taskMarkerLabel(marker === 'unmarked' ? marker : marker.status) + '（本地报告，不代表源状态）'),
+    marker === null || marker === 'unmarked' ? null : h('p', { style: decisionBodyStyle },
+      '标记作者：' + marker.author.kind + ' / ' + marker.author.principalId + ' · ', decisionTime('标记时间', marker.recordedAt, '标记时间未知')),
+    marker !== null && marker !== 'unmarked' && marker.status === 'blocked'
+      ? marker.blocker === undefined ? diagnostic('未返回具名阻塞说明。') : h('div', null,
+        h('p', { style: decisionBodyStyle }, '阻塞原因：' + marker.blocker.reason),
+        h('p', { style: decisionBodyStyle }, '阻塞负责人：' + marker.blocker.owner),
+        h('p', { style: decisionBodyStyle }, '恢复条件：' + marker.blocker.resumeWhen)) : null)
+}
+function TaskReferenceItem(props: { readonly row: InstrumentSnapshot['taskReferences'][number] | InstrumentCurrentTaskReference; readonly showMarker: boolean }): ReactElement {
   const row = props.row, value = row.value
   const source = value.source
   const provenance = 'provenance' in row ? row.provenance : row.history?.find(change => change.revision === row.revision)
@@ -1245,6 +1257,7 @@ function TaskReferenceItem(props: { readonly row: InstrumentSnapshot['taskRefere
     h('summary', { style: { cursor: 'pointer', whiteSpace: 'normal', lineHeight: 1.6 } }, value.label ?? row.workflowId + '/' + row.localTicketId),
     h('div', { style: { paddingInlineStart: '12px', minWidth: 0 } },
       h('p', { style: decisionBodyStyle }, '本地引用：' + row.workflowId + '/' + row.localTicketId + ' · 修订 ' + row.revision),
+      props.showMarker ? h(TaskReferenceMarker, { value }) : null,
       h('p', { style: decisionBodyStyle }, '来源：作者报告（authored），未核验；未观察源状态。'),
       h('p', { style: decisionBodyStyle }, source.kind === 'external' ? '外部任务：' + source.instance + ' / ' + source.project + ' / ' + source.taskId
         : source.kind === 'repository' ? '仓内任务：' + source.repositoryAnchor + ' / ' + source.relativePath + (source.anchor ? ' # ' + source.anchor : '') : '未核验来源（unverified）'),
@@ -1255,11 +1268,12 @@ function TaskReferenceItem(props: { readonly row: InstrumentSnapshot['taskRefere
 }
 function TaskReferences(props: { readonly view: ClientSessionSnapshot }): ReactElement {
   const records = inputRecords(props.view), rows = taskReferenceRows(records)
+  const showMarker = taskReferenceMarkersSupported(records)
   return h('section', { 'aria-label': '任务引用', style: { minWidth: 0, overflowWrap: 'anywhere' } },
     h('h4', null, '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + (records === null ? '未知' : countText(records.summary.totalTickets)) + '（业务报告）'),
     rows === null ? diagnostic('任务引用读取能力未知或不支持（旧端可能缺少能力标记）；不是 0，不创建替代业务票。')
       : h('div', null, diagnostic(countingScopeText(records!.summary.countingScope) + '；仅本地引用，不是外部任务总数或完成率。'),
-        rows.length === 0 ? diagnostic('本次授权投影没有任务引用。') : rows.map(row => h(TaskReferenceItem, { key: JSON.stringify([row.workflowId, row.localTicketId]), row }))))
+        rows.length === 0 ? diagnostic('本次授权投影没有任务引用。') : rows.map(row => h(TaskReferenceItem, { key: JSON.stringify([row.workflowId, row.localTicketId]), row, showMarker }))))
 }
 function ticketIdentity(records: InstrumentSnapshot | null, workflowId: string, ticketId: string): string {
   const reference = taskReferenceRows(records)?.find(row => row.workflowId === workflowId && row.localTicketId === ticketId)
@@ -1275,6 +1289,7 @@ function ticketStatusText(records: InstrumentSnapshot, ticket: InstrumentSnapsho
 }
 function inputTicketDetails(view: ClientSessionSnapshot): ReactElement {
   const windows = inputWindows(view), records = inputRecords(view)
+  const showMarker = taskReferenceMarkersSupported(records)
   if (windows === null) return diagnostic('票窗口未知：' + (inputReadFailure(view, 'windows') ?? '未返回窗口；不是空清单或 0'))
   const held = Array.isArray(windows.tickets) ? windows.tickets.filter(row => row.held === true) : null
   return h('div', { style: { minWidth: 0, overflowWrap: 'anywhere' } },
@@ -1292,7 +1307,7 @@ function inputTicketDetails(view: ClientSessionSnapshot): ReactElement {
             (reference?.value.source.kind === 'external' ? reference.value.source.taskId : '本地 handle：' + row.localTicketId)
               + (reference?.value.label ? ' · ' + reference.value.label : ticket === undefined ? '' : ' · ' + ticket.value.title))),
           h('p', { style: { color: decisionSecondary, fontSize: '12px' } }, '工作流：' + workflowIdentity(records, row.workflowId) + ' · held=true 占位 · ' + ticketIdentity(records, row.workflowId, row.localTicketId)),
-          reference === undefined ? h('p', null, ticket === undefined || records === null ? '票标题/状态未在当前授权账本返回。' : ticketStatusText(records, ticket)) : h(TaskReferenceItem, { row: reference }), technicalDetails(row))
+          reference === undefined ? h('p', null, ticket === undefined || records === null ? '票标题/状态未在当前授权账本返回。' : ticketStatusText(records, ticket)) : h(TaskReferenceItem, { row: reference, showMarker }), technicalDetails(row))
       })),
     records === null ? null : h('details', null, h('summary', null, '全部状态定义与计数（含零值）'),
       records.summary.statusCounts.map(axis => h('div', { key: axis.workflowId + ':' + axis.axisKey },
