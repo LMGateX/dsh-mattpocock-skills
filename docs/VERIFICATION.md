@@ -2,6 +2,13 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.14：轻量任务状态与逐票收口（2026-12-11，UTC+08:00）
+
+- [冻结契约](TICKET_CLOSEOUT.md)和[验收门禁](IMPLEMENTATION_PLAN.md#ticket-closeout-gates)经独立 Standards、Spec 与界面复核。真实挂载工具、Store、Session 和隔离 DOM 验证：第一次写标记才产生 V6，具名阻塞不可缺字段，标记作者与引用来源作者分离；结算同一步在运行总数不变时仍能识别换票，核对多票已受理与原执行/新授权冲突，无法观测的原生收件箱待运行保持未知。原生通知保序，不新增 wake、自动派工或释放。
+- 冻结源码 `79b9eab18fbc55e01c8f705726e1ccc755c41834`；精确 DSH `0.2.3-alpha.4`、Node `24.22.3`、pnpm `11.8.0`。严格 Host/Client 类型、生成字节和锁定 vendor 通过；全量源码 **1,832/1,832**，冻结归档回归 **277/277**，已装字节定向回归 **44/44**，均无失败或跳过。
+- `main` 与新 annotated tag 非强制原子推送。[GitHub 预发行](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14)未替换 stable latest `v0.23.0`。唯一归档 **694,816 B / 183 个常规文件**，SHA-256 `ff4e87db20c88afc399016d24cf03b7f78253f64b195734f759fb64c8fec9d71`。五个下载资产和原件及 GitHub 的大小、摘要一致；下载归档再过严格验证和 Stable/Beta Headless，逐渠道各 27 个技能、checkout/tarball registry 逐字节一致。
+- 通过现有 Web Profile 的 Plugin Manager 安装下载回验归档，`application: applied`、Host 行 `active`，183 个安装文件与归档逐字节一致。原服务未重启；未迁移、回填或编辑生产业务数据、未发起生产模型验证、未验登录态浏览器。说明记录在发布后追加，不移动标签或替换制品。
+
 ## 0.24.0-alpha.12：DSH 0.2.3-alpha.4 兼容发版（2026-12-06，UTC+08:00）
 
 - [兼容范围](HOST_COMPATIBILITY.md)与[实施门禁](IMPLEMENTATION_PLAN.md#dsh-alpha4-gates)以[官方上游源码](https://github.com/deepseek-ai/deepseek-harness/tree/da0d9842537f4ce472691d53ad9467eaa5a0b0a8)和发布的精确 DSH `0.2.3-alpha.4` 为准。Node `24.22.3`、pnpm `11.8.0`；未在生产 Web 或 Node 26 验收。Host 使用原生 Session Store 类；验证真实 Session 读、发布与检查点、嵌套 PTC、原生 Skill 策略和 Client 共享 React。静默准入专门门禁 **11/11**。
