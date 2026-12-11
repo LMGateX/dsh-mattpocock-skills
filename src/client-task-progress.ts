@@ -51,9 +51,9 @@ export function countTaskMarkers(rows: readonly { readonly value: unknown }[]): 
   return counts
 }
 
-export function workflowReferenceSummaryLine(workflowId: string, referenceCount: number, legacyCount: string, counts: InputTaskProgressCounts | null | undefined): ReactElement {
+export function workflowReferenceSummaryLine(workflowId: string, referenceCount: number | null, legacyCount: string, counts: InputTaskProgressCounts | null | undefined): ReactElement {
   const statuses = Object.keys(markerLabels) as (keyof typeof markerLabels)[]
-  return h('div', { key: workflowId + ':references' }, workflowId + ' · 任务引用 ' + referenceCount,
+  return h('div', { key: workflowId + ':references' }, workflowId + ' · 任务引用 ' + (referenceCount ?? '未知'),
     counts === undefined ? null : h('span', null, ' · 任务标记：', h('span', { role: 'group', 'aria-label': workflowId + ' 任务标记' },
       counts === null ? '标记未知' : statuses.filter(status => counts[status] > 0).map(status => markerLabels[status] + ' ' + counts[status]).join(' · '))),
     ' · 旧票 ' + legacyCount + '（业务报告）')

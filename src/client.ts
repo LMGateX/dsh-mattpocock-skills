@@ -999,9 +999,19 @@ interface InputSummaryWorkflow {
   readonly markerCounts: InputTaskProgressCounts | null | undefined
   readonly order: number
 }
+function completeMarkerInventory(records: InstrumentSnapshot, references: InstrumentSnapshot['taskReferences'] | null): boolean {
+  if (references === null || references.length !== records.summary.totalTaskReferences) return false
+  const scope = records.scope
+  if (scope?.kind === 'assigned') {
+    if (records.summary.countingScope !== 'assignment' || !Array.isArray(scope.ticketIds)) return false
+    const assigned = new Set(scope.ticketIds)
+    if (!references.every(row => row.workflowId === scope.workflowId && assigned.has(row.localTicketId))) return false
+  } else if (scope?.kind !== 'coordinator' || records.summary.countingScope !== 'instance') return false
+  return new Set(references.map(row => JSON.stringify([row.workflowId, row.localTicketId]))).size === references.length
+}
 /** Order the compact summary by real activity, not by the order workflows first appeared.
  * The revision is a program fact; a newer ticket can lift an older long-lived workflow. */
-function inputSummaryWorkflows(records: InstrumentSnapshot): readonly InputSummaryWorkflow[] {
+function inputSummaryWorkflows(records: InstrumentSnapshot): { workflows: readonly InputSummaryWorkflow[]; markerCoverageIncomplete: boolean } {
   const axesByWorkflow = new Map<string, InputSummaryAxis[]>()
   for (const axis of records.summary.statusCounts) {
     const axes = axesByWorkflow.get(axis.workflowId)
@@ -1020,10 +1030,7 @@ function inputSummaryWorkflows(records: InstrumentSnapshot): readonly InputSumma
   }
   const references = taskReferenceRows(records)
   const markerSupport = taskReferenceMarkersSupported(records)
-  const markerInventoryKnown = markerSupport && references !== null && references.length === records.summary.totalTaskReferences
-    && (records.scope?.kind === 'coordinator' && records.summary.countingScope === 'instance'
-      || records.scope?.kind === 'assigned' && records.summary.countingScope === 'assignment')
-    && new Set(references.map(row => JSON.stringify([row.workflowId, row.localTicketId]))).size === references.length
+  const markerCoverageIncomplete = markerSupport && !completeMarkerInventory(records, references)
   const referencesByWorkflow = new Map<string, NonNullable<typeof references>[number][]>()
   for (const reference of references ?? []) {
     if (!axesByWorkflow.has(reference.workflowId)) axesByWorkflow.set(reference.workflowId, [])
@@ -1031,16 +1038,18 @@ function inputSummaryWorkflows(records: InstrumentSnapshot): readonly InputSumma
     if (rows === undefined) referencesByWorkflow.set(reference.workflowId, [reference])
     else rows.push(reference)
   }
-  return [...axesByWorkflow].map(([workflowId, axes], order) => {
+  const workflows = [...axesByWorkflow].map(([workflowId, axes], order) => {
     const scopedReferences = referencesByWorkflow.get(workflowId) ?? []
     const scopedTickets = ticketsByWorkflow.get(workflowId) ?? []
     const revisions = [...scopedTickets, ...scopedReferences].map(row => row.revision)
     const workflow = workflowById.get(workflowId)
     if (workflow !== undefined) revisions.push(workflow.revision)
     const lastActivity = revisions.reduce((latest, revision) => revision > latest ? revision : latest, 0)
-    const markerCounts = !markerSupport ? undefined : markerInventoryKnown ? countTaskMarkers(scopedReferences) : null
-    return { workflowId, axes, lastActivity, ticketCount: ticketInventoryKnown ? scopedTickets.length : null, referenceCount: references === null ? null : scopedReferences.length, markerCounts, order }
+    const markerCounts = !markerSupport ? undefined : markerCoverageIncomplete ? null : countTaskMarkers(scopedReferences)
+    return { workflowId, axes, lastActivity, ticketCount: ticketInventoryKnown ? scopedTickets.length : null,
+      referenceCount: references === null || markerCoverageIncomplete ? null : scopedReferences.length, markerCounts, order }
   }).sort((left, right) => right.lastActivity - left.lastActivity || left.order - right.order)
+  return { workflows, markerCoverageIncomplete }
 }
 function workflowSummaryLine(workflowId: string, axis: InputSummaryAxis): ReactElement {
   const statuses = axis.statuses.filter(status => status.count !== 0)
@@ -1712,7 +1721,8 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     recoveringOpening ? h('div', { style: { display: 'flex', gap: 12 } },
       h('button', { type: 'button', style: inputTextButtonStyle, disabled: retrying || props.inputPending === true, onClick: retryOpening }, '重试读取详情'),
       h('button', { type: 'button', style: inputTextButtonStyle, onClick: () => { if (mayActOnOpening()) clearOpening?.() } }, '取消打开详情')) : null)
-  const workflows = records === null ? [] : inputSummaryWorkflows(records)
+  const workflowProjection = records === null ? null : inputSummaryWorkflows(records)
+  const workflows = workflowProjection?.workflows ?? []
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
   const identityOfView = summaryReadingIdentity(view)
   const rightPanel = view.policy.display.rightPanel && (props.summary === undefined || currentSummaryPermits('rightPanel', identityOfView))
@@ -1751,7 +1761,8 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
         pending === 0 && needsRecordCheck(records) ? entrance('awaiting', '记录核对', true) : null,
         props.readingControl?.returnToCompact ? h('button', { type: 'button', style: inputTextButtonStyle, onClick: props.readingControl.returnToCompact }, '返回轻量摘要') : null)),
     h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%', minHeight: 0 } },
-      ...visible.flatMap(workflow => workflow.referenceCount !== null && workflow.referenceCount > 0
+      workflowProjection?.markerCoverageIncomplete ? diagnostic('任务标记未知：当前授权引用覆盖不完整。') : null,
+      ...visible.flatMap(workflow => workflow.markerCounts === null || workflow.referenceCount !== null && workflow.referenceCount > 0
         ? [workflowReferenceSummaryLine(workflow.workflowId, workflow.referenceCount, countText(workflow.ticketCount), workflow.markerCounts),
           ...workflow.axes.map(axis => workflowSummaryLine(workflow.workflowId, axis))]
         : workflow.ticketCount === 0
