@@ -43,3 +43,36 @@ test('native full input groups current reference markers separately from legacy 
   assert.match(f.container.querySelector('[aria-label="查看 S 在跑子代理"]').textContent, /S 未知/)
   assert.equal(f.initial.fullCalls.length, 1, 'only the established full seat read was used')
 })
+
+test('native T reference disclosure reads the exact current marker and names the blocker without changing source provenance', native, async t => {
+  const blocked = row('Primary', 'same-id', 7, 'blocked')
+  blocked.value.progress.blocker = { reason: 'Waiting for signed fixtures', owner: 'Release engineering', resumeWhen: 'Fixture signature is published' }
+  blocked.history.push({ revision: 7, recordedAt: 50, author: { kind: 'agent', principalId: 'locator-author', sessionId: 'locator-session' }, value: blocked.value, references: [] })
+  const secondary = row('Secondary', 'same-id', 5, 'delivered')
+  const blank = row('Primary', 'blank', 4)
+  const view = withReferences([secondary, blocked, blank])
+  const T = { capacity: null, used: 3, available: null, gap: null, overage: null, overcommitted: false }
+  view.windows = { instance: view.instance, scope: { kind: 'coordinator' }, T, S: { ...T, used: 0, countKnown: true },
+    tickets: [secondary, blocked, blank].map(({ workflowId, localTicketId }) => ({ workflowId, localTicketId, held: true, generation: 1 })), executions: [] }
+  const f = await mount(t, { view, components: [0] })
+  await React.act(async () => f.container.querySelector('[aria-label="查看 T 票窗口"]').click())
+  const held = [...f.container.querySelectorAll('[aria-label="T 票窗口详情"] article')]
+  async function openReference(handle) {
+    const details = held.find(item => item.textContent.includes('本地引用：' + handle + ' ·'))?.querySelector('details')
+    assert.ok(details, handle)
+    await React.act(async () => { details.querySelector('summary').click() })
+    return details
+  }
+  const current = await openReference('Primary/same-id')
+  const marker = current.querySelector('[aria-label="任务标记详情"]')
+  assert.match(marker?.textContent ?? '', /任务标记：阻塞.*阻塞原因：Waiting for signed fixtures.*阻塞负责人：Release engineering.*恢复条件：Fixture signature is published/)
+  assert.match(marker.textContent, /标记作者：agent \/ marker-author/)
+  assert.equal(marker.querySelector('time')?.dateTime, new Date(recordedAt).toISOString())
+  assert.doesNotMatch(marker.textContent, /locator-author|已交付/)
+  assert.match(current.textContent, /作者报告（authored），未核验；未观察源状态.*报告作者：agent \/ locator-author/)
+  assert.equal(current.querySelectorAll('a,button,input,textarea,select').length, 0, 'marker remains in a read-only existing disclosure')
+  assert.doesNotMatch((await openReference('Secondary/same-id')).textContent, /Waiting for signed fixtures/)
+  assert.match((await openReference('Primary/blank')).textContent, /任务标记：未标记/)
+  assert.doesNotMatch((await openReference('Primary/blank')).textContent, /任务标记：未开始/)
+  assert.equal(f.initial.fullCalls.length, 1)
+})
