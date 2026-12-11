@@ -3241,6 +3241,19 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         // A surrounding listener and the native request preparation may both await
         // after our return. Snapshot candidates in the intact proposal are fenced again
         // when native copies the decision, and when it iterates to append messages.
+        const fence = (prepared: UserMessage[]): UserMessage[] => {
+          Object.defineProperties(prepared, {
+            [Symbol.iterator]: { value: function* () {
+              for (let index = 0; index < prepared.length; index++) {
+                const message = prepared[index]!
+                if (visible(message)) yield message
+              }
+            } },
+            // Observers may slice the admitted message list without materializing its iterator.
+            slice: { value: (start?: number, end?: number) => fence(Array.prototype.slice.call(prepared, start, end)) },
+          })
+          return prepared
+        }
         return { ...decision, get messages() {
           const prepared = entries.filter(visible)
           // Observe an exact native append even when an outer, lawful listener
@@ -3248,14 +3261,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           for (const message of prepared) if (owned.has(message) && immutableSnapshots.has(message) && !countedSnapshots.has(message)) {
             pendingSnapshotAppends.set(session, message)
           }
-          Object.defineProperty(prepared, Symbol.iterator, { value: function* () {
-            for (let index = 0; index < prepared.length; index++) {
-              const message = prepared[index]!
-              if (!visible(message)) continue
-              yield message
-            }
-          } })
-          return prepared
+          return fence(prepared)
         } }
       } finally {
         recordStepTiming('plugin', handedToNative - began + performance.now() - returned)

@@ -99,6 +99,8 @@ test('the first authored progress marker updates only the existing reference and
   assert.equal(snapshot.capabilities.taskReferenceProgress, true)
   assert.deepEqual(snapshot.capabilities.storageVersions, [1, 2, 3, 4, 5, 6])
   assert.deepEqual(snapshot.taskReferences[0].value, { ...reference, progress })
+  const { author: sourceAuthor, recordedAt: sourceTime } = before.taskReferences[0].provenance
+  assert.deepEqual(snapshot.taskReferences[0].provenance, { author: sourceAuthor, recordedAt: sourceTime })
   assert.deepEqual(snapshot.changes.at(-1).command, command)
   assert.deepEqual(snapshot.tickets, [])
   const current = await f.instruments.readCurrent('child', 'child')
@@ -126,6 +128,7 @@ test('compaction and JSON reopen retain marker history, retry receipt, and indep
   const retry = await reader.apply('child', 'child', marker)
   assert.equal(retry.replayed, true)
   assert.equal(retry.appliedRevision, 3)
+  assert.deepEqual(retry.snapshot.taskReferences[0].provenance, { author: sourceBefore.author, recordedAt: sourceBefore.recordedAt })
   assert.deepEqual(retry.snapshot.taskReferences[0].history.map(version => [version.revision, version.value.progress?.status, version.references]), [
     [2, undefined, ['original reference']], [3, 'blocked', ['blocked evidence']],
   ])
@@ -273,6 +276,14 @@ test('pre-V6 and inconsistent V6 marker storage is refused without rewriting it'
     ['V5 rejects marker receipts even without payload', withProgress((value, doc) => { delete value.progress; doc.schemaVersion = 5 })],
     ['missing current marker', withProgress(value => { delete value.progress })],
     ['forged marker author', withProgress(value => { value.progress.author = { kind: 'user', principalId: 'user', sessionId: null } })],
+    ['synchronized forged marker author contradicts the original digest', withProgress((value, doc) => {
+      const receipt = doc.dedup.find(item => item.command?.action === 'set-task-progress')
+      const author = { kind: 'agent', principalId: 'forged', sessionId: 'forged' }
+      value.progress.author = author
+      doc.checkpoint.state.taskReferences[0].history.at(-1).author = author
+      receipt.author = author
+    })],
+    ['forged marker value contradicts the original digest', withProgress(value => { value.progress.status = 'delivered' })],
     ['forged marker time', withProgress(value => { value.progress.recordedAt += 1 })],
     ['marker replaced navigation', withProgress(value => { value.locator = 'foreign navigation' })],
   ]) {

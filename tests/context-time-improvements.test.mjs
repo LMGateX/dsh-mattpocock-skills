@@ -326,7 +326,8 @@ test('reference capability gates new guidance and unknown counts never become bu
   assert.match(result.text, /put-task-reference/)
   assert.match(result.text, /local-current is not source-current/)
   assert.match(result.text, /source state remains unknown/)
-  assert.match(result.text, /explicit release may mean pause or handoff/)
+  assert.match(result.text, /T release is explicit, not business proof/)
+  assert.doesNotMatch(result.text, /explicit release may mean pause or handoff/)
   assert.doesNotMatch(result.text, /Take each ticket to its declared delivered state|Record it first with mattpocock_record put-ticket/)
   const enabled = f.current.policy
   f.current = { ...f.current, policy: { ...enabled, features: Object.fromEntries(Object.entries(enabled.features).map(([key, value]) => [key, { ...value, requested: false, status: 'disabled' }])) } }

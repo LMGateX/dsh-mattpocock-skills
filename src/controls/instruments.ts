@@ -38,7 +38,7 @@ export interface InstrumentSnapshot {
   readonly focusedWorkflowId: string | null
   readonly workflows: readonly WorkflowRecord[]
   readonly tickets: readonly TicketRecord[]
-  readonly taskReferences: readonly TaskReferenceRecord[]
+  readonly taskReferences: readonly (TaskReferenceRecord & { readonly provenance?: Pick<InstrumentCurrentProvenance, 'author' | 'recordedAt'> })[]
   readonly capabilities: { readonly taskReferences: true; readonly taskReferenceProgress: true; readonly storageVersions: readonly [1, 2, 3, 4, 5, 6]; readonly structuredDecisionResults: true; readonly decisionRecommendationAdoption: boolean }
   /** Unfiltered authorized obligations; focusing a new workflow never erases old matters. */
   readonly decisions: readonly (DecisionRecord & InstrumentDecisionTime & { readonly view: DecisionViewValue })[]
@@ -107,6 +107,22 @@ export interface InstrumentCleanupResult extends InstrumentApplyResult {
 }
 export type { InstrumentCompactInput, InstrumentPurgeHistoryInput, InstrumentHistoryTarget, InstrumentCleanupCoverage } from './instrument-state.js'
 function digest(payload:unknown,author:InstrumentAuthor):string {return createHash('sha256').update(JSON.stringify({payload,author})).digest('hex')}
+const verifiedMarkerReceipts = new WeakSet<InstrumentDocument>()
+/** Verify reconstructable marker receipts on the Host, where Node crypto is available.
+ * Purged versions no longer have the original declaration array and cannot be reconstructed. */
+function verifyRetainedMarkerReceipts(document: InstrumentDocument): void {
+  if (document.schemaVersion !== 6 || verifiedMarkerReceipts.has(document)) return
+  const markers = new Map(document.dedup.filter(row => row.command?.action === 'set-task-progress').map(row => [row.appliedRevision, row]))
+  if (markers.size > 0) for (const row of document.checkpoint.state.taskReferences) for (const version of row.history) {
+    const receipt = markers.get(version.revision), metadata = receipt?.command, progress = version.value.progress
+    if (!receipt || !metadata || metadata.target.kind !== 'task-reference' || !progress) continue // structural proof is checked by the document parser
+    const { author, recordedAt: _time, ...value } = progress
+    const command = parseInstrumentCommand({ action: metadata.action, operationId: receipt.operationId, expectedRevision: metadata.expectedRevision,
+      workflowId: row.workflowId, localTicketId: row.localTicketId, references: version.references, value })
+    if (digest(command, author) !== receipt.digest) throw new ControlsError('invalid-state', 'retained task progress differs from original operation digest')
+  }
+  verifiedMarkerReceipts.add(document)
+}
 function compactInput(value:unknown):InstrumentCompactInput {
   const c=record(value,'source compact input',['operationId','expectedRevision'])
   return freeze({operationId:id(c.operationId,'operationId'),expectedRevision:revision(c.expectedRevision,'expected document revision')})
@@ -724,6 +740,7 @@ export class SessionInstruments {
     signal?.throwIfAborted()
     const document = raw === undefined ? initialInstrumentDocument(instance) : parseInstrumentDocument(raw)
     if (document.instrumentInstanceId !== instance.instrumentInstanceId || document.ownerSessionId !== instance.ownerSessionId || document.controlWorkspaceId !== instance.controlWorkspaceId) throw new ControlsError('association-conflict', 'instrument record conflicts with trusted owner instance')
+    verifyRetainedMarkerReceipts(document)
     return document
   }
   private viewerRevision(state: Pick<InstrumentState, 'viewerRevisions'>, principal: string): number {
@@ -765,6 +782,14 @@ export class SessionInstruments {
     const workflows = state.workflows.filter(row => withinWorkflow(row.workflowId))
     const tickets = state.tickets.filter(row => withinTicket(row.workflowId, row.localTicketId))
     const taskReferences = state.taskReferences.filter(row => withinTicket(row.workflowId, row.localTicketId))
+    const referenceKey = (workflowId: string, localTicketId: string): string => JSON.stringify([workflowId, localTicketId])
+    const sourceProvenance = taskReferences.some(row => row.value.progress !== undefined)
+      ? new Map(currentIndex(document).taskReferences.map(row => [referenceKey(row.workflowId, row.localTicketId), row.provenance])) : null
+    const selectedReferences = taskReferences.filter(row => filter.workflowId === undefined || row.workflowId === filter.workflowId).map(row => {
+      // Only author and time represent the current source report here; retained/purged evidence stays in its existing lane.
+      const source = row.value.progress === undefined ? undefined : sourceProvenance?.get(referenceKey(row.workflowId, row.localTicketId))
+      return source === undefined ? row : { ...row, provenance: { author: source.author, recordedAt: source.recordedAt } }
+    })
     const keyOf = (workflowId: string, decisionId: string): string => JSON.stringify([workflowId, decisionId])
     const views = new Map(state.decisionViews.filter(view => view.principalId === access.author.principalId)
       .map(view => [keyOf(view.workflowId, view.decisionId), view.value]))
@@ -799,7 +824,7 @@ export class SessionInstruments {
     return freeze({ instance: { instrumentInstanceId: document.instrumentInstanceId, ownerSessionId: document.ownerSessionId, controlWorkspaceId: document.controlWorkspaceId },
       revision: document.revision, businessRevision: state.businessRevision, viewerRevision: this.viewerRevision(state, access.author.principalId), scope: access.scope,
       capabilities: { ...RECORD_CAPABILITIES, decisionRecommendationAdoption:this.decisionPolicy!==undefined }, focusedWorkflowId: filter.workflowId ?? null, workflows: workflows.filter(row => filter.workflowId === undefined || row.workflowId === filter.workflowId),
-      tickets: tickets.filter(row => filter.workflowId === undefined || row.workflowId === filter.workflowId), taskReferences: taskReferences.filter(row => filter.workflowId === undefined || row.workflowId === filter.workflowId), decisions, changes,
+      tickets: tickets.filter(row => filter.workflowId === undefined || row.workflowId === filter.workflowId), taskReferences: selectedReferences, decisions, changes,
       ...(document.schemaVersion!==1 && document.checkpoint.throughRevision>0 ? {historyCoverage:{checkpointRevision:document.checkpoint.throughRevision,purged:document.coverage.some(c=>c.removedVersions>0)}} : {}),
       summary: { countingScope: access.scope.kind === 'coordinator' ? 'instance' : 'assignment', totalTickets: tickets.length, totalTaskReferences: taskReferences.length, statusCounts,
         pendingDecisionCount: decisions.filter(row => row.value.pending).length,

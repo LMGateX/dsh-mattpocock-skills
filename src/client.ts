@@ -1260,7 +1260,7 @@ function TaskReferenceMarker(props: { readonly value: unknown }): ReactElement {
 function TaskReferenceItem(props: { readonly row: InstrumentSnapshot['taskReferences'][number] | InstrumentCurrentTaskReference; readonly showMarker: boolean }): ReactElement {
   const row = props.row, value = row.value
   const source = value.source
-  const provenance = 'provenance' in row ? row.provenance : row.history?.find(change => change.revision === row.revision)
+  const provenance = row.provenance ?? (value.progress === undefined && 'history' in row ? row.history?.find(change => change.revision === row.revision) : undefined)
   return h('details', { style: { borderTop: decisionBorder, padding: '8px 0', minWidth: 0, overflowWrap: 'anywhere' } },
     h('summary', { style: { cursor: 'pointer', whiteSpace: 'normal', lineHeight: 1.6 } }, value.label ?? row.workflowId + '/' + row.localTicketId),
     h('div', { style: { paddingInlineStart: '12px', minWidth: 0 } },
@@ -1270,7 +1270,7 @@ function TaskReferenceItem(props: { readonly row: InstrumentSnapshot['taskRefere
       h('p', { style: decisionBodyStyle }, source.kind === 'external' ? '外部任务：' + source.instance + ' / ' + source.project + ' / ' + source.taskId
         : source.kind === 'repository' ? '仓内任务：' + source.repositoryAnchor + ' / ' + source.relativePath + (source.anchor ? ' # ' + source.anchor : '') : '未核验来源（unverified）'),
       h('p', { style: decisionBodyStyle }, '导航位置（仅文本）：' + value.locator),
-      provenance === undefined ? h('p', null, '当前版本作者与报告时间未知') : h('p', { style: decisionBodyStyle },
+      provenance === undefined ? h('p', null, '来源报告作者与时间未知') : h('p', { style: decisionBodyStyle },
         '报告作者：' + provenance.author.kind + ' / ' + provenance.author.principalId + ' · ', decisionTime('本地报告时间', provenance.recordedAt, '报告时间未知')),
       h(DecisionTechnicalDetails, { label: '引用技术详情与历史（不证明来源时效）', value: row })))
 }

@@ -64,6 +64,28 @@ test('the admitted native settlement prioritizes a same-count change in per-tick
   assert.equal(owned(await propose(f, 3)).length, 0, 'the equivalent effective snapshot is visible')
 })
 
+test('a legal outer copy retains the publication check when the live roster changes', async t => {
+  const f = await ready(t)
+  const [first] = owned(await propose(f, 1))
+  confirm(f, first)
+  const sibling = f.agents.get('sibling')
+  f.child.status = 'idle'; sibling.status = 'running'
+  const settled = sdk.createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child', stopReason: 'completed', summary: 'Settled' },
+    content: [{ type: 'text', text: 'A settlement must still reach root.' }] })
+  t.after(f.ctx.on('agent/pre-step', async ({ step }, next) => {
+    const decision = await next()
+    if (step !== 2) return decision
+    const messages = decision.messages.slice()
+    assert.equal(messages.length, 2, 'candidate is initially admissible')
+    f.child.status = 'running'; sibling.status = 'idle'
+    return { ...decision, messages }
+  }, { prepend: true }))
+  const accepted = []
+  for (const message of (await propose(f, 2, [settled])).messages) { confirm(f, message); accepted.push(message) }
+  assert.deepEqual(accepted, [settled], 'only the native message remains eligible at append')
+  assert.equal(owned(await propose(f, 3)).length, 0, 'the fresh equivalent baseline needs no replacement')
+})
+
 test('known running members without an association preserve unknown; authorized continuation shares that cut', async t => {
   const f = await ready(t)
   f.agents.get('spare').status = 'running'

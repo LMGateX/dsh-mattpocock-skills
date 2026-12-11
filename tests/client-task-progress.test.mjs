@@ -66,7 +66,8 @@ test('native full input exposes incomplete authorized reference coverage without
 test('native T reference disclosure reads the exact current marker and names the blocker without changing source provenance', native, async t => {
   const blocked = row('Primary', 'same-id', 7, 'blocked')
   blocked.value.progress.blocker = { reason: 'Waiting for signed fixtures', owner: 'Release engineering', resumeWhen: 'Fixture signature is published' }
-  blocked.history.push({ revision: 7, recordedAt: 50, author: { kind: 'agent', principalId: 'locator-author', sessionId: 'locator-session' }, value: blocked.value, references: [] })
+  blocked.provenance = { recordedAt: 50, author: { kind: 'agent', principalId: 'locator-author', sessionId: 'locator-session' } }
+  blocked.history.push({ revision: 7, recordedAt, author, value: blocked.value, references: [] })
   const secondary = row('Secondary', 'same-id', 5, 'delivered')
   const blank = row('Primary', 'blank', 4)
   const view = withReferences([secondary, blocked, blank])

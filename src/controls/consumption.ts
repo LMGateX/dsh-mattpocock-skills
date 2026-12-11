@@ -612,7 +612,7 @@ function protocol(snapshot: ConsumptionSnapshot, closeout: boolean): string {
     lines.push('Reference discipline: every handle used for T reserve/reacquire or instrument assignment must already exist in this instrument as an authorized task reference or retained legacy ticket. mattpocock_window reserve rejects an unregistered handle'
       + (snapshot.delegateRegistered === true ? ', and an opted-in mattpocock_delegate does too' : '')
       + '; the rejection names it. Do not mirror tickets for this.')
-    lines.push('The T window counts selected local task handles, not external status or S. Source completion/child end never releases T/S or clears pending; T release is explicit, not business proof.')
+    lines.push('Work-in-progress discipline: the T window counts selected local task handles, not external status or S. Source completion/child end never releases T/S or clears pending; T release is explicit, not business proof.')
   }
   else if (p.features.windows.status === 'disabled') lines.push('Windows are OFF: preserve existing execution facts and records.')
   else lines.push('Windows are unsupported for this policy: usage coverage remains explicit in capabilities; missing facts are not known/free slots.')
