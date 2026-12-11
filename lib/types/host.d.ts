@@ -261,6 +261,8 @@ export interface NativeSubagentCountState {
     readonly reason: string | null;
     readonly available: boolean;
     readonly memberSessionIds?: readonly string[];
+    /** Same-source subset used by the native counter, complete only when known. */
+    readonly runningSessionIds?: readonly string[];
     readonly liveMembershipToken?: string;
     /** Separate exact native root, not an authorization or creator-ancestry grant. */
     readonly foreignSessionIds?: ReadonlySet<string>;

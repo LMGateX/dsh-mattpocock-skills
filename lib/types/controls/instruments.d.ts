@@ -47,7 +47,8 @@ export interface InstrumentSnapshot {
     readonly taskReferences: readonly TaskReferenceRecord[];
     readonly capabilities: {
         readonly taskReferences: true;
-        readonly storageVersions: readonly [1, 2, 3, 4, 5];
+        readonly taskReferenceProgress: true;
+        readonly storageVersions: readonly [1, 2, 3, 4, 5, 6];
         readonly structuredDecisionResults: true;
         readonly decisionRecommendationAdoption: boolean;
     };

@@ -46,10 +46,30 @@ export type TaskReferenceSource = {
 } | {
     readonly kind: 'unverified';
 };
-export interface TaskReferenceValue {
+export type TaskProgressStatus = 'not-started' | 'in-progress' | 'blocked' | 'delivered';
+export type TaskProgressValue = {
+    readonly status: Exclude<TaskProgressStatus, 'blocked'>;
+    readonly blocker?: never;
+} | {
+    readonly status: 'blocked';
+    readonly blocker: {
+        readonly reason: string;
+        readonly owner: string;
+        readonly resumeWhen: string;
+    };
+};
+export type TaskProgress = TaskProgressValue & {
+    readonly author: InstrumentAuthor;
+    readonly recordedAt: number;
+};
+interface TaskReferenceInput {
     readonly source: TaskReferenceSource;
     readonly locator: string;
     readonly label?: string;
+}
+export interface TaskReferenceValue extends TaskReferenceInput {
+    /** Local authored overlay, not the current state of the source. */
+    readonly progress?: TaskProgress;
 }
 export interface DecisionValue {
     readonly question: string;
@@ -91,7 +111,11 @@ export type InstrumentCommand = CommandBase & ({
 } | {
     readonly action: 'put-task-reference';
     readonly localTicketId: string;
-    readonly value: TaskReferenceValue;
+    readonly value: TaskReferenceInput;
+} | {
+    readonly action: 'set-task-progress';
+    readonly localTicketId: string;
+    readonly value: TaskProgressValue;
 } | {
     readonly action: 'put-decision';
     readonly decisionId: string;
@@ -146,7 +170,10 @@ export interface InstrumentDocumentV4 extends Omit<InstrumentDocumentV3, 'schema
 export interface InstrumentDocumentV5 extends Omit<InstrumentDocumentV4, 'schemaVersion'> {
     readonly schemaVersion: 5;
 }
-export type InstrumentDocument = InstrumentDocumentV1 | InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5;
+export interface InstrumentDocumentV6 extends Omit<InstrumentDocumentV5, 'schemaVersion'> {
+    readonly schemaVersion: 6;
+}
+export type InstrumentDocument = InstrumentDocumentV1 | InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5 | InstrumentDocumentV6;
 export interface InstrumentDedup {
     readonly operationId: string;
     readonly author: InstrumentAuthor;
@@ -198,7 +225,7 @@ export interface InstrumentPurgeHistoryInput extends InstrumentCompactInput {
     readonly throughRevision: number;
     readonly targets: readonly InstrumentHistoryTarget[];
 }
-export declare function upgradeInstrumentDocument(document: InstrumentDocument, references?: boolean, policy?: boolean, structuredResults?: boolean): InstrumentDocumentV2 | InstrumentDocumentV3 | InstrumentDocumentV4 | InstrumentDocumentV5;
+export declare function upgradeInstrumentDocument(document: InstrumentDocument, references?: boolean, policy?: boolean, structuredResults?: boolean, taskProgress?: boolean): Exclude<InstrumentDocument, InstrumentDocumentV1>;
 export interface Change<T> {
     readonly revision: number;
     readonly recordedAt: number;
@@ -258,6 +285,9 @@ export declare function parseAuthor(value: unknown): InstrumentAuthor;
 export declare function parseInstrumentCommand(value: unknown): InstrumentCommand;
 /** Replaying task-defined records also checks reference integrity; no semantic judge. */
 export declare function parseInstrumentHistoryTarget(value: unknown): InstrumentHistoryTarget;
+type ReferenceProvenance = Pick<Change<TaskReferenceValue>, 'author' | 'recordedAt' | 'references'>;
+/** @internal Source reference author/time for a validated checkpoint whose latest change is a marker. */
+export declare function checkpointReferenceProvenance(document: InstrumentDocument, workflowId: string, localTicketId: string): ReferenceProvenance | undefined;
 export declare function projectInstrumentDocument(document: InstrumentDocument): InstrumentState;
 export declare function initialInstrumentDocument(instance: InstrumentInstance): InstrumentDocument;
 export declare const parseInstrumentDocument: (value: unknown) => InstrumentDocument;

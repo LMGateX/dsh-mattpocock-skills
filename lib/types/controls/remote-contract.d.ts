@@ -162,6 +162,8 @@ export interface InputProgressAxis {
         readonly count: number;
     }[];
 }
+declare const taskProgressKeys: readonly ["unmarked", "not-started", "in-progress", "blocked", "delivered"];
+export type InputTaskProgressCounts = Readonly<Record<(typeof taskProgressKeys)[number], number>>;
 export interface InputProgressRecords {
     readonly summary: Pick<InstrumentSnapshot['summary'], 'countingScope' | 'totalTickets' | 'totalTaskReferences' | 'pendingUserDecisionCount' | 'awaitingImplementationCount'>;
     readonly workflows: readonly {
@@ -170,6 +172,7 @@ export interface InputProgressRecords {
         readonly ticketCount: number;
         readonly referenceCount: number;
         readonly axes: readonly InputProgressAxis[];
+        readonly progressCounts?: InputTaskProgressCounts;
     }[];
     readonly needsRecordCheck: boolean;
 }

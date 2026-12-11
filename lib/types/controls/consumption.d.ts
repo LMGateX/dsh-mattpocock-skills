@@ -30,6 +30,8 @@ export interface ConsumptionSnapshot {
         readonly generation: number;
         readonly label: string | null;
     }[];
+    /** Internal only. Computed before any native execution or ticket display is paged. */
+    readonly ticketCloseout?: readonly TicketCloseoutRow[];
     readonly sessionId: string;
     readonly instance: InstrumentInstance;
     readonly policy: EffectivePolicy;
@@ -37,6 +39,8 @@ export interface ConsumptionSnapshot {
     readonly authorizationScope?: InstrumentScope;
     readonly ownerDecisionPolicy?: OwnerDecisionPolicyPublic;
     readonly records: InstrumentSnapshot | InstrumentCurrentSnapshot | null;
+    /** The automatic context view may intentionally omit authorized references. */
+    readonly taskReferenceProgressCoverage?: 'partial-current';
     readonly windows: WindowSnapshot | null;
     readonly resources: readonly ResourceView[];
     /** Re-established native count provenance; null means no window facts were read. */
@@ -78,6 +82,13 @@ export interface ConsumptionSnapshot {
         readonly status: string;
         readonly reason: string | null;
     }[];
+}
+export interface TicketCloseoutRow {
+    readonly workflowId: string;
+    readonly localTicketId: string;
+    readonly generation: number;
+    readonly runningCoverage: 'running' | 'none' | 'unknown';
+    readonly pendingDispatches: number;
 }
 /** Construction-only object capability. This is NOT a model tool or a child-result reader. */
 export interface ConsumptionProgramPort {
