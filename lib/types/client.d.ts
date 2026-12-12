@@ -4,6 +4,7 @@ import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { PluginConfigViewProps } from '@deepseek-ai/dsh-client-ui-plugin-manager/client';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol';
+import type { InputProgressChoice } from './client-input-progress.js';
 import type { RecommendationRemote } from './controls/recommendation-contract.js';
 import type { EffectivePolicy, PolicyField, PolicyIntent, PolicySnapshot } from './controls/policy.js';
 import type { InstrumentSnapshot } from './controls/instruments.js';
@@ -278,7 +279,7 @@ export declare function ObservedHeaderEntry(props: PropsRuntime<'conversation.se
     readonly summaryIdentity?: string;
 }): ReactElement | null;
 export declare function InputSummary(props: PropsRuntime<'conversation.input.dock'> & SummaryFace): ReactElement | null;
-type InputDisclosure = 'T' | 'S' | 'pending' | 'awaiting';
+type InputDisclosure = InputProgressChoice;
 interface InputReadingPosition {
     readonly category: InputDisclosure;
     readonly reader: string;

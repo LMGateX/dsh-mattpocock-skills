@@ -12,6 +12,16 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+<a id="team-v1"></a>
+
+## Team 首版：整票委派、成员占位与集中裁决（2026-12-12，已认可，源码已实现）
+
+采用[首版范围与交接规则](<TEAM_MODE_PLAN.md#scope>)。插件协作生效时跟随 DSH 原生 Team 选择，不增加第二个开关。Lead 保留 T，在主摘要以[成员占位 M](<../GLOSSARY.md>)替换 S 入口；S 仍是实际运行证据，原口径和历史不改。M 按进行中共享任务的非 Lead 负责人去重，不另建成员账、配额或成员 Goal。Team 关闭沿用原行为，插件关闭继续静默。
+
+首版只让 Lead 管理插件协作窗口和用户裁决。成员用原生消息提出问题、交回候选和验证证据，不收插件的 T/S/M 或全局调度输入；Lead 记录、回传、组织集成验收。交回候选不等于整票完成。项目约定指导模型行动，插件不自动派工、判定交付、合并或释放 T。只在 Team 生效时取代原有冲突的切片派发与成员工具指引。
+
+按[精简实施计划](<IMPLEMENTATION_PLAN.md#team-v1-plan>)以 alpha.15 兼容基线在独立工作树实施。未授权发布、安装、重启、生产数据变更或改动宿主和上游技能。
+
 ## 0.24.0-alpha.15：DSH 0.3.0-alpha.1 兼容发版
 
 从[官方发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-alpha.1)核对源码；在独立工作树适配本插件实际使用的公开接口，仅声明精确宿主 `0.3.0-alpha.1`，Node 门槛不变。保留授权、业务数据、持久格式、vendor、双渠道及 provider 优先级，不扩大远程执行或 worktree 强绑定范围。通过[隔离门禁](IMPLEMENTATION_PLAN.md#dsh-030-alpha1-gates)后非强制推送及发布 GitHub 预发布，不替换稳定版、不安装或激活本机 DSH/Profile、不重启、不迁移生产数据、不 npm publish。

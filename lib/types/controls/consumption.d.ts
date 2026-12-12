@@ -23,6 +23,9 @@ export interface ConsumptionIdentity {
     readonly sourceToken?: string;
 }
 export interface ConsumptionSnapshot {
+    readonly team?: import('./remote-contract.js').TeamSummary;
+    /** Semantic task/owner proof for delivery equality only. Never rendered. */
+    readonly teamToken?: string;
     /** Held T slots whose ticket already sits in a terminal status; the agent releases them. */
     readonly pendingRelease?: readonly {
         readonly workflowId: string;

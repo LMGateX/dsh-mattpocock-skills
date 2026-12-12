@@ -17,7 +17,7 @@ import type { NativeSubagentActivity, WindowStorage, TicketWindowCommand } from 
 import type { ResourceLifecycle, ResourceStorage } from './controls/resources.js';
 import type { VersionedStorage } from './controls/versioned-storage.js';
 import type { OwnerDecisionPolicySaveRequest, OwnerDecisionPolicySnapshot, OwnerDecisionPolicySaveResult } from './controls/recommendation-contract.js';
-import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch, InputProgress, ObservedSessionResult } from './controls/remote-contract.js';
+import type { HostCaller, HostJson, PolicyGrants, ResourceAction, RuntimeSnapshot, WorkspaceRow, SessionSummaryRequest, SessionSummaryBatch, InputProgress, ObservedSessionResult, TeamSummary } from './controls/remote-contract.js';
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
         'mattpocock-controls-notification': {
@@ -62,6 +62,10 @@ export type HostCapabilities = Omit<typeof HOST_CAPABILITIES, 'nativeInitialChil
     readonly nativeInitialChildCwd: 'supported' | 'unsupported';
     readonly allNativeWakeAdmission: 'supported' | 'unsupported';
 };
+interface TeamCut {
+    readonly summary: TeamSummary;
+    readonly token: string;
+}
 export interface NativeCountDrift {
     /** The counted run whose live Agent disappeared without a paired `subagent/end`. */
     readonly sessionId: string;
@@ -283,6 +287,8 @@ export interface HostPorts {
     readonly authority: ControlsAuthority;
     /** Resolve the trusted root policy without opening or creating an instrument instance. */
     readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>;
+    /** Synchronous native read on one authorized owner cut. Never wake or restore sessions. */
+    teamState?(sessionId: string, ownerSessionId: string, board?: 'compact' | 'detail'): TeamCut | undefined;
     /** @internal Automatic pre-step only: a fresh proof for an exact registered live owner.
      * Undefined means the original authority path is required; null means no current proof. */
     readPreparedOwnerCut?(agent: Agent, signal: AbortSignal): Promise<SessionControlsView | null | undefined>;

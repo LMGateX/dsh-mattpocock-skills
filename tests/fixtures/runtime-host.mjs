@@ -99,6 +99,39 @@ export const policy = (windows = { enabled: true, ticketWindowSize: 2, runningSu
 })
 export const workflow = { title: '任务自定义', axes: [{ axisKey: 'delivery', label: '业务交付', counting: 'exclusive', statuses: [{ statusKey: 'partial', label: '部分' }, { statusKey: 'repair', label: '回访' }] }] }
 export const ticket = (status = 'partial', summary = '原样业务报告') => ({ title: '任务票', statuses: { delivery: [status] }, summary })
+
+/** In-memory optional native Team port. No models, persisted board or production Session. */
+export function teamFixture({ ctx, root, agents }, { enabled = true, tasks = [], native = false } = {}) {
+  const board = { enabled, tasks, unavailable: false, rootUnavailable: false, reads: 0 }
+  const subagents = {
+    rootOf(agent) {
+      if (board.rootUnavailable || agents.get(agent.id) !== agent) throw new Error('native root unavailable')
+      let current = agent
+      while (current.session.header.origin === 'subagent') {
+        current = agents.get(current.session.header.parentSession)
+        if (current === undefined) throw new Error('missing parent')
+      }
+      return current
+    },
+    async listDescendants(owner) {
+      return [...agents.values()].filter(agent => agent.id !== owner && subagents.rootOf(agent).id === owner)
+        .map(agent => ({ kind: 'child', id: agent.id, path: agent.id, label: agent.id, mode: 'continuable', activity: agent.status ?? 'idle' }))
+    },
+    namesOf(agent) { return { self: agent.id } },
+  }
+  ctx.provide('subagents', subagents)
+  if (!native) ctx.provide('agentTeams', {
+    isEnabled: agent => agent === root && board.enabled,
+    listTasks(agent) {
+      assert.strictEqual(agent, root); board.reads++
+      if (board.unavailable) throw new Error('unreadable board')
+      return board.tasks
+    },
+  })
+  board.setMode = enabled => { board.enabled = enabled; ctx.emit('session/event', root.session, { type: 'team/mode', data: { enabled } }) }
+  board.setTasks = tasks => { board.tasks = tasks; ctx.emit('session/event', root.session, { type: 'team/task', data: {} }) }
+  return board
+}
 let serial = 0
 export async function fixture(t, { known = false, initialPolicy, consumptionTimeoutMs = 200, now } = {}) {
   const agents = new Map()

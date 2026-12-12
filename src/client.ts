@@ -13,7 +13,8 @@ import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { NativeSubagentTree, createSubagentNavigationSource } from './client-subagents.js'
-import { CompactInputProgress, useInputProgress } from './client-input-progress.js'
+import { CompactInputProgress, teamInputHint, teamMemberCountText, useInputProgress } from './client-input-progress.js'
+import type { InputProgressChoice } from './client-input-progress.js'
 import { countTaskMarkers, readTaskMarker, taskMarkerLabel, workflowReferenceSummaryLine } from './client-task-progress.js'
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
 import type { RecommendationRemote } from './controls/recommendation-contract.js'
@@ -32,7 +33,7 @@ import type { WindowSnapshot } from './controls/windows.js'
 import type { WorktreeBindingCurrent } from './controls/worktree-bindings.js'
 import type { WorktreeObservationView } from './controls/worktree-observations.js'
 import type { NativeExecutionView } from './controls/native-executions.js'
-import { REMOTE_CONTRIBUTION, parseHostJson, parsePolicyGrants, SUMMARY_BATCH_LIMIT, SUMMARY_RESPONSE_LIMIT, parseSessionSummaryBatch, parseSessionSummaryRequest, parseObservedSessionEnvelope } from './controls/remote-contract.js'
+import { REMOTE_CONTRIBUTION, parseHostJson, parsePolicyGrants, SUMMARY_BATCH_LIMIT, SUMMARY_RESPONSE_LIMIT, parseSessionSummaryBatch, parseSessionSummaryRequest, parseObservedSessionEnvelope, parseTeamSummary } from './controls/remote-contract.js'
 import type { ControlsRemote as HostControlsRemote, HostJson, HostCaller, InputProgress, InputTaskProgressCounts, NativeStopRow, PolicyGrants, RuntimeSnapshot, SessionSummary, SessionSummaryBatch, ObservedSessionRequest } from './controls/remote-contract.js'
 
 export const PACKAGE_NAME = '@lmgatex/dsh-mattpocock-skills'
@@ -71,6 +72,8 @@ export function decodeSession(value: unknown, sessionId: string): ClientSessionS
   parsePolicyGrants(raw.policyGrants)
   const instance = object(raw.instance)
   nonempty(instance.instrumentInstanceId); nonempty(instance.ownerSessionId); nonempty(instance.controlWorkspaceId)
+  const team = parseTeamSummary(raw.team, true)
+  if (team?.role === 'lead' && sessionId !== instance.ownerSessionId || team?.role === 'member' && sessionId === instance.ownerSessionId) throw new Error('Team role and session identity disagree')
   const policy = object(raw.policy)
   if (policy.controlWorkspaceId !== instance.controlWorkspaceId) throw new Error('Policy and instance workspace disagree')
   const display = object(policy.display); object(policy.features); const capacities = object(policy.windows)
@@ -940,6 +943,8 @@ export function ResourceProjection(props: { readonly view: ClientSessionSnapshot
   return h('section', { 'aria-label': '资源授权投影' }, diagnostic(summary.label), pretty(props.view.resources))
 }
 export function compactInstrumentSummary(view: ClientSessionSnapshot): { readonly parts: readonly string[]; readonly detail: string } {
+  const hint = teamInputHint(view.team)
+  if (hint !== null) return { parts: [hint], detail: hint }
   const records = inputRecords(view)
   const statuses = records?.summary.statusCounts.flatMap(axis => axis.statuses.map(status => ({
     key: axis.workflowId + '/' + axis.axisKey + '/' + status.statusKey,
@@ -950,7 +955,7 @@ export function compactInstrumentSummary(view: ClientSessionSnapshot): { readonl
   const ticket = '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + (records === null ? '未知' : countText(records.summary.totalTickets)) + '（业务报告）' + (custom ? ' · ' + custom : '') + (statuses.length > 2 ? ' · 更多 ' + (statuses.length - 2) : '')
   const [T = 'T 未知', S = 'S 未知'] = windowSummary(view.windows, view.health)
   const resource = resourceSummary(view)
-  const parts = ['待用户裁决 ' + (records === null ? '未知' : countText(records.summary.pendingUserDecisionCount)), ticket, T, S,
+  const parts = ['待用户裁决 ' + (records === null ? '未知' : countText(records.summary.pendingUserDecisionCount)), ticket, T, view.team?.role === 'lead' ? teamMemberCountText(view.team) : S,
     bindingSummary(view), observationSummary(view), resource.label]
   const detail = '实例 ' + view.instance.instrumentInstanceId + ' · ' + (records?.summary.countingScope ?? '统计未知') + ' · ' + parts.join(' · ') + (needsRecordCheck(inputRecords(view)) ? ' · 记录核对' : '')
     + (statuses.length ? ' · 完整状态：' + statuses.map(row => row.text).join(' · ') : '') + (resource.reason === null ? '' : ' · 资源读取原因：' + resource.reason)
@@ -981,7 +986,9 @@ export function ObservedHeaderEntry(props: PropsRuntime<'conversation.session.he
   }
   const summary = compactInstrumentSummary(view)
   const style = { display: 'inline-flex', alignItems: 'center', gap: '6px', maxWidth: 'min(36vw, 320px)', minWidth: 0, overflow: 'hidden', fontSize: '11px' }
-  const content = [h('span', { key: 'identity', style: { flexShrink: 0 } }, '协作'), ...summary.parts.map((part, index) => h('span', { key: index, style: { minWidth: 0, maxWidth: index === 1 ? '220px' : '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, part)), needsRecordCheck(inputRecords(view)) ? h('span', { key: 'record-check', style: { color: 'var(--dsw-alias-label-secondary, #61666b)', fontWeight: 400, flexShrink: 0 } }, '记录核对') : null]
+  const hint = teamInputHint(view.team)
+  const content = [h('span', { key: 'identity', style: { flexShrink: 0 } }, '协作'), ...summary.parts.map((part, index) => h('span', { key: index, style: { minWidth: 0, maxWidth: index === 1 ? '220px' : '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, part)), hint === null && needsRecordCheck(inputRecords(view)) ? h('span', { key: 'record-check', style: { color: 'var(--dsw-alias-label-secondary, #61666b)', fontWeight: 400, flexShrink: 0 } }, '记录核对') : null]
+  if (hint !== null) return h('span', { title: hint, style }, ...content)
   return view.policy.display.rightPanel && permits('rightPanel') ? h('button', { type: 'button', onClick: open, title: summary.detail, 'aria-label': summary.detail, style }, ...content)
     : h('span', { title: summary.detail + ' · 右侧详情入口已关闭', 'aria-label': summary.detail, style }, ...content)
 }
@@ -1061,7 +1068,7 @@ export function InputSummary(props: PropsRuntime<'conversation.input.dock'> & Su
   const observation = useSummaryObservation(summary, 'foreground')
   return h(InputReadingSeat, { ...props, summary, observer, observation, key: JSON.stringify([props.sessionId, summaryKey, fullKey]) })
 }
-type InputDisclosure = 'T' | 'S' | 'pending' | 'awaiting'
+type InputDisclosure = InputProgressChoice
 interface InputReadingPosition {
   readonly category: InputDisclosure
   readonly reader: string
@@ -1077,7 +1084,7 @@ interface InputReadingControl { readonly reading: InputReadingPosition | null; r
 function inputOpeningCut(value: InputProgress | ClientSessionSnapshot): string {
   const scope = 'scope' in value ? value.scope : inputRecords(value)?.scope ?? inputWindows(value)?.scope
   return JSON.stringify([summaryReadingIdentity(value), value.policy.configurationRevision, value.policyGrants.revision,
-    scope?.kind === 'assigned' ? [scope.kind, scope.workflowId, [...scope.ticketIds].sort()] : scope?.kind ?? null])
+    scope?.kind === 'assigned' ? [scope.kind, scope.workflowId, [...scope.ticketIds].sort()] : scope?.kind ?? null, value.team?.role ?? null])
 }
 function isTemporaryInputSummaryLoss(observation: Observation<SessionSummary>): boolean {
   return observation === SUMMARY_EXPIRED || observation === SUMMARY_TIMEOUT
@@ -1181,6 +1188,7 @@ function InputSnapshot(props: PropsRuntime<'conversation.input.dock'> & SummaryF
 const INPUT_DISCLOSURES = {
   T: { entrance: '查看 T 票窗口', region: 'T 票窗口详情', color: 'var(--dsw-alias-state-business-primary, #2563eb)' },
   S: { entrance: '查看 S 在跑子代理', region: 'S 在跑详情', color: 'var(--dsw-alias-state-done-primary, #7460c8)' },
+  M: { entrance: '查看负责中成员', region: '团队成员详情', color: 'var(--dsw-alias-state-done-primary, #7460c8)' },
   pending: { entrance: '查看待你裁决事项', region: '待你裁决详情', color: 'var(--dsw-alias-state-error-primary, #dc4444)' },
   awaiting: { entrance: '查看记录核对', region: '记录核对详情', color: 'var(--dsw-alias-label-secondary, #61666b)' },
 } as const
@@ -1488,7 +1496,7 @@ export function DecisionNotificationSeat(props: PropsRuntime<'conversation.sessi
   const { observer, key } = useStableObservation(props.observer)
   const identity = notificationSummaryIdentity(summary, props.sessionId, observation)
   if (identity === null) return null
-  const isEligible = (view: ClientSessionSnapshot): boolean => view.policy.collaborationEnabled === true && summaryReadingIdentity(view) === identity
+  const isEligible = (view: ClientSessionSnapshot): boolean => view.policy.collaborationEnabled === true && teamInputHint(view.team) === null && summaryReadingIdentity(view) === identity
     && notificationSummaryIdentity(summary, props.sessionId) === identity
   return h(DecisionNotifications, { key, sessionId: props.sessionId, observer, isEligible, onOpenDecision: (workflowId, decisionId) => {
     const latest = observer.getSnapshot()
@@ -1514,7 +1522,7 @@ function ObservedDecisionNotificationReader(props: NotificationReaderProps & { r
   const unknown = view === null || scope === null || inputRecords(view) === null
   const present = view?.records?.decisions.some(row => decisionRecordKey(row) === selection.key) === true
   const summaryMatches = (): boolean => selection.summaryIdentity === props.summaryIdentity && notificationSummaryIdentity(props.summary, props.sessionId) === props.summaryIdentity
-  const valid = selection.sessionId === props.sessionId && selection.key !== null && identityMatches && (view === null || view.policy.collaborationEnabled === true)
+  const valid = selection.sessionId === props.sessionId && selection.key !== null && identityMatches && (view === null || view.policy.collaborationEnabled === true && teamInputHint(view.team) === null)
     && summaryMatches() && (scope === null || scope === selection.scope) && (unknown || present)
   const close = (): void => { if (store.getSnapshot() === selection) store.select(null, null) }
   useEffect(() => { if (selection.sessionId === props.sessionId && !valid && selection.key !== null && store.getSnapshot() === selection) store.select(null, null) }, [store, valid, selection, props.sessionId])
@@ -1522,7 +1530,7 @@ function ObservedDecisionNotificationReader(props: NotificationReaderProps & { r
   if (!valid) return null
   const draftIsCurrent = (): boolean => {
     const latest = props.observer.getSnapshot()
-    return store.getSnapshot() === selection && summaryMatches() && latest.status === 'ready'
+    return store.getSnapshot() === selection && summaryMatches() && latest.status === 'ready' && teamInputHint(latest.value.team) === null
       && notificationReadingIdentity(latest.value) === selection.identity && notificationScope(latest.value) === selection.scope
   }
   return h('section', { 'aria-label': '通知裁决阅读', style: { boxSizing: 'border-box', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance, 16px))', maxWidth: 'var(--dsh-composer-card-max-width, 952px)', marginInline: 'auto', padding: '8px 12px', maxHeight: '50vh', overflow: 'auto', overflowWrap: 'anywhere' } },
@@ -1556,7 +1564,7 @@ function inputResumeCut(view: ClientSessionSnapshot, category: InputDisclosure):
     && (windowScope.kind !== 'assigned' || !Array.isArray(windowScope.ticketIds)))) return null
   return JSON.stringify([decisionReadingIdentity(view), windowScope?.kind === 'assigned'
     ? [windowScope.kind, windowScope.workflowId, [...windowScope.ticketIds].sort()] : windowScope?.kind ?? null,
-  category === 'S' && inputReadFailure(view, 'native-executions') !== null])
+  category === 'S' && inputReadFailure(view, 'native-executions') !== null, view.team?.role ?? null])
 }
 export function ObservedInputSummary(props: PropsRuntime<'conversation.input.dock'> & SessionFace & { readonly summaryAvailable?: boolean; readonly summaryIdentity?: string; readonly summary?: SummaryObserver; readonly assignedProof?: string | undefined; readonly awaitingHandoff?: boolean; readonly inputPending?: boolean; readonly prior?: WeakSet<Observation<ClientSessionSnapshot>> | undefined; readonly readingControl?: InputReadingControl }): ReactElement | null {
   const { observer, key } = useStableObservation(props.observer)
@@ -1588,7 +1596,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     if (assignedProof !== undefined && summary.getCurrentVersion() !== assignedProof) return false
     const proof = verifiedInputTarget(summary, sessionId), latest = observer.getSnapshot()
     return proof !== undefined && latest.status === 'ready' && matchesInputRead(latest.value, proof)
-      && decisionReadingIdentity(latest.value) === decisionReadingIdentity(expected)
+      && decisionReadingIdentity(latest.value) === decisionReadingIdentity(expected) && latest.value.team?.role === expected.team?.role
   }, [summary, sessionId, observer, assignedProof])
   const policyObserver = useMemo<SessionObservation>(() => summary === undefined ? observer : { ...observer, getSnapshot: () => {
     const state = observer.getSnapshot()
@@ -1615,7 +1623,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
   const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : decisionReadingIdentity(view), view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
-    view !== null && inputWindows(view) !== null])
+    view !== null && inputWindows(view) !== null, view?.team?.role ?? null])
   const [localReading, setLocalReading] = useState<InputReadingPosition | null>(null)
   const { reading, setReading } = props.readingControl ?? { reading: localReading, setReading: setLocalReading }
   const [regionPrefix] = useState(() => props.readingControl?.regionId ?? 'mattpocock-input-details-' + ++nextInputDisclosureId)
@@ -1625,6 +1633,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   const policyActive = policy?.status === 'active'
   const selection = reading !== null && shown && view !== null && reading.identity === identity && reading.cut === inputResumeCut(view, reading.category) ? reading : null
   const selected = selection?.category ?? null
+  const team = view?.team?.role === 'lead' ? view.team : undefined
   const temporary = isTemporaryFullRead(observation)
   const hardFullLoss = (snapshot: Observation<ClientSessionSnapshot>): boolean => snapshot === FULL_READ_INVALIDATED
     || snapshot.status === 'unknown' && snapshot.error !== null && !isTemporaryFullRead(snapshot)
@@ -1654,7 +1663,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   useLayoutEffect(() => {
     if (opening == null || superseded) return
     if (observation.status === 'ready' || fullReadFailed) {
-      if (shown && view !== null && inputOpeningCut(view) === opening.cut) select(opening.category)
+      if (shown && view !== null && teamInputHint(view.team) === null && inputOpeningCut(view) === opening.cut) select(opening.category)
       clearOpening?.()
     }
   })
@@ -1721,6 +1730,9 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     recoveringOpening ? h('div', { style: { display: 'flex', gap: 12 } },
       h('button', { type: 'button', style: inputTextButtonStyle, disabled: retrying || props.inputPending === true, onClick: retryOpening }, '重试读取详情'),
       h('button', { type: 'button', style: inputTextButtonStyle, onClick: () => { if (mayActOnOpening()) clearOpening?.() } }, '取消打开详情')) : null)
+  const teamHint = teamInputHint(view.team)
+  if (teamHint !== null) return h('section', { ref: root, tabIndex: -1, 'aria-label': '协作进度摘要', style: inputSummaryStyle },
+    h('p', { role: 'status' }, teamHint), props.readingControl?.returnToCompact ? h('button', { type: 'button', onClick: props.readingControl.returnToCompact, style: inputTextButtonStyle }, '返回轻量摘要') : null)
   const workflowProjection = records === null ? null : inputSummaryWorkflows(records)
   const workflows = workflowProjection?.workflows ?? []
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
@@ -1756,7 +1768,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
       records === null ? diagnostic('任务引用与旧票报告未知') : h('span', null, '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + countText(records.summary.totalTickets) + '（业务报告） · ' + countingScopeText(records.summary.countingScope)),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
         pending === 0 ? h('button', { type: 'button', 'aria-label': '裁决设置', 'aria-expanded': selected === 'pending', 'aria-controls': regionPrefix, style: { ...inputTextButtonStyle, color: decisionSecondary }, onClick: () => selected === 'pending' ? close() : select('pending') }, '裁决设置') : entrance('pending', '待你裁决 ' + countText(pending)),
-        windowEntrance('T'), windowEntrance('S'),
+        windowEntrance('T'), team === undefined ? windowEntrance('S') : entrance('M', teamMemberCountText(team)),
         policyActive ? h('span', { key: 'recommendation-policy', 'data-recommendation-policy': 'active', title: '推荐支持预授权已启用' + (policy?.expiresAt === null ? ' · 持续生效' : ''), 'aria-label': '推荐支持预授权已启用' + (policy?.expiresAt === null ? '（持续生效）' : ''), style: { color: 'var(--dsw-alias-state-success-primary, #2f855a)', fontWeight: 600, whiteSpace: 'nowrap' } }, '推荐支持 启用') : null,
         pending === 0 && needsRecordCheck(records) ? entrance('awaiting', '记录核对', true) : null,
         props.readingControl?.returnToCompact ? h('button', { type: 'button', style: inputTextButtonStyle, onClick: props.readingControl.returnToCompact }, '返回轻量摘要') : null)),
@@ -1782,16 +1794,19 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     }, selected === null ? null : h('div', null,
       h('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', borderBottom: decisionBorder, padding: '4px 0' } },
         h('nav', { 'aria-label': '协作详情导航', style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
-          (['pending', 'T', 'S'] as const).map(category => {
+          (['pending', 'T', team === undefined ? 'S' : 'M'] as const).map(category => {
             const active = selected === category || category === 'pending' && selected === 'awaiting'
-            const label = category === 'pending' ? '裁决' : category
+            const label = category === 'pending' ? '裁决' : category === 'M' ? '成员' : category
             return h('button', { key: category, type: 'button', 'aria-label': '切换到' + label, 'aria-pressed': active,
               style: { ...inputTextButtonStyle, color: INPUT_DISCLOSURES[category].color, fontWeight: active ? 700 : 400 }, onClick: () => select(category) }, (active ? '✓ ' : '') + label)
           })),
         (selected === 'pending' || selected === 'awaiting') && needsRecordCheck(records) ? entrance('awaiting', '记录核对') : null,
         h('span', { style: { flex: 1 } }),
         h(Button, { variant: 'ghost', 'aria-label': '关闭详情', onClick: close }, '关闭详情')),
-      selected === 'T' ? inputTicketDetails(view) : selected === 'S' ? inputRunningDetails(view, { ...props, observer, ...(navigation === undefined ? {} : { subagentNavigation: navigation }) })
+      selected === 'T' ? inputTicketDetails(view) : selected === 'S' || selected === 'M' ? h('div', null,
+        selected === 'M' && team !== undefined ? h(TeamMembers, { team }) : null,
+        selected === 'M' ? h('details', null, h('summary', null, 'S 在跑诊断'), inputRunningDetails(view, { ...props, observer, ...(navigation === undefined ? {} : { subagentNavigation: navigation }) }))
+          : inputRunningDetails(view, { ...props, observer, ...(navigation === undefined ? {} : { subagentNavigation: navigation }) }))
         : h('div', null, h(OwnerDecisionPolicyPanel, { view, observer: policyObserver, source: props.recommendationPolicy, display: 'inputSummary' }),
           inputDecisionDetails(view, selected, selection!.decisionKeys, decisionTemplateAccess({ ...props, observer }, view, 'inputSummary', () => currentInput(view)),
             { expanded: selection!.expandedKeys, toggle: (decisionKey, open) => {
@@ -1799,6 +1814,15 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
               setReading(previous => previous?.identity === identity && previous.category === selected && previous.expandedKeys.includes(decisionKey) !== open
                 ? { ...previous, expandedKeys: open ? [...previous.expandedKeys, decisionKey] : previous.expandedKeys.filter(key => key !== decisionKey) } : previous)
             } })))))
+}
+
+function TeamMembers({ team }: { readonly team: NonNullable<Extract<ClientSessionSnapshot['team'], { role: 'lead' }>> }): ReactElement {
+  return h('div', { 'aria-label': '负责中成员与共享任务' },
+    diagnostic(teamMemberCountText(team) + ' · 按进行中任务的非 Lead 负责人去重，不是在线人数或配额。'),
+    team.members === undefined ? diagnostic('成员详情未知。') :
+      h('ul', null, ...team.members.map(row => h('li', { key: row.ownerId, title: row.ownerId },
+        (row.name ?? row.ownerId) + '：' + row.taskIds.join('、') + (row.omittedTasks ? ' · 另有 ' + row.omittedTasks + ' 项' : '')))),
+    team.omittedMembers ? diagnostic('另有 ' + team.omittedMembers + ' 位负责人；完整分工请看原生任务板。') : null)
 }
 
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
@@ -1919,12 +1943,14 @@ export function Details(props: DetailsProps & { readonly summaryIdentity?: strin
   const current = observation.status === 'ready' && observation.value.sessionId === props.sessionId && observer.sessionId === props.sessionId
     && (props.summaryIdentity === undefined || summaryReadingIdentity(observation.value) === props.summaryIdentity) ? observation.value : null
   const readIdentity = JSON.stringify([key, props.sessionId, observer.sessionId, current === null ? null : summaryReadingIdentity(current), current?.policyGrants.revision, current?.records?.scope,
-    current?.policy.display.rightPanel, current !== null && inputRecords(current) !== null])
+    current?.policy.display.rightPanel, current !== null && inputRecords(current) !== null, current?.team?.role ?? null])
   const [reading, setReading] = useState<{ readonly identity: string; readonly key: string | null }>({ identity: readIdentity, key: null })
   if (reading.identity !== readIdentity) setReading({ identity: readIdentity, key: null })
   if (current?.policy.collaborationEnabled !== true) return null
   const view = current
   if (!view.policy.display.rightPanel) return h('section', { style: panelStyle }, diagnostic('右侧显示已关闭；账本和模型消费不受影响。'))
+  const hint = teamInputHint(view.team)
+  if (hint !== null) return h('section', { style: panelStyle, 'aria-label': '协作详情' }, diagnostic(hint))
   const records = inputRecords(view)
   const decisions = records === null || !Array.isArray(records.decisions) ? [] : uniqueDecisionRecords(records.decisions)
 
@@ -1952,7 +1978,9 @@ export function Details(props: DetailsProps & { readonly summaryIdentity?: strin
         records.tickets.filter(ticket => ticket.workflowId === workflow.workflowId).map(ticket => h('article', { key: ticket.localTicketId }, h('strong', null, ticket.value.title), pretty(ticket.value))))),
       h(DecisionQueues, { key: readIdentity, view, template: decisionTemplateAccess({ ...props, observer }, view, 'rightPanel'), edit: (decision: DecisionRecord) => setReading({ identity: readIdentity, key: decisionRecordKey(decision) }) })),
     reader,
-    h('h4', null, '双窗口（实例范围，观测）'), h(WindowProjection, { view }),
+    view.team?.role === 'lead' ? h('div', null, h('h4', null, 'T 票窗口与负责中成员'), inputTicketDetails(view), h(TeamMembers, { team: view.team }),
+      h('details', null, h('summary', null, 'S 在跑诊断与窗口技术数据'), h(WindowProjection, { view })))
+      : h('div', null, h('h4', null, '双窗口（实例范围，观测）'), h(WindowProjection, { view })),
     h(WorktreeBindingsPanel, { key: props.sessionId + ':bindings', view, remote: props.remote, refresh: observer.refresh }),
     h(WorktreeObservationsPanel, { key: props.sessionId + ':observations', view, remote: props.remote, refresh: observer.refresh }),
     h('details', null, h('summary', null, '旧资源记录（仅只读，不提供创建/实际退役入口）'), ResourceProjection({ view })),

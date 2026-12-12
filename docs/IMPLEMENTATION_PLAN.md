@@ -4,6 +4,21 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="team-v1-plan"></a>
+
+## Team 首版（2026-12-12，源码已实现，未发布或安装）
+
+按[已采纳的范围](<DESIGN.md#team-v1>)和[执行单](<TEAM_MODE_PLAN.md>)推进。实施基线为本插件 `0.24.0-alpha.15`（`d3187c2`，DSH `0.3.0-alpha.1`）或已包含该提交的兼容版本；不要在旧版重做逐票收口。
+
+- [x] 识别原生 Team 与角色；从当前任务板算 M，未知和 0 分开。
+- [x] 分开成员和 Lead 的模型输入与工具权限；改为整票交回、Lead 验收和集中裁决指引。
+- [x] 在主摘要和详情接入成员视图，保留非 Team 行为和 S 诊断。
+- [x] 跑[四项关键检查与一次交接走查](<TEAM_MODE_PLAN.md#checks>)，通过 Host/Web 构建并核对生成物差异。
+
+交接走查使用 DSH 0.3.0-alpha.1 原生 Team 任务转换及内存会话；用户答复回传和集成验收动作由测试模拟，不代表模型执行或当前 Web 已生效。
+
+不要求复杂 TDD、先红后绿或多轮独立审计。旧批次的发布、安装和测试活动不是本批任务。
+
 <a id="dsh-030-alpha1-gates"></a>
 
 ## DSH 0.3.0-alpha.1：隔离适配与发版门禁

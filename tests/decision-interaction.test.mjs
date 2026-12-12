@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fixture, mountedFixture, core, caller, operator, signal, policy, workflow, loadSDK } from './fixtures/runtime-host.mjs'
+import { fixture, mountedFixture, actualAgent, core, caller, operator, signal, policy, teamFixture, ticket, workflow, loadSDK } from './fixtures/runtime-host.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
 const factsFrom = text => JSON.parse(text.split('Current runtime facts (null means unavailable/unknown, not zero):\n')[1])
@@ -9,6 +10,70 @@ const textFrom = messages => {
   return messages[0].content[0].text
 }
 const modePolicy = mode => policy(undefined, { pendingDecisions: { enabled: true, interactionMode: mode } })
+
+test('Team v1 preserves native messages and requires explicit handoff, decision relay and acceptance',
+  { skip: !process.env.DSH_CONTROLS_HOST_ROOT }, async t => {
+  const { TeamService } = await loadSDK('@deepseek-ai/dsh-agent-team')
+  const f = await mountedFixture(t, { async configureBeforeMount(input) {
+    const { ctx, root, agents } = input
+    for (const id of ['replacement', 'independent']) agents.set(id, actualAgent(id, { parent: root.id, managed: true }))
+    root.session = createTestSession(root.id, [], root.session.header)
+    teamFixture(input, { native: true })
+    ctx.provide('sessions', { get: id => agents.get(id)?.session, flush: async () => true })
+    ctx.provide('sessionPersistence', {})
+    ctx.provide('sessionProjections', { async register(definition) {
+      return { stateOf: session => [...session.ownEvents()].reduce(definition.apply, definition.init(session.header, 0)) }
+    } })
+    await ctx.plugin(TeamService, {})
+  } })
+  const { root, child, runtime, ctx } = f
+  const base = modePolicy('async-decision')
+  await f.saveEnabledFixturePolicy({ ...base, defaults: { ...base.defaults, display: { inputSummary: true } } })
+  const rootCaller = caller(root.id)
+  const write = (expectedRevision, command) => runtime.applyInstrument(rootCaller, root.id, { workflowId: 'flow', expectedRevision, ...command }, signal())
+  await write(0, { action: 'put-workflow', operationId: 'flow', value: workflow })
+  await write(1, { action: 'put-ticket', operationId: 'A', localTicketId: 'A', value: ticket() })
+  await write(2, { action: 'put-decision', operationId: 'question', decisionId: 'question', value: { question: 'Use A1 or A2?', status: 'open', pending: true, addressee: { kind: 'user' }, ticketIds: ['A'] } })
+  await runtime.applyTicketWindow(rootCaller, root.id, { operationId: 'hold-A', action: 'reserve', workflowId: 'flow', localTicketId: 'A' }, signal())
+  const team = ctx.get('agentTeams')
+  await team.setEnabled(root, true)
+  const make = (subject, blockedBy = []) => team.createTask(root, { subject, description: subject, blockedBy })
+  let a = await make('A')
+  const b = await make('B', [a.id]), c = await make('C')
+  const update = (actor, row, action, extra = {}) => team.updateTask(actor, { taskId: row.id, expectedRevision: row.revision, action, ...extra })
+  a = await update(root, a, 'reassign', { owner: child.id })
+  const question = createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: child.id, stopReason: 'completed', summary: 'Question' }, content: [{ type: 'text', text: 'A is waiting for an A1/A2 decision.' }] })
+  await update(f.agents.get('independent'), c, 'claim')
+  assert.equal(team.getTask(root, c.id).status, 'in_progress', 'independent C can continue while A is waiting')
+  assert.equal(team.getTask(root, b.id).ready, false)
+  const pendingBefore = await runtime.readInputProgress(operator, root.id, signal())
+  a = await update(root, a, 'reassign', { owner: 'replacement' })
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Use A1.' }] })
+  const relays = []
+  // Simulate Lead following the guidance. The plugin does not send on its own.
+  relays.push([team.getTask(root, a.id).ownerId, user.content[0].text])
+  assert.deepEqual(relays, [['replacement', 'Use A1.']])
+  const candidate = createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'replacement', stopReason: 'completed', summary: 'Candidate' }, content: [{ type: 'text', text: 'Candidate abc, baseline def, tests passed, no open issues.' }] })
+  const messages = [question, user, candidate]
+  const decision = await ctx.waterfall('agent/pre-step', { agent: root, messages, turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages }))
+  assert.deepEqual(decision.messages.slice(0, 3), messages)
+  const text = textFrom(decision.messages.slice(3))
+  assert.match(text, /transfer the shared task to yourself and keep it in_progress/)
+  assert.match(text, /verify the current responsible member and explicitly relay the answer/)
+  assert.match(text, /Only after integration .* and acceptance checks/)
+  const pendingAfter = await runtime.readInputProgress(operator, root.id, signal())
+  assert.equal(pendingAfter.windows.T.used, pendingBefore.windows.T.used)
+  assert.equal(pendingAfter.records.summary.pendingUserDecisionCount, 1, 'guidance does not write an answer or close a record')
+  assert.equal(team.getTask(root, a.id).ownerId, 'replacement', 'notices do not auto-transfer the task')
+  a = await update(root, a, 'reassign', { owner: root.id })
+  assert.equal(a.status, 'in_progress')
+  await assert.rejects(update(child, b, 'claim'), { code: 'TEAM_TASK_BLOCKED' })
+  // Stand in for a Lead that has verified the actual integration and acceptance.
+  await update(root, a, 'complete')
+  assert.equal(team.getTask(root, b.id).ready, true)
+  assert.equal((await update(child, b, 'claim')).ownerId, child.id)
+  assert.equal((await runtime.readInputProgress(operator, root.id, signal())).windows.T.used, 1, 'native completion never releases T')
+})
 
 // Public Runtime save/read/preStep seams fixed by the accepted interaction contract.
 // Source-only integration: no model, Profile installation or GUI is exercised.

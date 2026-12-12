@@ -17,6 +17,36 @@ function progress(view) {
     windows: null, health: [{ scope: 'windows', status: 'unknown', reason: 'fixture-windows-unavailable' }] }
 }
 
+test('Team v1 compact and expanded views agree, then return to S without stale member details', { skip: !hostRoot }, async t => {
+  const view = snapshot('native-owner')
+  const usage = (used, capacity) => ({ used, capacity, available: capacity - used, overcommitted: false, overage: 0, gap: capacity - used })
+  view.windows = { instance: view.instance, scope: { kind: 'coordinator' }, T: usage(1, 2), S: { ...usage(1, 3), countKnown: true, depth: null }, tickets: [], executions: [] }
+  view.team = { role: 'lead', used: 2, members: [{ ownerId: 'alpha', name: '甲', taskIds: ['task-1', 'task-2'], omittedTasks: 0 }, { ownerId: 'beta', name: '乙', taskIds: ['task-3'], omittedTasks: 0 }], omittedMembers: 0 }
+  let current = view
+  const f = await mount(t, { view, components: [0, 3], readInputProgress: async () => ok({ ...progress(current), windows: { T: current.windows.T, S: current.windows.S }, health: [],
+    ...(current.team === undefined ? {} : { team: { role: 'lead', used: current.team.used } }) }) })
+  const composer = f.container.querySelector('textarea'); composer.value = '未发送草稿'; composer.focus()
+  const section = () => f.container.querySelector('[aria-label="协作进度摘要"]')
+  const member = () => section().querySelector('[data-input-entrance="M"]')
+  const detail = () => section().querySelector('[aria-label="团队成员详情"]')
+  const count = () => [section().querySelector('[data-input-entrance="T"]').textContent, member().textContent]
+  assert.deepEqual(count(), ['T 1/2', '成员 2'])
+  assert.equal(section().querySelector('[data-input-entrance="S"]'), null)
+  await React.act(async () => member().click())
+  assert.deepEqual(count(), ['T 1/2', '成员 2'])
+  assert.match(detail()?.textContent ?? '', /甲：task-1、task-2/)
+  assert.match(detail().querySelector('details > summary').textContent, /S 在跑诊断/)
+  const { team: _, ...ordinary } = view
+  current = f.initial.view = ordinary
+  await f.refresh()
+  assert.equal(detail(), null)
+  assert.equal(member(), null)
+  assert.equal(section().querySelector('[data-input-entrance="S"]')?.textContent, 'S 1/3')
+  assert.doesNotMatch(section().textContent, /甲|task-1/)
+  assert.equal(composer.value, '未发送草稿')
+  assert.strictEqual(composer.ownerDocument.activeElement, composer)
+})
+
 test('native collapsed progress uses only the bounded current projection; explicit open and close control the full read', { skip: !hostRoot }, async t => {
   const view = snapshot(), calls = []
   const f = await mount(t, { view, components: [0], fullMode: 'pending', readInputProgress: async (id, signal) => {

@@ -42,8 +42,37 @@ export interface NativeStopRow {
   /** Trees this child created with the native tool, so one terminal item also names its trees. */
   readonly createdWorktrees?: readonly { readonly path: string; readonly branch: string; readonly businessState: 'open' | 'cleaned' }[]
 }
+/** Omitted by older Hosts and by verified ordinary Sessions. */
+export type TeamSummary = { readonly role: 'member' | 'unknown' } | {
+  readonly role: 'lead'; readonly used: number | null
+  readonly members?: readonly { readonly ownerId: string; readonly name: string | null; readonly taskIds: readonly string[]; readonly omittedTasks: number }[]
+  readonly omittedMembers?: number
+}
+export function parseTeamSummary(value: unknown, detail: boolean): TeamSummary | undefined {
+  if (value === undefined) return undefined
+  const row = record(value, 'team summary', ['role', 'used', 'members', 'omittedMembers'])
+  if (row.role === 'member' || row.role === 'unknown') {
+    record(row, 'team role', ['role']); return { role: row.role }
+  }
+  if (row.role !== 'lead') invalid('invalid team role')
+  const used = row.used === null ? null : revision(row.used, 'team member count')
+  if (row.members === undefined && row.omittedMembers === undefined) return { role: 'lead', used }
+  if (!detail || used === null) invalid('unexpected team member details')
+  const omittedMembers = revision(row.omittedMembers, 'omitted team members')
+  const members = summaryArray(row.members, 'team members', 16).map(value => {
+    const member = record(value, 'team member', ['ownerId', 'name', 'taskIds', 'omittedTasks'])
+    const taskIds = summaryArray(member.taskIds, 'team tasks', 12).map(task => id(task, 'team task ID'))
+    if (taskIds.length === 0 || new Set(taskIds).size !== taskIds.length) invalid('inconsistent team tasks')
+    const name = member.name
+    if (name !== null && (typeof name !== 'string' || name.length > 160)) invalid('invalid team member name')
+    return { ownerId: id(member.ownerId, 'team member ID'), name, taskIds, omittedTasks: revision(member.omittedTasks, 'omitted team tasks') }
+  })
+  if (members.length + omittedMembers !== used || new Set(members.map(member => member.ownerId)).size !== members.length) invalid('inconsistent team member count')
+  return { role: 'lead', used, members, omittedMembers }
+}
 export interface RuntimeSnapshot {
   readonly sessionId: string
+  readonly team?: TeamSummary
   readonly caller: HostCaller
   readonly policyGrants: PolicyGrants
   readonly instance: InstrumentInstance
@@ -181,6 +210,7 @@ export interface InputProgressRecords {
   readonly needsRecordCheck: boolean
 }
 export interface InputProgress extends Pick<SessionSummary, 'sessionId' | 'caller' | 'instance' | 'policy'> {
+  readonly team?: TeamSummary
   readonly policyGrants: { readonly revision: number }
   readonly scope: InstrumentScope
   readonly records: InputProgressRecords | null
@@ -201,8 +231,11 @@ function parseProgressUsage(row: Record<string, unknown>): WindowUsage {
     overcommitted: boolean(row.overcommitted, 'progress overcommitted'), overage: nonnegative(row.overage), gap }
 }
 export function parseInputProgress(value: unknown): InputProgress {
-  const raw = record(value, 'input progress', ['sessionId', 'caller', 'instance', 'policy', 'policyGrants', 'scope', 'records', 'windows', 'ownerDecisionPolicy', 'health'])
+  const raw = record(value, 'input progress', ['sessionId', 'caller', 'instance', 'policy', 'policyGrants', 'scope', 'records', 'windows', 'ownerDecisionPolicy', 'health', 'team'])
   const identity = parseSummaryIdentity(raw)
+  const team = parseTeamSummary(raw.team, false)
+  if (team?.role === 'lead' && identity.sessionId !== identity.instance.ownerSessionId
+    || team?.role === 'member' && identity.sessionId === identity.instance.ownerSessionId) invalid('team role and session identity disagree')
   if (!identity.policy.collaborationEnabled || !identity.policy.display.inputSummary) invalid('input progress requires current display permission')
   const grants = record(raw.policyGrants, 'progress grants', ['revision'])
   const policyGrants = { revision: revision(grants.revision, 'progress grant revision') }
@@ -275,7 +308,8 @@ export function parseInputProgress(value: unknown): InputProgress {
   })
   if ((records === null ? 1 : 0) !== health.filter(h => h.scope === 'records').length
     || (windows === null ? 1 : 0) !== health.filter(h => h.scope === 'windows').length) invalid('inconsistent progress coverage')
-  const result: InputProgress = { ...identity, policyGrants, scope, records, windows, ...(ownerDecisionPolicy === undefined ? {} : { ownerDecisionPolicy }), health }
+  if ((team?.role === 'member' || team?.role === 'unknown') && (records !== null || windows !== null || ownerDecisionPolicy !== undefined)) invalid('unexpected team instrument data')
+  const result: InputProgress = { ...identity, policyGrants, scope, records, windows, ...(ownerDecisionPolicy === undefined ? {} : { ownerDecisionPolicy }), health, ...(team === undefined ? {} : { team }) }
   // Exact JSON payload bytes, not a cap on transport framing or cold storage validation.
   const json = JSON.stringify(result)
   if (json.length > INPUT_PROGRESS_RESPONSE_LIMIT || new TextEncoder().encode(json).byteLength > INPUT_PROGRESS_RESPONSE_LIMIT) invalid('input-progress-response-budget-exceeded')

@@ -60,8 +60,24 @@ export interface NativeStopRow {
         readonly businessState: 'open' | 'cleaned';
     }[];
 }
+/** Omitted by older Hosts and by verified ordinary Sessions. */
+export type TeamSummary = {
+    readonly role: 'member' | 'unknown';
+} | {
+    readonly role: 'lead';
+    readonly used: number | null;
+    readonly members?: readonly {
+        readonly ownerId: string;
+        readonly name: string | null;
+        readonly taskIds: readonly string[];
+        readonly omittedTasks: number;
+    }[];
+    readonly omittedMembers?: number;
+};
+export declare function parseTeamSummary(value: unknown, detail: boolean): TeamSummary | undefined;
 export interface RuntimeSnapshot {
     readonly sessionId: string;
+    readonly team?: TeamSummary;
     readonly caller: HostCaller;
     readonly policyGrants: PolicyGrants;
     readonly instance: InstrumentInstance;
@@ -177,6 +193,7 @@ export interface InputProgressRecords {
     readonly needsRecordCheck: boolean;
 }
 export interface InputProgress extends Pick<SessionSummary, 'sessionId' | 'caller' | 'instance' | 'policy'> {
+    readonly team?: TeamSummary;
     readonly policyGrants: {
         readonly revision: number;
     };

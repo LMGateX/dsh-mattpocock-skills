@@ -3,9 +3,14 @@ import type { CSSProperties, ReactElement } from 'react'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { workflowReferenceSummaryLine } from './client-task-progress.js'
 import { parseInputProgress } from './controls/remote-contract.js'
-import type { InputProgress } from './controls/remote-contract.js'
+import type { InputProgress, TeamSummary } from './controls/remote-contract.js'
 
-export type InputProgressChoice = 'T' | 'S' | 'pending' | 'awaiting'
+export type InputProgressChoice = 'T' | 'S' | 'M' | 'pending' | 'awaiting'
+export const teamMemberCountText = (team: Extract<TeamSummary, { role: 'lead' }>): string => '成员 ' + (team.used ?? '未知')
+export function teamInputHint(team: TeamSummary | undefined): string | null {
+  if (team?.role === 'member') return '团队成员：请使用原生共享任务和消息，票窗口与裁决在主会话处理。'
+  return team?.role === 'unknown' ? '团队角色未知；不显示旧窗口或裁决。' : null
+}
 export type ReadInputProgress = (sessionId: string, signal: AbortSignal) => Promise<RemoteResult<InputProgress>>
 type ProgressStatus = { state: 'ready'; value: InputProgress } | { state: 'loading' | 'unavailable' | 'unsupported' }
 const LOADING: ProgressStatus = { state: 'loading' }
@@ -89,6 +94,8 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
     h('p', { role: 'status' }, props.status.state === 'loading' ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'),
     props.status.state === 'unavailable' ? h('button', { type: 'button', 'aria-label': '查看完整协作摘要', style: props.buttonStyle, onClick: props.showFull }, '查看完整协作摘要') : null))
   const { value } = props.status
+  const hint = teamInputHint(value.team)
+  if (hint !== null) return section(h('p', { role: 'status' }, hint))
   const data = value.records, summary = data?.summary, windows = value.windows
   const count = (n: number | undefined): string => n === undefined ? '未知' : String(n)
   const pick = (choice: InputProgressChoice, text: string, label = props.labels[choice].entrance): ReactElement =>
@@ -115,7 +122,7 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
         h('span', null, '任务引用 ' + summary.totalTaskReferences + ' · 旧票 ' + summary.totalTickets + '（业务报告） · ' + (summary.countingScope === 'assignment' ? '当前分配范围统计' : '当前实例统计')),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
         pending === 0 ? pick('pending', '裁决设置', '裁决设置') : pick('pending', '待你裁决 ' + count(pending)),
-        windowEntry('T'), windowEntry('S'),
+        windowEntry('T'), value.team?.role === 'lead' ? pick('M', teamMemberCountText(value.team)) : windowEntry('S'),
         policy?.status === 'active' ? h('span', { 'data-recommendation-policy': 'active',
           title: '推荐支持预授权已启用' + (policy.expiresAt === null ? ' · 持续生效' : ''),
           'aria-label': '推荐支持预授权已启用' + (policy.expiresAt === null ? '（持续生效）' : ''),

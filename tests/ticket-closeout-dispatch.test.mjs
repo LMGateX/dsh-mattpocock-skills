@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actualAgent, caller, mountedFixture, policy, sdk, signal, ticket, workflow } from './fixtures/runtime-host.mjs'
+import { actualAgent, caller, mountedFixture, operator, policy, sdk, signal, teamFixture, ticket, workflow } from './fixtures/runtime-host.mjs'
 import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const factsMarker = 'Current runtime facts (null means unavailable/unknown, not zero):\n'
@@ -11,7 +11,7 @@ const propose = (f, step, messages = [], agent = f.root) => f.ctx.waterfall('age
   { agent, messages, turn: 1, step, signal: signal() }, async () => ({ kind: 'enter', messages }))
 const confirm = (f, message) => f.root.session.append('user/message', message, { surfaceOp: 'append' })
 
-async function ready(t, lister = { async listDescendants() { return [] } }) {
+async function ready(t, lister = { async listDescendants() { return [] } }, configureTeam) {
   const f = await mountedFixture(t, { delegate: true, async configureBeforeMount({ ctx, agents, root, child }) {
     const sibling = actualAgent('sibling', { parent: 'root', managed: true })
     const spare = actualAgent('spare', { parent: 'root', managed: true })
@@ -23,8 +23,9 @@ async function ready(t, lister = { async listDescendants() { return [] } }) {
       agent.status = agent === child ? 'running' : 'idle'
     }
     if (lister !== null) ctx.provide('subagents', lister)
+    configureTeam?.({ ctx, agents, root, child })
   } })
-  await f.saveEnabledFixturePolicy(policy())
+  await f.saveEnabledFixturePolicy(configureTeam === undefined ? policy() : policy(undefined, { display: { inputSummary: true } }))
   const root = caller('root')
   const write = (expectedRevision, command) => f.runtime.applyInstrument(root, 'root', { workflowId: 'flow', expectedRevision, ...command }, signal())
   await write(0, { action: 'put-workflow', operationId: 'flow', value: workflow })
@@ -38,6 +39,55 @@ async function ready(t, lister = { async listDescendants() { return [] } }) {
 }
 
 const dispatchRows = message => facts(message).ticketCloseout.rows.map(row => [row.workflowId, row.localTicketId, row.generation, row.runningCoverage])
+
+test('Team v1 counts distinct responsible members and refreshes same-count reassignments', async t => {
+  const task = (id, ownerId, status = 'in_progress') => ({ id, ownerId, status, revision: 1, description: 'do not copy this task body' })
+  let board
+  const firstTasks = [task('task-1', 'child'), task('task-2', 'child'), task('task-3', 'sibling'), task('task-4', 'root'), task('task-5', 'spare', 'completed')]
+  const f = await ready(t, null, host => { board = teamFixture(host, { tasks: firstTasks }) })
+  const read = () => f.runtime.readInputProgress(operator, 'root', signal())
+  const [first] = owned(await propose(f, 1))
+  assert.deepEqual(facts(first).team, { role: 'lead', used: 2 })
+  assert.equal(facts(first).windows.runningDiagnostic.count, 1)
+  assert.deepEqual(dispatchRows(first).find(row => row[1] === 'B'), ['flow', 'B', 1, 'unknown'])
+  assert.doesNotMatch(body(first), /do not copy this task body|Root closeout:/)
+  assert.deepEqual((await read()).team, { role: 'lead', used: 2 })
+  const detail = await f.runtime.readSession(operator, 'root', signal())
+  assert.deepEqual(detail.team.members.map(row => [row.ownerId, row.taskIds]), [['child', ['task-1', 'task-2']], ['sibling', ['task-3']]])
+  confirm(f, first)
+  const sameCount = firstTasks.map(row => row.id === 'task-3' ? { ...row, ownerId: 'spare', revision: 2 } : row)
+  board.setTasks(sameCount)
+  const [changed] = owned(await propose(f, 2))
+  assert.notEqual(changed?.id, undefined, 'the same M with a different assignee delivers once')
+  assert.equal(facts(changed).team.used, 2)
+  confirm(f, changed)
+  board.setTasks(sameCount.map(row => ({ ...row, revision: row.revision + 1 })))
+  assert.deepEqual(owned(await propose(f, 3)), [], 'revision-only changes do not redeliver')
+  board.setTasks([])
+  assert.equal((await read()).team.used, 0)
+  const [empty] = owned(await propose(f, 4))
+  assert.equal(facts(empty).team.used, 0); confirm(f, empty)
+  board.unavailable = true
+  board.setTasks([])
+  const [unknown] = owned(await propose(f, 5))
+  assert.deepEqual(facts(unknown).team, { role: 'lead', used: null })
+  const unavailable = await read()
+  assert.equal(unavailable.team.used, null)
+  assert.equal(unavailable.windows.T.used, 2)
+  confirm(f, unknown)
+  board.unavailable = false; board.setTasks(firstTasks)
+  const peer = sdk.createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Preserve this message.' }] })
+  t.after(f.ctx.on('agent/pre-step', async ({ step }, next) => {
+    const decision = await next()
+    if (step !== 6) return decision
+    const messages = decision.messages.slice()
+    assert.equal(messages.length, 2)
+    board.setTasks(sameCount)
+    return { ...decision, messages }
+  }, { prepend: true }))
+  assert.deepEqual([...((await propose(f, 6, [peer])).messages)], [peer], 'late same-count reassignment fences the candidate, not native input')
+  assert.equal(owned(await propose(f, 7)).length, 1, 'the next request can publish the new board')
+})
 
 test('the admitted native settlement prioritizes a same-count change in per-ticket running coverage', async t => {
   const f = await ready(t)

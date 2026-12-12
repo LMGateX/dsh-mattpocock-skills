@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actualAgent, createRuntime, host, loadSDK, mountedFixture, operator, policy, sdk, signal } from './fixtures/runtime-host.mjs'
+import { actualAgent, caller, createRuntime, host, loadSDK, mountedFixture, operator, policy, sdk, signal, teamFixture, ticket, workflow } from './fixtures/runtime-host.mjs'
 import { operatorPeer } from './fixtures/peer.mjs'
 import { executeRegistryTool } from './fixtures/nested-tool.mjs'
 
@@ -8,6 +8,72 @@ const installedHost = { skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'set DSH_CO
 const capture = (ctx, agent) => sdk.ToolStep.capture(ctx.tools, agent)
 const owned = step => step.declarations.map(t => t.name).filter(name => name.startsWith('mattpocock_'))
 const execute = (ctx, agent, toolStep) => executeRegistryTool(ctx, { name: 'mattpocock_controls', arguments: { request: { action: 'read' } }, callId: 'silent-controls', agent, signal: signal(), toolStep }, loadSDK)
+
+test('Team v1 silences authorized descendants, rejects stale calls and restores ordinary behavior', installedHost, async t => {
+  let board, nested, fork
+  const f = await mountedFixture(t, { configureBeforeMount(input) {
+    nested = actualAgent('nested', { parent: 'child', managed: true })
+    fork = actualAgent('ordinary-fork', { parent: 'root' })
+    input.agents.set(nested.id, nested); input.agents.set(fork.id, fork)
+    input.child.status = 'running'; nested.status = 'idle'
+    board = teamFixture(input, { enabled: false, tasks: [{ id: 'task-1', ownerId: 'child', status: 'in_progress' }] })
+    input.ctx.tools.register(sdk.defineTool({ name: 'test_native_team', description: 'Unrelated native tool remains available.', parameters: {},
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }, execute: () => 'native' }))
+  } })
+  const { ctx, runtime, root, child } = f
+  const intent = policy(undefined, { display: { inputSummary: true } })
+  await f.saveEnabledFixturePolicy(intent)
+  await runtime.created(caller(fork.id), signal(), fork)
+  await runtime.applyInstrument(caller(root.id), root.id, { action: 'put-workflow', workflowId: 'flow', expectedRevision: 0, operationId: 'flow', value: workflow }, signal())
+  await runtime.applyInstrument(caller(root.id), root.id, { action: 'put-ticket', workflowId: 'flow', localTicketId: 'A', expectedRevision: 1, operationId: 'ticket', value: ticket() }, signal())
+  await runtime.applyTicketWindow(caller(root.id), root.id, { action: 'reserve', workflowId: 'flow', localTicketId: 'A', operationId: 'hold-A' }, signal())
+  await runtime.assign(caller(root.id), { sessionId: child.id, workflowId: 'flow', ticketIds: ['A'] }, signal())
+  await runtime.assign(caller(child.id), { sessionId: nested.id, workflowId: 'flow', ticketIds: ['A'] }, signal())
+  const pre = (agent, step, messages = []) => ctx.waterfall('agent/pre-step', { agent, turn: 1, step, signal: signal() }, async () => ({ kind: 'enter', messages }))
+  const old = capture(ctx, child)
+  assert.ok(owned(old).includes('mattpocock_record'))
+  const ordinary = await f.execute('mattpocock_record', { request: { action: 'read' } }, child)
+  assert.notEqual(ordinary.isError, true, ordinary.error?.message)
+  assert.equal((await pre(child, 1)).messages.filter(message => message.source.kind === 'mattpocock-controls').length, 1)
+  board.setMode(true)
+  const readsBeforeMemberUse = board.reads
+  for (const agent of [child, nested]) {
+    const step = capture(ctx, agent)
+    assert.deepEqual(owned(step), [])
+    assert.ok(step.declarations.some(tool => tool.name === 'test_native_team'))
+    const prompt = await ctx.systemPrompt.assemble({ scope: agent, agent, toolStep: step, signal: signal(), modelSelection: { provider: 'test', model: 'test' } })
+    assert.doesNotMatch(JSON.stringify(prompt), /mattpocock_record|Collaboration instruments/)
+    assert.deepEqual((await pre(agent, 2)).messages, [])
+  }
+  const capturedRead = await executeRegistryTool(ctx, { name: 'mattpocock_record', arguments: { request: { action: 'read' } }, callId: 'team-stale-record', agent: child, signal: signal(), toolStep: old }, loadSDK)
+  assert.equal(capturedRead.isError, true, 'pinned record overview must not leak T/S')
+  const writes = await executeRegistryTool(ctx, { name: 'mattpocock_window', arguments: { request: { action: 'release', workflowId: 'flow', localTicketId: 'A', generation: 1, operationId: 'stale-release' } }, callId: 'team-stale-window', agent: child, signal: signal(), toolStep: old }, loadSDK)
+  assert.equal(writes.isError, true, 'captured plugin window surface is not authority')
+  const userRead = await runtime.readSession(operator, child.id, signal())
+  assert.equal(userRead.team.role, 'member'); assert.ok(userRead.records, 'operator keeps the existing authorized read')
+  const compact = await runtime.readInputProgress(operator, child.id, signal())
+  assert.deepEqual(compact.team, { role: 'member' }); assert.equal(compact.windows, null); assert.equal(compact.records, null)
+  assert.equal(board.reads, readsBeforeMemberUse, 'only a verified Lead read samples the board')
+  assert.equal((await runtime.readInputProgress(operator, fork.id, signal())).team, undefined)
+  assert.ok(owned(capture(ctx, root)).includes('mattpocock_record'))
+  const lead = await runtime.readSession(operator, root.id, signal())
+  assert.equal(lead.windows.T.used, 1, 'the captured release did not mutate T')
+  assert.equal(lead.windows.S.used, 1, 'native running observation remains available to Lead')
+  board.rootUnavailable = true
+  assert.deepEqual(owned(capture(ctx, child)), [])
+  assert.equal((await runtime.readInputProgress(operator, root.id, signal())).team.role, 'unknown')
+  board.rootUnavailable = false
+  board.setMode(false)
+  await pre(child, 3)
+  assert.ok(owned(capture(ctx, child)).includes('mattpocock_record'))
+  assert.notEqual((await f.execute('mattpocock_record', { request: { action: 'read' } }, child)).isError, true)
+  board.setMode(true)
+  await runtime.savePolicy(operator, { ...intent, extensionEnabled: false }, 1, signal())
+  for (const agent of [root, child]) {
+    assert.deepEqual(owned(capture(ctx, agent)), [])
+    assert.deepEqual((await pre(agent, 4)).messages, [])
+  }
+})
 
 test('settings turn off collaboration in existing owner and child tool sets without changing another workspace', installedHost, async t => {
   const wA = { id: 'A', path: '/a', status: async () => 'ok' }
