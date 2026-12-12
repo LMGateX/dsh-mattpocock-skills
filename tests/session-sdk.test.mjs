@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createTestSession, loadSDK, mountTestSession } from './fixtures/session-sdk.mjs'
+import { createTestSession, createTestSessionStore, loadSDK, mountTestSession } from './fixtures/session-sdk.mjs'
 
-const [{ Context }, { buildSessionHeader }, { Session, SessionStore }] = await Promise.all([
+const [{ Context }, { buildSessionHeader }, { Session }] = await Promise.all([
   loadSDK('@deepseek-ai/cordis'), loadSDK('@deepseek-ai/dsh-session'), loadSDK('@deepseek-ai/dsh-session-store'),
 ])
 
@@ -34,7 +34,7 @@ test('an explicitly empty fork keeps its tagged inherited marker', () => {
 })
 
 test('mounted fixture uses the exact native Store lifecycle and detaches at teardown', async t => {
-  const ctx = new Context(), store = new SessionStore(ctx), edges = []
+  const ctx = new Context(), store = createTestSessionStore(ctx), edges = []
   t.after(() => ctx.fiber.dispose())
   ctx.on('session/created', session => edges.push(['created', session]))
   ctx.on('session/event', (session, event) => edges.push(['event', session, event]))
@@ -48,4 +48,39 @@ test('mounted fixture uses the exact native Store lifecycle and detaches at tear
   assert.equal(store.get(session.id), undefined)
   assert.deepEqual(edges, [['created', session], ['event', session, event], ['disposed', session]])
   assert.throws(() => session.append('fixture/noop', {}), /cannot append outside a SessionStore/)
+})
+
+test('native Session data never forks through a replacement data service', {
+  skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'set DSH_CONTROLS_HOST_ROOT for the exact persisted data provider',
+}, async t => {
+  const { PersistedSessionDataService } = await loadSDK('@deepseek-ai/dsh-session-data-persisted')
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  // No persistence backend: native fork and validation still run, with no disk I/O.
+  const original = ctx.plugin(PersistedSessionDataService)
+  await original
+  const source = await ctx.sessionData.create('source')
+  const session = Session.fromData(source, { mode: 'create' })
+  session.append('turn/start', { turn: 1 })
+  const end = session.append('turn/end', { turn: 1, reason: 'completed' })
+  const first = await source.fork('before-unload', { at: end.seq })
+  assert.equal(first.inheritedEventCount, end.seq + 1)
+  assert.equal(first.snapshotEvents().at(-1).type, 'session/end-seed')
+  await first.close()
+  await original.dispose()
+
+  const replacements = []
+  class ReplacementDataService extends PersistedSessionDataService {
+    async createData(header, options) {
+      replacements.push(header.id)
+      return super.createData(header, options)
+    }
+  }
+  await ctx.plugin(ReplacementDataService)
+  const replacement = await ctx.sessionData.create('fresh')
+  await replacement.close()
+  await assert.rejects(source.fork('after-unload', { at: end.seq }), { code: 'SESSION_DATA_SERVICE_UNAVAILABLE' })
+  assert.deepEqual(replacements, ['fresh'], 'the expired data never delegates creation to its successor')
+  assert.equal(session.eventAt(end.seq), end, 'retained original history is still readable')
+  await source.close()
 })

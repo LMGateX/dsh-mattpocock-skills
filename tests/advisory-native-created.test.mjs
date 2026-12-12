@@ -19,10 +19,10 @@ test('unknown S storage cannot make serial observation reject an ordinary native
   let modelCalls = 0
   t.after(async () => { await ctx.fiber.dispose(); assert.equal(modelCalls, 0, 'the probe must never call a model') })
   new sdk.TypertRegistry(ctx)
-  new sdk.SessionStore(ctx)
   await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
+  new sdk.SessionStore(ctx)
   new sdk.SessionProjectionRegistry(ctx)
-  new sdk.SystemPrompt(ctx, {})
+  new sdk.SystemPrompt(ctx, sdk.SystemPrompt.Config({}))
   new sdk.ToolsService(ctx)
   await ctx.plugin(await loadSDK('@deepseek-ai/dsh-tool-registry-native'))
   ctx.provide('llm', {
@@ -33,7 +33,7 @@ test('unknown S storage cannot make serial observation reject an ordinary native
   // when the composition mounts a plugin. Constructing with `new` only publishes the
   // instance; mount the same public classes as plugins to obtain the real factory.
   await ctx.plugin(sdk.AgentRegistry)
-  await ctx.plugin(sdk.AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  await ctx.plugin(sdk.AgentLoop, { maxParallelToolCalls: 10 })
   await ctx.fiber.await()
   const parent = await ctx.agents.create({ sessionId: 'root', meta: { cwd: '/fixture' } })
   t.after(() => parent.dispose())

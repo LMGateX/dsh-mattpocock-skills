@@ -430,11 +430,12 @@ test('public SessionQuery and JSONL handle provide a real cold source proof, not
   const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
   const { SessionQueryEngine } = await loadSDK('@deepseek-ai/dsh-session-query')
   const jsonl = await loadSDK('@deepseek-ai/dsh-session-persistence-jsonl')
-  const ctx = new Context(), store = new SessionStore(ctx)
+  const ctx = new Context()
   const directory = await mkdtemp(join(tmpdir(), 'performance-host-identity-jsonl-'))
   const backend = ctx.plugin(typeof jsonl.apply === 'function' ? jsonl : jsonl.default, { root: directory, compression: 'none' }); await backend
   t.after(() => backend.dispose())
   await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
+  const store = new SessionStore(ctx)
   const query = new SessionQueryEngine(ctx)
   const source = createTestSession('old-child', [], { id: 'old-child', version: 4, createdAt: 0, cwd: '/fixture', isSeeded: false, origin: 'subagent', parentSession: 'root', delegationDepth: 1 })
   source.append('subagent/descriptor', { version: 3, mode: 'continuable', provider: 'spawn', label: 'fixture' })

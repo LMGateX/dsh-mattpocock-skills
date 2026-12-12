@@ -73,7 +73,7 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
   ctx.provide('sessionQuery', f.ctx.sessionQuery)
   if (workingDirectory) ctx.provide('workingDirectory', { async ensure() { return f.owner.session.header.cwd } })
   new sdk.TypertRegistry(ctx)
-  new sdk.SystemPrompt(ctx, {})
+  new sdk.SystemPrompt(ctx, sdk.SystemPrompt.Config({}))
   new sdk.ToolsService(ctx)
   const { NativeToolRegistry } = await load('@deepseek-ai/dsh-tools/pipeline')
   ctx.tools.setRoot(new NativeToolRegistry())
@@ -410,8 +410,8 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
     content: [{ type: 'text', text: `Peer context for ${name}` }], source: { kind: 'user' },
   })]))
   await ctx.plugin(sdk.TypertRegistry)
-  await ctx.plugin(sdk.SessionStore)
   await ctx.plugin((await load('@deepseek-ai/dsh-session-data-persisted')).default)
+  await ctx.plugin(sdk.SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(sdk.SystemPrompt, {})
@@ -459,7 +459,7 @@ test('installed PTC forwards native results and peer contexts, then publishes fr
       } else yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }())
-  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  await ctx.plugin(AgentLoop, { maxParallelToolCalls: 10 })
   ctx.provide('connection', { operator: operatorPeer(ctx), rpc: { intercept() { return async () => {} } } })
   const workspace = { id: 'W', path: '/fixture', status: async () => 'ok' }
   ctx.provide('workspaceRegistry', { get: id => id === workspace.id ? workspace : undefined, list: () => [workspace], resolveByPath: async path => path === workspace.path ? workspace : undefined })

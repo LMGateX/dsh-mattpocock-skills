@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { actualAgent, fixture, mountedFixture, loadSDK, caller, operator, signal, policy, workflow, ticket } from './fixtures/runtime-host.mjs'
-import { createTestSession, mountTestSession } from './fixtures/session-sdk.mjs'
+import { createTestSession, createTestSessionStore, mountTestSession } from './fixtures/session-sdk.mjs'
 
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
 async function ready(t, configure = () => {}, runtimeCreated) {
@@ -447,10 +447,9 @@ test('a new obligation is sent on the first successful read after timeout', asyn
 })
 
 test('a transport ACK does not supersede the visible actionable decision snapshot', async t => {
-  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
   const notices = []
   const f = await ready(t, async ({ ctx, root }) => {
-    const sessions = new SessionStore(ctx)
+    const sessions = createTestSessionStore(ctx)
     root.session = await mountTestSession(ctx, sessions, root.id, { cwd: '/fixture' })
     t.mock.method(sessions, 'flush', async session => { assert.equal(session, root.session); return true })
     root.steer = message => notices.push(message)

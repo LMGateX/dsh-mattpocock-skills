@@ -99,6 +99,7 @@ if (hostRoot) {
   const { ToolsService } = await load('@deepseek-ai/dsh-tools')
   const { default: SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt')
   const { SessionProjectionRegistry } = await load('@deepseek-ai/dsh-session-projection')
+  const { TestSessionDataService } = await import('./fixtures/session-sdk.mjs')
   const { AgentRegistry, agentCarrier } = await load('@deepseek-ai/dsh-agent')
   const { createUserMessage } = await load('@deepseek-ai/dsh-llm')
   const nativeSkill = await load('@deepseek-ai/dsh-tool-skill')
@@ -107,7 +108,7 @@ if (hostRoot) {
   async function nativeMount(channel, providerOptions) {
     const ctx = new Context()
     const fibers = []
-    for (const service of [SessionProjectionRegistry, SystemPrompt, ToolsService, SkillRegistry, AgentRegistry]) {
+    for (const service of [TestSessionDataService, SessionProjectionRegistry, SystemPrompt, ToolsService, SkillRegistry, AgentRegistry]) {
       const fiber = ctx.plugin(service)
       await fiber
       fibers.push(fiber)
@@ -134,7 +135,7 @@ if (hostRoot) {
     // factory, live AgentLoop, model or working-directory effects are needed.
     ctx.provide('workingDirectory', {
       async ensure(agent, signal) { signal?.throwIfAborted(); return agent.cwd },
-      environment() { return undefined }, // This fixture models a local checkout only.
+      host() { return undefined }, // This fixture models a local checkout only.
     })
     const loader = ctx.plugin(nativeSkill)
     await loader

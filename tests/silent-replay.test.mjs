@@ -3,7 +3,7 @@ import { createRequire, registerHooks } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { createTestSession, mountTestSession } from './fixtures/session-sdk.mjs'
+import { createTestSession, mountTestSession, TestSessionDataService } from './fixtures/session-sdk.mjs'
 
 const root = process.env.DSH_CONTROLS_HOST_ROOT
 const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for installed-host replay tests' }
@@ -12,9 +12,9 @@ if (root) {
   assert(isAbsolute(root))
   const require = createRequire(join(root, 'package.json'))
   load = name => import(pathToFileURL(require.resolve(name)).href)
-  assert.equal(require('./package.json').version, '0.2.3-alpha.4')
+  assert.equal(require('./package.json').version, '0.3.0-alpha.1')
   for (const name of ['dsh-session', 'dsh-session-store', 'dsh-session-data', 'dsh-session-projection', 'dsh-llm', 'dsh-system-prompt', 'dsh-tool-registry-ptc']) {
-    assert.equal(require(`@deepseek-ai/${name}/package.json`).version, '0.2.3-alpha.4')
+    assert.equal(require(`@deepseek-ai/${name}/package.json`).version, '0.3.0-alpha.1')
   }
   const source = new URL('../src/', import.meta.url).href
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -170,6 +170,7 @@ test('historical PTC replacement does not rewind real SystemPrompt admissions', 
   ])
   const ctx = new Context()
   t.after(() => ctx.fiber.dispose())
+  await ctx.plugin(TestSessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })

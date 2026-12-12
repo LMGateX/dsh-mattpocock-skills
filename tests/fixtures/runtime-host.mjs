@@ -62,9 +62,8 @@ export const host = await import('../../src/host.ts')
 export const { createRuntime } = await import('../../src/runtime.ts')
 export const loadSDK = name => import(pathToFileURL(sdkRequire.resolve(name)).href)
 const load = loadSDK
-// Session projections are a 0.2.2 host package. Dev dependencies intentionally stay on
-// the older line, so the no-host-root suite must not require a package that the empty
-// environment never uses; canonical host roots still load their own copy.
+// Only exact-Host composition probes mount Session projections; the standalone
+// suite does not depend directly on that package. Resolve it from the same CLI.
 const sessionProjection = process.env.DSH_CONTROLS_HOST_ROOT
   ? await load('@deepseek-ai/dsh-session-projection')
   : {}
@@ -225,7 +224,7 @@ export async function mountedFixture(t, { futureNativeActivityKnown = false, del
     if (events === undefined) throw new Error('No cold session log for ' + key)
     return { header: { id: key, version: 4, createdAt: 0, cwd: '/fixture' }, inheritedEventCount: 0, events, [Symbol.dispose]() {} }
   } })
-  new sdk.TypertRegistry(ctx); new sdk.SystemPrompt(ctx, {}); new sdk.ToolsService(ctx)
+  new sdk.TypertRegistry(ctx); new sdk.SystemPrompt(ctx, sdk.SystemPrompt.Config({})); new sdk.ToolsService(ctx)
   ctx.tools.setRoot(new sdk.NativeToolRegistry())
   const units = new Map([...seedUnits].map(([name, rows]) => [name, new Map(rows)]))
   const backend = { kv: { async open(descriptor) {

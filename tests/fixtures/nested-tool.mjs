@@ -1,5 +1,5 @@
 // Model-direct calls go through the selected root. Synthetic nested probes use
-// the public staged pipeline with the real outer { token, environment }; they
+// the public staged pipeline with the real outer { token, host }; they
 // exercise SDK dispatch but do not run the PTC registry or interpreter.
 export async function executeRegistryTool(ctx, input, load) {
   if (input.parent === undefined) {

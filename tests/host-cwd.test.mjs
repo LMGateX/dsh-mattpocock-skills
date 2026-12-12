@@ -47,7 +47,7 @@ if (hostRoot) {
     WorkingDirectory: (await load('@deepseek-ai/dsh-working-directory')).default }
 }
 
-async function fixture(t, { prepare = async () => ({}), mounted = false } = {}) {
+async function fixture(t, { beforeChildDirectory, mounted = false } = {}) {
   const temp = await mkdtemp(join(tmpdir(), 'dsh-native-cwd-'))
   const pathA = await realpath(await mkdir(join(temp, 'A'), { recursive: true }))
   const pathB = await realpath(await mkdir(join(temp, 'B'), { recursive: true }))
@@ -55,22 +55,23 @@ async function fixture(t, { prepare = async () => ({}), mounted = false } = {}) 
   await writeFile(join(pathB, 'marker.txt'), 'B native tool')
   const ctx = new sdk.Context()
   let modelCalls = 0
-  const activations = [], prepared = [], starts = [], cleanups = []
+  const activations = [], childInitializations = [], starts = [], cleanups = []
+  let parentHandle
   const release = Promise.withResolvers()
   t.after(async () => {
     release.resolve({ kind: 'reject' })
     for (const activation of activations.reverse()) { try { await activation.dispose() } catch {} }
     for (const cleanup of cleanups.reverse()) await cleanup()
-    await parentHandle.dispose()
-    const registry = ctx.agents
+    await parentHandle?.dispose()
+    const registry = ctx.get('agents')
     await ctx.fiber.dispose()
-    assert.deepEqual(registry.list(), [], 'native teardown must release every fixture Agent')
+    assert.deepEqual(registry?.list() ?? [], [], 'native teardown must release every fixture Agent')
     assert.equal(modelCalls, 0, 'no model adapter or model request may run')
     await rm(temp, { recursive: true, force: true })
   })
   await ctx.plugin(sdk.TypertRegistry)
-  await ctx.plugin(sdk.SessionStore)
   await ctx.plugin((await load('@deepseek-ai/dsh-session-data-persisted')).default)
+  await ctx.plugin(sdk.SessionStore)
   await ctx.plugin(sdk.AgentRegistry)
   await ctx.plugin(sdk.SessionProjectionRegistry)
   await ctx.plugin(sdk.SystemPrompt, {})
@@ -86,7 +87,7 @@ async function fixture(t, { prepare = async () => ({}), mounted = false } = {}) 
   await ctx.plugin(sdk.LocalFs, { cwd: pathA, diffBasisMaxBytes: 10485760 })
   await ctx.plugin(sdk.fsTools, { readLimit: 2000, readMaxLineLength: 10000, readMaxBytes: 100000, readStreamMinSize: 10000000 })
   await ctx.plugin(sdk.WorkingDirectory, { defaultDirectory: pathA })
-  await ctx.plugin(sdk.AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  await ctx.plugin(sdk.AgentLoop, { maxParallelToolCalls: 10 })
   await ctx.plugin(sdk.Subagents, { maxDepth: 5, maxActiveSubagents: 20 })
   ctx.on('agent/pre-step', async ({ signal: control }) => {
     const aborted = new Promise(resolve => {
@@ -97,13 +98,24 @@ async function fixture(t, { prepare = async () => ({}), mounted = false } = {}) 
   })
   const provider = {
     capabilities: { agentOptions: false, agentPreset: false, outputSchema: false, depthLimit: true },
-    inheritsParentContext: false, async prepareContinuable(request) { prepared.push(request); return prepare(request) } }
+    continuable: true, inheritsParentContext: false,
+  }
+  // Native Agent setup applies its captured cwd here, before directory commit
+  // and before the child is published. Observe that transaction instead of
+  // recreating the removed provider preparation step.
+  ctx.on('working-directory/access', async (access, next) => {
+    if (access.agent.session.header.origin === 'subagent' && access.path !== null) {
+      childInitializations.push(access)
+      await beforeChildDirectory?.(access)
+    }
+    return next()
+  })
   const unregister = ctx.subagents.registerProvider({ ...provider, name: 'controlled' })
   ctx.subagents.registerProvider({ ...provider, name: 'spawn' })
   ctx.subagents.registerProvider({ ...provider, name: 'fork' })
   ctx.on('subagent/start', info => { starts.push(info) })
   await ctx.fiber.await()
-  const parentHandle = await ctx.agents.create({ sessionId: 'parent', meta: { cwd: pathA }, agentOptions: { provider: 'fixture', model: 'fixture' } })
+  parentHandle = await ctx.agents.create({ sessionId: 'parent', meta: { cwd: pathA }, agentOptions: { provider: 'fixture', model: 'fixture' } })
   const parent = parentHandle.agent
   let host
   if (mounted) {
@@ -131,7 +143,7 @@ async function fixture(t, { prepare = async () => ({}), mounted = false } = {}) 
     activations.push(activation)
     return activation
   }
-  return { ctx, parent, pathA, pathB, start, temp, unregister, host, prepared, starts }
+  return { ctx, parent, pathA, pathB, start, temp, unregister, host, childInitializations, starts }
 }
 
 test('mounted creation port starts one real child per reserved id in the inherited effective cwd', options, async t => {
@@ -141,15 +153,18 @@ test('mounted creation port starts one real child per reserved id in the inherit
   for (const [index, childId] of ids.entries()) {
     const provider = index === 1 ? 'fork' : 'spawn'
     const receipt = await f.host.ports.createContinuable({ agent: f.parent, signal: signal() }, { provider, childId, label: 'Mounted native cwd', prompt: 'No model' })
-    assert.equal(f.prepared[index].parent, f.parent)
-    assert.equal(f.prepared[index].sessionId, childId)
-    assert.equal(f.prepared[index].cwd, f.pathB)
+    const initialized = f.childInitializations[index]
+    assert.equal(initialized.agent.session.header.parentSession, f.parent.id)
+    assert.equal(f.ctx.agents.get(initialized.agent.session.header.parentSession), f.parent)
+    assert.equal(initialized.agent.id, childId)
+    assert.equal(initialized.path, f.pathB)
     assert.equal(f.starts[index].provider, provider)
     assert.equal(receipt.childId, childId)
     assert.equal(typeof receipt.messageId, 'string')
     assert(receipt.messageId.length > 0, 'real native inbox acceptance required')
     const child = f.ctx.agents.get(childId)
     assert(child, 'real registry must contain the reserved child')
+    assert.equal(initialized.agent, child)
     assert(f.ctx.tools.get('mattpocock_controls', child), 'agent/created admits the verified child before its first tool step')
     assert.equal(f.ctx.workingDirectory.get(child.session), f.pathB)
     assert.equal(f.ctx.sandboxPolicy.resolve({ session: child.session }).mode, 'read-only', 'directory selection never widens inherited file policy')
@@ -159,13 +174,13 @@ test('mounted creation port starts one real child per reserved id in the inherit
     assert.equal(read.value.lines[0].text, 'B native tool')
     assert.equal(read.value.path, join(f.pathB, 'marker.txt'))
   }
-  assert.equal(f.prepared.length, 3, 'one native preparation for each requested child; no probe or retry')
+  assert.equal(f.childInitializations.length, 3, 'one native directory initialization for each requested child; no probe or retry')
   assert.deepEqual(f.starts.map(info => String(info.id)).sort(), [...ids].sort())
   assert.equal(new Set(f.starts.map(info => String(info.id))).size, 3)
   assert.equal(f.parent.session.header.cwd, f.pathA)
   await f.host.dispose()
   await assert.rejects(f.host.ports.createContinuable({ agent: f.parent, signal: signal() }, { provider: 'spawn', childId: 'after-dispose', label: 'Stopped', prompt: 'No model' }))
-  assert.equal(f.prepared.length, 3)
+  assert.equal(f.childInitializations.length, 3)
 })
 
 test('mounted creation rejects all explicit cwd including the matching header, impostor and pre-cancel', options, async t => {
@@ -178,22 +193,24 @@ test('mounted creation rejects all explicit cwd including the matching header, i
   await assert.rejects(f.host.ports.createContinuable({ agent: { ...f.parent }, signal: signal() }, request), { code: 'access-denied' })
   const control = new AbortController(); control.abort(new Error('cancelled before native activation'))
   await assert.rejects(f.host.ports.createContinuable({ agent: f.parent, signal: control.signal }, request), /cancelled before native activation/)
-  assert.equal(f.prepared.length, 0)
+  assert.equal(f.childInitializations.length, 0)
   assert.equal(f.starts.length, 0)
   assert.equal(f.ctx.agents.get(request.childId), undefined)
 })
 
-test('mounted native cancellation during awaited preparation cleans partial resources without another child', options, async t => {
+test('mounted native cancellation during awaited child setup cleans partial resources without another child', options, async t => {
   const entered = Promise.withResolvers(), proceed = Promise.withResolvers()
   t.after(() => proceed.resolve())
-  const f = await fixture(t, { mounted: true, prepare: async () => { entered.resolve(); await proceed.promise; return {} } })
+  const f = await fixture(t, { mounted: true, beforeChildDirectory: async access => { entered.resolve(access); await proceed.promise } })
   const control = new AbortController()
   const operation = f.host.ports.createContinuable({ agent: f.parent, signal: control.signal }, { provider: 'spawn', childId: 'cancelled-mounted', label: 'Cancel native', prompt: 'No model' })
-  await Promise.race([entered.promise, operation.then(() => assert.fail('activation accepted before entering preparation'))])
-  control.abort(new Error('cancelled during native preparation'))
+  const access = await Promise.race([entered.promise, operation.then(() => assert.fail('activation accepted before entering child setup'))])
+  assert.equal(access.agent.id, 'cancelled-mounted')
+  assert.equal(f.ctx.agents.get(access.agent.id), undefined, 'the native child has not been published at the latch')
+  control.abort(new Error('cancelled during native child setup'))
   proceed.resolve()
-  await assert.rejects(operation, /cancelled during native preparation/)
-  assert.equal(f.prepared.length, 1, 'native failure is not retried')
+  await assert.rejects(operation, /cancelled during native child setup/)
+  assert.equal(f.childInitializations.length, 1, 'native failure is not retried')
   assert.equal(f.starts.length, 0)
   assert.equal(f.ctx.agents.get('cancelled-mounted'), undefined)
   assert.deepEqual(f.ctx.agents.list().map(agent => String(agent.id)), [String(f.parent.id)])
@@ -229,15 +246,27 @@ test('native activation records B as the effective child working directory and p
   assert.equal((await f.ctx.sessionPersistence.stat(started.childId)).header.cwd, f.pathA)
 })
 
-test('first activation cwd is captured before awaited prepare while omitted cwd retains A inheritance', options, async t => {
+test('first activation cwd is captured before the reserved-id check while omitted cwd retains A inheritance', options, async t => {
   const ready = Promise.withResolvers(), proceed = Promise.withResolvers()
-  const f = await fixture(t, { prepare: async () => { ready.resolve(); await proceed.promise; return {} } })
+  t.after(() => proceed.resolve())
+  const f = await fixture(t)
+  const persistence = f.ctx.sessionPersistence
+  const stat = persistence.stat.bind(persistence)
+  // The manager resolves cwd before awaiting the real duplicate-id lookup,
+  // but has not passed the captured value to the child setup yet.
+  t.mock.method(persistence, 'stat', async (id, ...args) => {
+    if (id === 'captured') { ready.resolve(); await proceed.promise }
+    return stat(id, ...args)
+  })
   const spec = { provider: 'controlled', label: 'capture', childId: 'captured', parent: f.parent, prompt: [{ type: 'text', text: 'captured B' }], maxDepth: 5, cwd: f.pathB, signal: signal(), delivery: 'parent' }
   const operation = f.ctx.subagents.startActivation(spec)
-  await ready.promise
+  await Promise.race([ready.promise, operation.then(() => assert.fail('activation accepted before looking up the reserved id'))])
+  assert.equal(f.childInitializations.length, 0, 'the directory setup has not yet begun at the latch')
+  assert.equal(f.ctx.agents.get('captured'), undefined, 'the native child has not been published at the latch')
   spec.cwd = f.pathA
   proceed.resolve()
   const created = await operation
+  assert.equal(f.childInitializations[0].path, f.pathB)
   assert.equal(f.ctx.workingDirectory.get(f.ctx.agents.get(created.childId).session), f.pathB)
   await created.dispose()
   const inherited = await f.start(undefined)

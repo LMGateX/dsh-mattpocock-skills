@@ -38,8 +38,9 @@ test('native cold creators, cold wake and Host remount keep the exact runtime-ro
     assert(temp.startsWith(tmpdir() + '/dsh-native-root-'))
     await rm(temp, { recursive: true, force: true })
   })
-  await ctx.plugin(sdk.TypertRegistry); await ctx.plugin(sdk.SessionStore)
+  await ctx.plugin(sdk.TypertRegistry)
   await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
+  await ctx.plugin(sdk.SessionStore)
   await ctx.plugin(sdk.AgentRegistry); await ctx.plugin(sdk.SessionProjectionRegistry)
   await ctx.plugin(sdk.SystemPrompt, {}); await ctx.plugin(sdk.ToolRuntime, {})
   await ctx.plugin(await loadSDK('@deepseek-ai/dsh-tool-registry-native'))
@@ -52,11 +53,10 @@ test('native cold creators, cold wake and Host remount keep the exact runtime-ro
   })
   await ctx.plugin(sdk.LocalFs, { cwd: temp, diffBasisMaxBytes: 10485760 })
   await ctx.plugin(sdk.WorkingDirectory, { defaultDirectory: temp })
-  await ctx.plugin(sdk.AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  await ctx.plugin(sdk.AgentLoop, { maxParallelToolCalls: 10 })
   await ctx.plugin(sdk.Subagents, { maxDepth: 6, maxActiveSubagents: 20 })
-  ctx.subagents.registerProvider({ name: 'count-probe', inheritsParentContext: false,
-    capabilities: { agentOptions: true, agentPreset: false, outputSchema: false, depthLimit: true },
-    async prepareContinuable() { return {} } })
+  ctx.subagents.registerProvider({ name: 'count-probe', continuable: true, inheritsParentContext: false,
+    capabilities: { agentOptions: true, agentPreset: false, outputSchema: false, depthLimit: true } })
   ctx.on('agent/pre-step', async ({ agent, signal: control }) => {
     const gate = gates.get(agent.id)
     if (gate) await new Promise((resolve, reject) => {

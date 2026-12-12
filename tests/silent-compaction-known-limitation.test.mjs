@@ -3,7 +3,7 @@ import { createRequire, registerHooks } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { mountTestSession } from './fixtures/session-sdk.mjs'
+import { mountTestSession, TestSessionDataService } from './fixtures/session-sdk.mjs'
 
 const root = process.env.DSH_CONTROLS_HOST_ROOT
 const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for the exact-host limitation probe' }
@@ -11,13 +11,13 @@ const options = { skip: !root && 'set DSH_CONTROLS_HOST_ROOT for the exact-host 
 // This records a host limitation, not silent-mode acceptance. The actual native
 // compactor runs on a disposable, in-memory Session. A fake LLM captures the
 // request and stops at the LLM boundary; no Profile, external service or network is used.
-test('DSH alpha.4 diagnostic: observe native compactRegion declarations after shadowing the owned body', options, async t => {
+test('DSH 0.3.0-alpha.1 diagnostic: observe native compactRegion declarations after shadowing the owned body', options, async t => {
   assert(isAbsolute(root))
   const require = createRequire(join(root, 'package.json'))
   const load = name => import(pathToFileURL(require.resolve(name)).href)
-  assert.equal(require('./package.json').version, '0.2.3-alpha.4')
+  assert.equal(require('./package.json').version, '0.3.0-alpha.1')
   for (const name of ['@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session-data', '@deepseek-ai/dsh-session-projection', '@deepseek-ai/dsh-llm']) {
-    assert.equal(require(name + '/package.json').version, '0.2.3-alpha.4')
+    assert.equal(require(name + '/package.json').version, '0.3.0-alpha.1')
   }
   const source = new URL('../src/', import.meta.url).href
   const hook = registerHooks({ resolve(specifier, context, next) {
@@ -44,6 +44,7 @@ test('DSH alpha.4 diagnostic: observe native compactRegion declarations after sh
   ctx.provide('tokenMeter', { measure(session) {
     return { nodes: session.surface.nodes.map(seq => ({ seq, tokens: 10_000, heuristicTokens: 10_000 })) }
   } })
+  await ctx.plugin(TestSessionDataService)
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(BasicCompactionEngine, { auto: false })

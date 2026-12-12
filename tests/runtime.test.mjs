@@ -180,14 +180,14 @@ test('synthetic nested native subagent dispatch is observed once; the next step 
     } }))
   f.ctx.tools.register(sdk.defineTool({ name: 'ptc_outer', description: 'mechanical outer tool for a synthetic nested call', parameters: {},
     output: { schema: { type: 'json' }, render: () => [] }, async execute(_, exec) {
-      parent = { token: exec.token, environment: exec.environment }
+      parent = { token: exec.token, host: exec.host }
       return executeRegistryTool(f.ctx, { name: 'subagent', arguments: {}, callId: 'ptc-nested-native',
         rootCallId: exec.rootCallId, parent, agent: exec.agent, signal: exec.signal }, loadSDK)
     } }))
   const result = await f.execute('ptc_outer')
   assert.equal(result.isError, false)
   assert.equal(nestedParent?.token, parent.token, 'the nested call keeps the outer execution token')
-  assert.equal(nestedParent.environment, parent.environment, 'the nested call carries the outer target')
+  assert.equal(nestedParent.host, parent.host, 'the nested call carries the outer target')
   assert.equal(created, 1, 'one nested native dispatch creates one child')
   const snap = await f.runtime.readSession(caller('root'), 'root', signal())
   assert.equal(snap.windows.S.used, 1)

@@ -57,8 +57,8 @@ for (const { executor, held } of requestProbes) test(
   const handoffEntered = Promise.withResolvers(), handoffReleased = Promise.withResolvers()
   let heldHandoff = false
   await ctx.plugin(sdk.TypertRegistry)
-  await ctx.plugin(SessionStore)
   await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionStore)
   await ctx.plugin(sdk.SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(sdk.SystemPrompt, {})
@@ -87,7 +87,7 @@ for (const { executor, held } of requestProbes) test(
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }())
-  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 10 })
+  await ctx.plugin(AgentLoop, { maxParallelToolCalls: 10 })
   const peer = operatorPeer(ctx)
   ctx.provide('connection', { operator: peer, rpc: { intercept() { return async () => {} } } })
   const ws = { id: 'W', path: '/fixture', status: async () => 'ok' }
@@ -204,7 +204,7 @@ for (const { executor, held } of requestProbes) test(
         assert.equal(typeof outer?.token, 'symbol', 'the model-direct run_code has an SDK execution token')
         assert.equal(outer.parent, undefined)
         assert.equal(nested?.parent?.token, outer.token, 'the real PTC dispatch preserves its enclosing execution token')
-        assert.equal(nested.parent.environment, outer.environment, 'the PTC parent carries its enclosing target')
+        assert.equal(nested.parent.host, outer.host, 'the PTC parent carries its enclosing target')
       }
     } finally { handoffReleased.resolve() }
     await pending

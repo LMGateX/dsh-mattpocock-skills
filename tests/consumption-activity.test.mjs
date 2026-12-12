@@ -1,21 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deferred, loadSDK, mountedFixture, policy, signal } from './fixtures/runtime-host.mjs'
-import { mountTestSession } from './fixtures/session-sdk.mjs'
+import { deferred, mountedFixture, policy, signal } from './fixtures/runtime-host.mjs'
+import { createTestSessionStore, mountTestSession } from './fixtures/session-sdk.mjs'
 
 const owned = decision => [...decision.messages].filter(message => message.source.kind === 'mattpocock-controls')
 
 test('Host separates preparation, actual projection work and native committed append in bounded anonymous logs', {
   skip: !process.env.DSH_CONTROLS_HOST_ROOT, timeout: 8000,
 }, async t => {
-  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
   const elapsed = performance.now.bind(performance)
   let shift = 0
   t.mock.method(performance, 'now', () => elapsed() + shift)
   const logs = [], hold = deferred()
   let ports, stall = false
   const f = await mountedFixture(t, { futureNativeActivityKnown: true, async configureBeforeMount({ ctx, root }) {
-    root.session = await mountTestSession(ctx, new SessionStore(ctx), root.id, { cwd: '/fixture' })
+    root.session = await mountTestSession(ctx, createTestSessionStore(ctx), root.id, { cwd: '/fixture' })
     t.after(ctx.logger.exporter({ export(message) {
       if (message.args[0] === 'instrument consumption activity: %s') logs.push(JSON.parse(message.args[1]))
     } }))

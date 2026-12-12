@@ -171,7 +171,7 @@ async function mountedJson(t, openHistory) {
   ctx.provide('storage', { backend: { get: () => backend } })
   const facility = new DomainFacility(ctx, { backend: 'json' })
   ctx.provide('storageDomain', facility)
-  new sdk.TypertRegistry(ctx); new sdk.SystemPrompt(ctx, {}); new sdk.ToolsService(ctx)
+  new sdk.TypertRegistry(ctx); new sdk.SystemPrompt(ctx, sdk.SystemPrompt.Config({})); new sdk.ToolsService(ctx)
   ctx.tools.setRoot(new sdk.NativeToolRegistry())
   let mounted, runtime
   t.after(async () => {

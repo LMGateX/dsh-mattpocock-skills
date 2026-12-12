@@ -53,13 +53,13 @@ test('actual mounted decision receipts retain exact candidate and historical ado
   let parent, nestedParent
   f.ctx.on('tools/post-execute', async (exec, result, next) => { if (exec.name === 'mattpocock_record' && exec.parent !== undefined) nestedParent = exec.parent; return next() })
   f.ctx.tools.register(sdk.defineTool({ name: 'recommendation_nested', description: 'mechanical actual nested recommendation receipt probe', parameters: {}, output: { schema: { type: 'json' }, render: () => [] }, async execute(_, exec) {
-    parent = { token: exec.token, environment: exec.environment }
+    parent = { token: exec.token, host: exec.host }
     return value(await executeRegistryTool(f.ctx, { name: 'mattpocock_record', arguments: { request: { action: 'apply', command } }, callId: 'nested-adopt', rootCallId: exec.rootCallId, parent, agent: exec.agent, signal: exec.signal, toolStep: exec.toolStep }, loadSDK))
   } }))
   const nested = await f.execute('recommendation_nested')
   assert.notEqual(nested.isError, true)
   assert.equal(nestedParent?.token, parent.token)
-  assert.equal(nestedParent.environment, parent.environment)
+  assert.equal(nestedParent.host, parent.host)
   assert.deepEqual(nested.value.recommendation, adopted.recommendation)
   assert.equal(nested.value.currentRecommendationSupport.status, 'not-eligible')
   assert.equal(writes, 2, 'only original adoption and real human correction write; replays/projection failure never reexecute business effects')
@@ -416,7 +416,7 @@ test('all seven tools plus optional delegate and standalone audit bound direct a
   let parent,rootCall
   f.ctx.on('tools/post-execute',async(exec,result,next)=>{if(requests.some(([name])=>name===exec.name)&&exec.parent!==undefined)observed.set(exec.name,{parent:exec.parent,rootCallId:exec.rootCallId});return next()})
   f.ctx.tools.register(sdk.defineTool({name:'bounded_public_outer',description:'mechanical nested pipeline probe',parameters:{},output:{schema:{type:'json'},render:()=>[]},async execute(_,exec){
-    parent={token:exec.token,environment:exec.environment};rootCall=exec.rootCallId
+    parent={token:exec.token,host:exec.host};rootCall=exec.rootCallId
     const results=[]
     for(const [name,request] of requests){
       const result=await executeRegistryTool(f.ctx,{name,arguments:{request},callId:'nested-'+name,rootCallId:exec.rootCallId,parent,agent:exec.agent,signal:exec.signal,toolStep:exec.toolStep},loadSDK)
@@ -430,7 +430,7 @@ test('all seven tools plus optional delegate and standalone audit bound direct a
   for(const [name] of requests){
     const child=observed.get(name)
     assert.equal(child?.parent.token,parent.token,name+' must preserve the real outer execution token')
-    assert.equal(child.parent.environment,parent.environment,name+' must carry the outer target')
+    assert.equal(child.parent.host,parent.host,name+' must carry the outer target')
     assert.equal(child.rootCallId,rootCall)
   }
   assert.equal(creations,1,'nested delegate retry still reuses the single accepted child')

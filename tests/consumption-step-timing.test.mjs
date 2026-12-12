@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadSDK, mountedFixture, policy, signal } from './fixtures/runtime-host.mjs'
-import { mountTestSession } from './fixtures/session-sdk.mjs'
+import { mountedFixture, policy, signal } from './fixtures/runtime-host.mjs'
+import { createTestSessionStore, mountTestSession } from './fixtures/session-sdk.mjs'
 
 test('step timings exclude native downstream wait and bound anonymous aggregate output', {
   skip: !process.env.DSH_CONTROLS_HOST_ROOT,
 }, async t => {
-  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
   let clock = 0
   t.mock.method(performance, 'now', () => clock)
   const logs = []
   const fixture = await mountedFixture(t, { futureNativeActivityKnown: true, async configureBeforeMount({ ctx, root }) {
-    root.session = await mountTestSession(ctx, new SessionStore(ctx), root.id, { cwd: '/fixture' })
+    root.session = await mountTestSession(ctx, createTestSessionStore(ctx), root.id, { cwd: '/fixture' })
     t.after(ctx.logger.exporter({ export(message) {
       if (message.args[0] === 'instrument step timing: %s') logs.push(JSON.parse(message.args[1]))
     } }))

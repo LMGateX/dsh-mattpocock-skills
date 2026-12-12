@@ -7,7 +7,7 @@ import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { operatorPeer } from './fixtures/peer.mjs'
-import { mountTestSession } from './fixtures/session-sdk.mjs'
+import { createTestSessionStore, mountTestSession } from './fixtures/session-sdk.mjs'
 import { executeModelTool, executeRegistryTool } from './fixtures/nested-tool.mjs'
 
 // Explicit installed-SDK probes: no profile, GUI, server, AgentLoop or model.
@@ -136,7 +136,7 @@ async function assembly(t, runtimeExtras = {}, factorySetup, seedUnits = new Map
   ctx.provide('workspaceRegistry', { ...f.ctx.workspaceRegistry, list: () => [{ id: 'W', path: '/fixture', title: 'Fixture', status: async () => 'ok', sessionIds: ['owner', 'fork', 'cold'] }] })
   ctx.provide('sessionQuery', f.ctx.sessionQuery)
   new sdk.TypertRegistry(ctx)
-  new sdk.SystemPrompt(ctx, {})
+  new sdk.SystemPrompt(ctx, sdk.SystemPrompt.Config({}))
   new sdk.ToolsService(ctx)
   const { NativeToolRegistry } = await load('@deepseek-ai/dsh-tools/pipeline')
   ctx.tools.setRoot(new NativeToolRegistry())
@@ -485,7 +485,7 @@ test('mounted full observation at browser cadence transfers 3000 versions once, 
   let elapsed = 0, reads = 0, brokenRecords = false, queueRuntime
   t.mock.method(performance, 'now', () => elapsed)
   const f = await assembly(t, {}, async (ports, _fixture, ctx, owner) => {
-    owner.session = await mountTestSession(ctx, new sdk.SessionStore(ctx), 'owner', { cwd: '/fixture' })
+    owner.session = await mountTestSession(ctx, createTestSessionStore(ctx), 'owner', { cwd: '/fixture' })
     ctx.provide('subagents', { listDescendants: async () => [] })
     const read = ports.instrumentStorage.read.bind(ports.instrumentStorage)
     ports.instrumentStorage.read = id => { reads++; if (brokenRecords) throw new Error('records source unavailable'); return read(id) }
@@ -706,7 +706,7 @@ test('owned notifications never activate cold owners and accepted attempts have 
 })
 test('notification acknowledgement waits for real native SessionStore durable checkpoint after user/message append', options, async t => {
   const f = await collaborationAssembly(t), inbox = [], acknowledgements = [], buffered = [], persisted = []
-  const session = await mountTestSession(f.ctx, new sdk.SessionStore(f.ctx), 'owner', { cwd: '/fixture' })
+  const session = await mountTestSession(f.ctx, createTestSessionStore(f.ctx), 'owner', { cwd: '/fixture' })
   f.owner.session = session; f.owner.steer = message => inbox.push(message)
   f.runtime.notificationCommitted = async (...args) => { assert.equal(persisted.length, 1); acknowledgements.push(args) }
   let startedResolve, release, ackResolve
@@ -728,7 +728,7 @@ test('notification acknowledgement waits for real native SessionStore durable ch
 })
 test('append without a persistence participant is not a notification acknowledgement', options, async t => {
   const f = await collaborationAssembly(t), inbox = [], acknowledgements = []
-  const session = await mountTestSession(f.ctx, new sdk.SessionStore(f.ctx), 'owner', { cwd: '/fixture' })
+  const session = await mountTestSession(f.ctx, createTestSessionStore(f.ctx), 'owner', { cwd: '/fixture' })
   f.owner.session = session; f.owner.steer = message => inbox.push(message)
   f.runtime.notificationCommitted = async (...args) => acknowledgements.push(args)
   await f.mounted.ports.notifyOwner(notificationInput, signal())
@@ -739,7 +739,7 @@ test('append without a persistence participant is not a notification acknowledge
 
 test('durability rejection or a model-owned receipt claim never acknowledges an owned notice', options, async t => {
   const f = await collaborationAssembly(t), inbox = [], acknowledgements = []
-  const session = await mountTestSession(f.ctx, new sdk.SessionStore(f.ctx), 'owner', { cwd: '/fixture' })
+  const session = await mountTestSession(f.ctx, createTestSessionStore(f.ctx), 'owner', { cwd: '/fixture' })
   f.owner.session = session; f.owner.steer = message => inbox.push(message)
   f.runtime.notificationCommitted = async (...args) => acknowledgements.push(args)
   let checkpoints = 0
@@ -906,7 +906,7 @@ test('startup background notification waits for real receipt registration before
   const f = await collaborationAssembly(t, {
     async notificationCommitted(...args) { acknowledgements.push(args); ackResolve() },
   }, async (ports, _runtime, ctx, owner) => {
-    const session = await mountTestSession(ctx, new sdk.SessionStore(ctx), 'owner', { cwd: '/fixture' })
+    const session = await mountTestSession(ctx, createTestSessionStore(ctx), 'owner', { cwd: '/fixture' })
     owner.session = session
     ctx.on('session/flush', async actual => { assert.equal(actual, session) })
     owner.steer = message => { assert.equal(ready, true); session.append('user/message', message, { surfaceOp: 'append' }) }

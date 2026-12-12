@@ -10,24 +10,47 @@ const requireSDK = createRequire(hostRoot
 // Resolve from the same Host anchor as the adapter under test. Native Session
 // identity must survive the loaded SDK's instanceof and Store attachment checks.
 export const loadSDK = name => import(pathToFileURL(requireSDK.resolve(name)).href)
-const [{ buildSessionHeader, checkSessionLog }, { ArraySessionData }, { Session }] = await Promise.all([
-  loadSDK('@deepseek-ai/dsh-session'), loadSDK('@deepseek-ai/dsh-session-data'), loadSDK('@deepseek-ai/dsh-session-store'),
+const [{ Context }, { checkSessionLog }, { appendInheritedSeedMarker, ArraySessionData, SessionDataService }, { Session, SessionStore }] = await Promise.all([
+  loadSDK('@deepseek-ai/cordis'), loadSDK('@deepseek-ai/dsh-session'),
+  loadSDK('@deepseek-ai/dsh-session-data'), loadSDK('@deepseek-ai/dsh-session-store'),
 ])
 
-function arraySessionData(id, seed, header, inheritedEventCount) {
-  return new ArraySessionData(checkSessionLog(id, header, seed, inheritedEventCount, 'snapshot'))
+// The published SDK does not include the upstream memory testkit. Keep only
+// storage in memory; Session log validation, state folds and lifecycle are native.
+export class TestSessionDataService extends SessionDataService {
+  async createData(header, { seed, inheritedEventCount, parentSource, signal }) {
+    signal?.throwIfAborted()
+    const log = checkSessionLog(header.id, header, seed, inheritedEventCount, 'snapshot')
+    if (parentSource !== undefined) appendInheritedSeedMarker(log)
+    return new ArraySessionData(log, this)
+  }
+
+  async open(id) {
+    this.assertLive(id)
+    throw new Error(`No stored Session in fixture: ${id}`)
+  }
 }
 
-// Detached native Session. Let alpha.4 add only the markers its create mode owns:
+export function createTestSessionStore(ctx) {
+  new TestSessionDataService(ctx)
+  return new SessionStore(ctx)
+}
+
+const detachedCtx = new Context()
+createTestSessionStore(detachedCtx)
+await detachedCtx.fiber.await()
+
+// Detached native Session. Let the Store add only the markers its create mode owns:
 // a non-empty replay or an explicitly seeded fork, not an empty unseeded log.
 export function createTestSession(id, seed, header, inheritedEventCount, projections) {
-  return Session.fromData(arraySessionData(id, seed, header, inheritedEventCount), { mode: 'create', projections })
+  const data = new ArraySessionData(checkSessionLog(id, header, seed, inheritedEventCount, 'snapshot'), detachedCtx.sessionData)
+  return Session.fromData(data, { mode: 'create', projections })
 }
 
 // Own the data until this context disposes the published Session. Unlike a
 // detached Session, this one runs the Store's native lifecycle and publication.
 export async function mountTestSession(ctx, store, id, meta) {
-  const data = arraySessionData(id, undefined, buildSessionHeader(id, meta))
+  const data = await ctx.sessionData.create(id, meta)
   try {
     const session = store.prepare(data, { mode: 'create' })
     await data.flush()

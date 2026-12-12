@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actualAgent, caller, core, deferred, loadSDK, mountedFixture, operator, policy, signal } from './fixtures/runtime-host.mjs'
-import { mountTestSession } from './fixtures/session-sdk.mjs'
-
-const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
+import { actualAgent, caller, core, deferred, mountedFixture, operator, policy, signal } from './fixtures/runtime-host.mjs'
+import { createTestSessionStore, mountTestSession } from './fixtures/session-sdk.mjs'
 
 async function sourceFixture(t, configure = () => {}) {
   let ports, builds = 0, elapsed = 0
   t.mock.method(performance, 'now', () => elapsed)
   const f = await mountedFixture(t, { futureNativeActivityKnown: true,
     async configureBeforeMount(state) {
-      state.root.session = await mountTestSession(state.ctx, new SessionStore(state.ctx), state.root.id, { cwd: '/fixture' })
+      state.root.session = await mountTestSession(state.ctx, createTestSessionStore(state.ctx), state.root.id, { cwd: '/fixture' })
       configure(state)
     },
     runtimeCreated(_runtime, p) {

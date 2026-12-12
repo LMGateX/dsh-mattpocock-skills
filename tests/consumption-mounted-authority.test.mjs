@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { caller, core, deferred, loadSDK, mountedFixture, operator, policy, sdk, signal, ticket, workflow } from './fixtures/runtime-host.mjs'
-import { createTestSession, mountTestSession } from './fixtures/session-sdk.mjs'
+import { createTestSession, createTestSessionStore, mountTestSession } from './fixtures/session-sdk.mjs'
 
-const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
 const { WorkspaceRegistry } = await loadSDK('@deepseek-ai/dsh-workspace')
 
@@ -16,7 +15,7 @@ async function ready(t, { nativeRegistration = false, scopedWorkspaceService = f
     futureNativeActivityKnown: true,
     runtimeCreated(_runtime, ports) { runtimePorts = ports },
     async configureBeforeMount({ ctx, root }) {
-      root.session = nativeRegistration ? await mountTestSession(ctx, new SessionStore(ctx), root.id, { cwd: '/fixture' })
+      root.session = nativeRegistration ? await mountTestSession(ctx, createTestSessionStore(ctx), root.id, { cwd: '/fixture' })
         : createTestSession(root.id, [], root.session.header)
       if (coldParent) ctx.provide('sessionPersistence', { identity: Symbol('fixture-current'),
         async stat(id) { return id === root.id ? { header: root.session.header, revision: 'fixture-parent-revision' } : undefined } })
