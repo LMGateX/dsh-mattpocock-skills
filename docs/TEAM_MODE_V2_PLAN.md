@@ -137,3 +137,12 @@ node --test --test-concurrency=1 --test-name-pattern='Team v[12]|settings turn o
 - P2 未实施；不自动发送消息、唤醒、派工、分配机器资源或释放 T。无新 Remote 写入口，不改消费项目、现用 Profile 或发布版本。
 - **冻结源码与制品**：`d544ee621648db9c40ced1b6eae5a9acfad386d2`，DSH `0.3.0-alpha.1`、Node `24.22.3`、pnpm `11.8.0`。完整源码套件首轮 1,791 通过、无失败；为原生导航和本地固定上游配置路径后补跑 56/56，覆盖首轮全部 47 个跳过项，合计覆盖 1,838 项。
 - `--prepack` 与严格归档校验通过：78 个生成文件字节一致、vendor 未变，归档 183 个常规文件、714,347 B、SHA-256 `7939d24129ee69f20ebdeaf296d4136afd7ce94ba6efa992e1334de3aa6992ed`。对同一归档的 Host/Client 字节复跑定向组 **7/7**。默认 `pnpm pack` 会删除 `packageManager`，被严格校验拒绝；通过的是按仓库既有 `--skip-manifest-obfuscation` 路径生成的独立本地候选，不是现有 alpha.16 发布资产。
+
+<a id="team-v2-alpha17-release"></a>
+
+## alpha.17 发布与本机应用
+
+- 预发布：[v0.24.0-alpha.17](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.17)，标签与发布时的 `main` 同指 `9ac43914592a0663aa1da9b6bc64b5bd28506779`；稳定 latest 保持 `v0.23.0`。未重写既有标签、未发布到 npm。
+- 冻结源码与以同一归档为输入的回归各 **1,838/1,838**，零跳过、零失败。预打包和严格归档检查通过（78 个生成文件、183 个常规文件、vendor 未变）；DSH `0.3.0-alpha.1` 隔离 Headless 中，源码与归档的 stable/beta 注册结果逐字节一致，各 27 项 Skills。
+- 五件发布资产的 GitHub 摘要一致，下载回验逐字节通过。`.tgz` 大小 **714,185 B**，SHA-256 `3d2ee45ef58d106fe565d41dae41c2072245e71bc489e27d0ee7beb59e2cda04`，pnpm `11.8.0`。
+- 本机现有 DSH Web Profile 由官方管理器安装同一下载归档，返回 `application: applied`；bundle `0.24.0-alpha.17` 已启用，Host fiber 为 `active`，安装字节与归档一致。以已安装代码跑定向组 **8/8**；Web 继续返回预期的鉴权响应，配置补丁字节未变、未重启。没有登录态界面观察或真实模型验证。
