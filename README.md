@@ -1,8 +1,6 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.16 — Agent Teams for DSH 0.3.0-alpha.1.** The Lead manages tickets, acceptance, and decisions; members work through native assignments and messages. A candidate handoff does not complete a shared task. See the [copyable project rules (Chinese)](<CONTROLS.md#team-project-rules>). Use this prerelease only with that exact DSH version. On DSH 0.2.3-alpha.4, keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14). The Node.js requirement, Skills and collaboration record formats are unchanged. See [host compatibility](<docs/HOST_COMPATIBILITY.md>).
-
-**Unreleased Team v2 (local development):** Whole-ticket owners self-claim, coordinate their helpers and report only meaningful changes. The Lead links optional delivery tracking and retains final acceptance. See the [updated project rules (Chinese)](<CONTROLS.md#team-project-rules>).
+**0.24.0-alpha.17 — Team v2 for DSH 0.3.0-alpha.1.** Direct owners claim ready whole tickets, coordinate their own helpers, and keep responsibility through verification. The Lead handles cross-ticket exceptions and final acceptance, and can link held ticket generations for scoped delivery reporting and per-ticket status. See the [copyable project rules (Chinese)](<CONTROLS.md#team-project-rules>). Use this prerelease only with that exact DSH version; on DSH 0.2.3-alpha.4 keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14).
 
 Public-source DSH adapter and reproducible distribution bundle for the Matt Pocock Skills channels maintained in [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution).
 

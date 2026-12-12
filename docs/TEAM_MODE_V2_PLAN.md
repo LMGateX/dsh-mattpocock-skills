@@ -4,7 +4,7 @@
 
 ## 从这里开始
 
-**状态：2026-12-12，P0/P1 已在指定工作树实现；P2 未实施。** [决策](<DESIGN.md#team-v2>) · [总清单](<IMPLEMENTATION_PLAN.md#team-v2-plan>) · [角色投递约束](<CONSUMPTION.md#team-v2-delivery>)。本文不要求上一次会话的上下文。
+**状态：2026-12-12，P0/P1 已实现并获准发 alpha.17 预发布及原包本机安装；P2 未实施。** [决策](<DESIGN.md#team-v2>) · [总清单](<IMPLEMENTATION_PLAN.md#team-v2-plan>) · [角色投递约束](<CONSUMPTION.md#team-v2-delivery>)。本文不要求上一次会话的上下文。
 
 **做对的标准：** 给 A 一张具备独立交付条件的票。负责人自己派助手、拿回评审、修复、复验，给出完整候选。期间 Lead 可以忙于另一票，**不用给 A 发下一步指令**。不是靠增加运行人数或强行保持在线来通过。
 

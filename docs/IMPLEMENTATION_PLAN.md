@@ -16,7 +16,9 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 [最小验证](<TEAM_MODE_V2_PLAN.md#checks>)以现有用例和一次小场景为主，可先实现再补测。不要求复杂 TDD、多代理评审或重演生产会话。按完成的阶段分别记结果；不要把提示可见、模型遵循、制品验证和实际部署混写。
 
-本地验证和遗留事项见[实施结果](<TEAM_MODE_V2_PLAN.md#team-v2-results>)。不执行 P2、推送、发版、安装或配置改动。
+本地验证和遗留事项见[实施结果](<TEAM_MODE_V2_PLAN.md#team-v2-results>)。P2 不执行。
+
+**alpha.17 门禁：** 验证冻结源码及同一归档的完整回归、双渠道隔离 Headless、Host/Web 生成物和锁定 vendor；非强制原子推送主线和新标签，发 GitHub 预发布，不更改稳定 latest。下载五件资产回验，使用官方管理器安装同一归档到现有 Web Profile，分别核实磁盘、Host 应用和现有服务；不改设置、不重启。
 
 <a id="team-v1-plan"></a>
 

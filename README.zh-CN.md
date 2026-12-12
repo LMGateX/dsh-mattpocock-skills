@@ -1,8 +1,6 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.16 — Team 首版，仅适用于 DSH 0.3.0-alpha.1。** 插件协作随原生 Team 区分 Lead 与成员：Lead 管票和裁决，成员走原生委派与消息，验收后才完成整票。见[可复制的 Team 项目规则](<CONTROLS.md#team-project-rules>)。仍在使用 DSH 0.2.3-alpha.4 的用户请保留 [alpha.14 插件](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14)。Node 要求、Skills 和协作记录格式不变，详见[宿主兼容性说明](<docs/HOST_COMPATIBILITY.md>)。
-
-**未发布的 Team v2（本地开发）：** 负责人自领、拆派并持续推进，助手向直属委派者回传；Lead 管跨票例外和最终验收，并可关联逐票状态。见[更新后的项目规则](<CONTROLS.md#team-project-rules>)。
+**0.24.0-alpha.17 — Team v2，仅适用于 DSH 0.3.0-alpha.1。** 整票负责人自领、拆派、复验并持续负责；助手向直属委派者回传。Lead 管跨票例外和最终验收，也可关联票位代次，查看逐票状态与现任负责人报告。见[可复制的项目规则](<CONTROLS.md#team-project-rules>)。仍在使用 DSH 0.2.3-alpha.4 的用户请保留 [alpha.14 插件](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14)。
 
 这是一个源码公开、可复现的 DeepSeek Harness Profile Bundle，用于加载 [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution) 中定义的 Skills Channel。
 
