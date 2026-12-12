@@ -170,3 +170,10 @@ node --test --test-concurrency=1 --test-name-pattern='Team v[12]|settings turn o
 - GitHub 五件资产的大小与摘要一致，下载后逐字节比对并再次严格验包。归档 **715,244 B**，SHA-256 `9800cca5f151023c3c6a0ddd7fbba0cf21d39fa1b5fb6cb7ed6654f979d84b36`，pnpm `11.8.0`。
 - 官方管理器用该下载归档升级现有 Web Profile，返回 `application: applied`；插件启用，Host 行为 `active`。已安装文件与归档一致，定向回归 **9/9**；pnpm 的 peer 提示未阻止升级或激活。相对于安装前即时基线，Profile 配置补丁未变，未重启。未验证原会话按新规则续跑，也未做登录态浏览器验证。
 - 会话识别符和详细证据仅本机留存；公开仓库只收录上面的派单复盘。
+
+## alpha.19 发布与本机应用
+
+- [GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.19)与 [冷续接补研](<TEAM_COLD_REPLAY.md>)。`main` 与 annotated tag 原子推送，冻结提交 `8edb457c070f5d843fce623d38244f5eef9f6dcf`；稳定 latest 保留 `v0.23.0`。
+- 精确 DSH `0.3.0-alpha.1`、Node `24.22.3`、pnpm `11.8.0`。源码和绑定归档完整回归分别 **1,839/1,839**，无跳过；Host/Web 严格类型、78 项生成物、锁定 vendor、双渠道隔离 Headless 通过（stable / beta 各 27 项，逐渠道注册结果相同）。
+- 归档 **716,440 B**，SHA-256 `08b2aa8991b84d7753e2f5d99601678aa5cc43d3f00ea6bf48c7fa97ff5cb16c`；五项资产下载前后逐字节相同，GitHub API 摘要和长度均吻合，下载归档再验通过。
+- 官方管理器将同一下载归档安装至现有 Web Profile，返回 `applied`，Host `active`；183 个文件逐字节一致，安装后定向组 **29/29**。相同的压缩 JSONL 原生冷读回归在升级前的 alpha.18 上 **4/4 失败**，安装后的 alpha.19 上 **4/4 通过**。pnpm 提示 peer 依赖检查，未阻止启用。服务未重启，配置与补丁摘要未变。未修改生产历史、未唤醒原成员、未验证登录态页面。
