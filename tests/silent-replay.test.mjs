@@ -38,6 +38,7 @@ const visible = session => session.deriveMessages().map(message => message.conte
 
 test('shadow exact standalone collaboration context without deleting or rewriting the raw chat, including cold replay', options, () => {
   const session = createTestSession('owner')
+  session.append('system/message', { turn: 1, step: 1, message: sdk.createMessage({ role: 'system', content: [], source: { kind: 'system-prompt', sections: [] } }) }, { surfaceOp: 'append' })
   user(session, 'A human discusses mattpocock-controls.')
   const owned = [
     user(session, 'OWNED_SNAPSHOT', { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text: 'OWNED_SNAPSHOT' }] }),
@@ -48,15 +49,19 @@ test('shadow exact standalone collaboration context without deleting or rewritin
   user(session, 'ordinary other source', { kind: 'unrelated-mattpocock-controls' })
   const raw = session.snapshotEvents()
   for (const event of owned) assert.equal(replay.isOwnedCollaborationReplayMessage(event.data), true)
-  assert.equal(replay.isOwnedCollaborationReplayMessage(raw[0].data), false)
-  assert.equal(replay.stripOwnedCollaborationReplay(session).startsRequestSeries, true)
+  assert.equal(replay.isOwnedCollaborationReplayMessage(raw[1].data), false)
+  assert.equal(replay.stripOwnedCollaborationReplay(session, { turn: 1, step: 1 }).startsRequestSeries, true)
   assert.deepEqual(visible(session), ['A human discusses mattpocock-controls.', 'unknown source form', 'ordinary other source'])
   assert.deepEqual(session.snapshotEvents().slice(0, raw.length), raw, 'old raw events retained byte for byte')
   const cold = createTestSession('cold', session.snapshotEvents())
   assert.deepEqual(visible(cold), visible(session))
   const position = cold.seq
-  assert.equal(replay.stripOwnedCollaborationReplay(cold).startsRequestSeries, false)
+  assert.equal(replay.stripOwnedCollaborationReplay(cold, { turn: 1, step: 1 }).startsRequestSeries, false)
   assert.equal(cold.seq, position, 'already silent history must not grow')
+  const legacy = createTestSession('user-first')
+  user(legacy, 'owned', owned[0].data.source)
+  assert.deepEqual(replay.stripOwnedCollaborationReplay(legacy, { turn: 1, step: 1 }).unsupported, ['missing-system-head'])
+  assert.equal(legacy.seq, 1, 'do not introduce an invalid system node')
 })
 
 test('a structured runtime-context node keeps its unrelated sections and unknown formats remain untouched', options, () => {
@@ -78,7 +83,7 @@ test('a structured runtime-context node keeps its unrelated sections and unknown
   assert.deepEqual(session.snapshotEvents().slice(0, raw.length), raw)
   const cold = createTestSession('cold-mixed', session.snapshotEvents())
   assert.deepEqual(visible(cold), visible(session))
-  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold), { startsRequestSeries: false, unsupported: ['runtime-context-format'] })
+  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold, { turn: 1, step: 1 }), { startsRequestSeries: false, unsupported: ['runtime-context-format'] })
 })
 
 test('shadowing an attributed PTC section preserves other already projected system content', options, () => {
@@ -101,7 +106,7 @@ test('shadowing an attributed PTC section preserves other already projected syst
   }) }, { surfaceOp: 'append' })
   session.append('fixture/redact-message', { target: raw.seq })
   assert.equal(visible(session)[0], 'Native content after redaction.')
-  assert.equal(replay.stripOwnedCollaborationReplay(session).startsRequestSeries, true)
+  assert.equal(replay.stripOwnedCollaborationReplay(session, { turn: 1, step: 1 }).startsRequestSeries, true)
   const [message] = session.deriveMessages()
   assert.equal(message.content[0].text, 'Native content after redaction.', 'silent replay must not resurrect the unrelated original block')
   assert(!message.content[1].text.includes('mattpocock_record'))
@@ -123,11 +128,11 @@ test('detect historical native declarations in a cold addition series, then stop
   const visibleTools = () => sdk.projectToolUpdates(cold.deriveMessages(), unrelated, 'in-history', cold.toolHistory()).tools.map(tool => tool.name)
   assert.deepEqual(visibleTools(), ['bash', 'mattpocock_other_extension', 'mattpocock_delegate'], 'a normal removal still exposes its historical schema to this route')
   const seq = cold.seq
-  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold), { startsRequestSeries: true, unsupported: [] })
+  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold, { turn: 1, step: 1 }), { startsRequestSeries: true, unsupported: [] })
   assert.equal(cold.seq, seq, 'the helper requests a series reset; only the native loop writes its header')
   cold.append('request/header', { reason: 'series', header: { config, tools: unrelated } })
   assert.deepEqual(visibleTools(), ['bash', 'mattpocock_other_extension'])
-  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold), { startsRequestSeries: false, unsupported: [] })
+  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold, { turn: 1, step: 1 }), { startsRequestSeries: false, unsupported: [] })
 })
 
 test('a mixed historical system prompt shadows only supported collaboration bindings in its attributed PTC SDK block', options, () => {
@@ -152,7 +157,7 @@ test('a mixed historical system prompt shadows only supported collaboration bind
     source: { kind: 'system-prompt', sections: [{ state: 'active', name: 'tools:sdk', order: 2, contentIndex: 0 }] },
   }) }, { surfaceOp: 'append' })
   const raw = session.snapshotEvents()
-  assert.deepEqual(replay.stripOwnedCollaborationReplay(session), { startsRequestSeries: true, unsupported: ['ptc-sdk-format'] })
+  assert.deepEqual(replay.stripOwnedCollaborationReplay(session, { turn: 1, step: 1 }), { startsRequestSeries: true, unsupported: ['ptc-sdk-format'] })
   const [revised] = session.deriveMessages()
   assert.equal(revised.role, 'system')
   assert.deepEqual(revised.content.flatMap(block => block.text), [userNote, 'Native notice.', nativeSdk])
@@ -160,7 +165,7 @@ test('a mixed historical system prompt shadows only supported collaboration bind
   assert.deepEqual(session.snapshotEvents().slice(0, raw.length), raw)
   const cold = createTestSession('cold-ptc', session.snapshotEvents())
   assert.deepEqual(cold.deriveMessages(), session.deriveMessages())
-  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold), { startsRequestSeries: false, unsupported: ['ptc-sdk-format'] })
+  assert.deepEqual(replay.stripOwnedCollaborationReplay(cold, { turn: 1, step: 1 }), { startsRequestSeries: false, unsupported: ['ptc-sdk-format'] })
 })
 
 test('historical PTC replacement does not rewind real SystemPrompt admissions', options, async t => {

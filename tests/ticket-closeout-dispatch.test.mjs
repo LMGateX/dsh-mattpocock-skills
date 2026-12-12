@@ -116,10 +116,10 @@ test('Team v2 fences linked reports by role, task revision, mode and held T gene
   const helperTask = { id: 'task-helper', status: 'in_progress', ownerId: helper.id, revision: 1 }
   board.setTasks([task, helperTask])
   const receipt = await ok(child, status)
-  assert.deepEqual(Object.keys(receipt).sort(), ['generation','linkId','report','reportRevision','taskId','taskRevision'])
+  assert.deepEqual(Object.keys(receipt).sort(), ['generation','linkId','modeToken','report','reportRevision','taskId','taskRevision'])
   assert.equal((await cmd(helper, status)).isError, true)
   assert.equal((await cmd(root, status)).isError, true)
-  const report = { action: 'report', linkId: receipt.linkId, generation: 1, taskId: task.id, taskRevision: 2, expectedReportRevision: 0,
+  const report = { action: 'report', linkId: receipt.linkId, modeToken: receipt.modeToken, generation: 1, taskId: task.id, taskRevision: 2, expectedReportRevision: 0,
     report: { state: 'waiting', condition: 'fixture input', notifier: 'peer', resume: 'review and retest' } }
   assert.equal((await cmd(child, { ...report, authorSessionId: root.id })).isError, true)
   const saved = await ok(child, report)
@@ -148,7 +148,14 @@ test('Team v2 fences linked reports by role, task revision, mode and held T gene
   const newReport = { ...report, taskRevision: 4 }
   await ok(child, newReport)
   board.setMode(false); board.setMode(true)
-  assert.equal((await ok(child, status)).report, null, 'reenabling Team does not revive prior reports')
+  const fresh = await ok(child, status)
+  assert.equal(fresh.report, null, 'reenabling Team does not revive prior reports')
+  assert.notEqual(fresh.modeToken, receipt.modeToken)
+  assert.equal((await cmd(child, newReport)).isError, true, 'old request cannot restore the report')
+  assert.equal((await cmd(child, { ...newReport, report: { state: 'candidate', evidence: 'late' } })).isError, true)
+  assert.equal((await ok(child, status)).report, null)
+  await ok(child, { ...newReport, modeToken: fresh.modeToken })
+  assert.equal((await cmd(child, newReport)).isError, true, 'check mode even on identical content')
   board.unavailable = true; board.setTasks([{ ...task, revision: 4 }, helperTask])
   delivery = await show()
   assert.equal(delivery.owners, null); assert.equal(delivery.waiting, null); assert.ok(delivery.rows.every(row => row.activity === 'unknown' && row.report === null))

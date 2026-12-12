@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 const source = fileURLToPath(new URL('../', import.meta.url))
 const packageJson = path => JSON.parse(readFileSync(path, 'utf8'))
 const checks = new Map([
-  [join(source, 'tests/workspace-silent-host.test.mjs'), 5],
+  [join(source, 'tests/workspace-silent-host.test.mjs'), 6],
   [join(source, 'tests/silent-compaction-input.test.mjs'), 6],
 ]) // Auxiliary in-flight handoff and unfiltered host baselines are diagnostics, not acceptance.
 

@@ -35,7 +35,7 @@ import { createModelTools, modelAdapterError, sourceKey } from './model-tools.js
 import type { ModelIdentity } from './model-tools.js'
 import { isWorktreeCreationTool } from './runtime.js'
 import { modelToolDescription, parseRecordReadQuery, parseTeamRequest, recordCommandShape, RecordRequestError, recordToolParameters, type TeamRequest } from './model-tool-contract.js'
-import { isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay, TEAM_ROLE_SECTION } from './silent-replay.js'
+import { hasCollaborationToolHistory, isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay, TEAM_ROLE_SECTION } from './silent-replay.js'
 import { projectSilentCompactionInput } from './silent-compaction.js'
 import { previewText } from './controls/model-output.js'
 import { createDomainControlsStorage } from './controls/storage.js'
@@ -1461,6 +1461,7 @@ export interface RuntimeFacade {
   applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>
   applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>
   teamAction?(caller: HostCaller, request: TeamRequest, signal: AbortSignal): Promise<HostJson>
+  admitTeamMember?(caller: HostCaller, signal: AbortSignal): Promise<void>
   teamMemberContext?(caller: HostCaller, signal: AbortSignal): Promise<{ text: string; current(): boolean } | undefined>
   resourceAction(caller: HostCaller, sessionId: string, request: ResourceAction, signal: AbortSignal): Promise<unknown>
   historyAction?(caller: HostCaller, sessionId: string, input: HostJson, signal: AbortSignal, projectRead?: import('./model-tools.js').ModelHistoryProjector): Promise<unknown>
@@ -2888,7 +2889,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const boundedError = (error: unknown): Error => error instanceof RequestError || error instanceof RecordRequestError ? error : modelAdapterError(error)
     if (active.teamAction) {
       const teamTool = defineTool({ name: 'mattpocock_team',
-        description: 'Team delivery only. Lead: link {workflowId,localTicketId,generation,taskId,taskRevision}; unlink {taskId,generation,taskRevision,linkId}. Current direct owner: status {taskId}; report {taskId,linkId,generation,taskRevision,expectedReportRevision,report}. Report is {state:progress,summary}, {state:waiting,condition,notifier,resume}, or {state:candidate,evidence}; strings max 256. This does not complete a task or notify anyone.',
+        description: 'Team delivery only. Lead: link {workflowId,localTicketId,generation,taskId,taskRevision}; unlink {taskId,generation,taskRevision,linkId}. Current direct owner: status {taskId}; report {taskId,linkId,generation,taskRevision,modeToken,expectedReportRevision,report} using modeToken and reportRevision from fresh status. Report is {state:progress,summary}, {state:waiting,condition,notifier,resume}, or {state:candidate,evidence}; strings max 256. This does not complete a task or notify anyone.',
         parameters: { request: { type: 'json', required: true } },
         output: { schema: { type: 'json' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         async execute(args, exec) {
@@ -3310,7 +3311,21 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // nested dispatches); all of them share the same turn:step identity, which is the delivery step.
     const warnedReplay = new WeakMap<Session, Set<string>>()
     const teamRoleProofs = new WeakMap<Agent, { signal: AbortSignal; cut: NonNullable<Awaited<ReturnType<typeof readPreStepPolicy>>>;
-      member?: Awaited<ReturnType<NonNullable<RuntimeFacade['teamMemberContext']>>> }>()
+      needsRegistration: boolean; member?: Awaited<ReturnType<NonNullable<RuntimeFacade['teamMemberContext']>>> }>()
+    const refreshTeamProof = async (agent: Agent, signal: AbortSignal) => {
+      teamRoleProofs.delete(agent)
+      const owner = toolOwner.get(agent)
+      if (agent.session.header.origin !== 'subagent' || (owner !== undefined && teamState(agent.id, owner)?.summary.role !== 'member')) return
+      const cut = await readPreStepPolicy(agent, signal)
+      if (!cut?.policy.collaborationEnabled || teamState(agent.id, cut.ownerSessionId)?.summary.role !== 'member') return
+      let member: Awaited<ReturnType<NonNullable<RuntimeFacade['teamMemberContext']>>>
+      let needsRegistration = false
+      if (active.teamMemberContext && cut.policy.features.windows.status === 'configured' && teamRole(agent.id, cut.ownerSessionId) === 'direct') {
+        try { member = await active.teamMemberContext(agentCaller(ctx, agent), signal) }
+        catch (error) { signal.throwIfAborted(); needsRegistration = error instanceof ControlsError && error.code === 'unknown-session' }
+      }
+      teamRoleProofs.set(agent, { signal, cut, needsRegistration, ...(member === undefined ? {} : { member }) })
+    }
     const clearedTeamReplay = new WeakSet<Session>()
     const helperRule = 'Before ending your subtask, use send_message to return results, evidence and gaps to your direct delegator. A board update does not notify them. Do not close the whole ticket.'
     const directMemberRule = [
@@ -3330,21 +3345,48 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const member = proof.member?.current() === true ? '\n' + proof.member.text : ''
       return directMemberRule + member
     }
-    const reconcileSilentReplay = (agent: Agent, turn: number, step: number, teamRole = '', roleOnly = false): boolean => {
-      if (!(agent.session instanceof NativeSession)) return false
+    // SessionStore forbids reentrant append. In the pinned AgentLoop this microtask
+    // runs after publication but before the awaited prepareRequest continuation,
+    // i.e. before system admission and deriveMessages. Closing cancels the proposal.
+    const pendingReplay = new WeakMap<Session, { turn: number; step: number; run(): void }>()
+    disposers.push(ctx.on('session/event', (session, event) => {
+      if (event.type === 'step/end' || event.type === 'turn/end') pendingReplay.delete(session)
+      if (event.type !== 'step/start') return
+      const pending = pendingReplay.get(session)
+      if (!pending || pending.turn !== event.data.turn || pending.step !== event.data.step) return
+      queueMicrotask(() => {
+        if (pendingReplay.get(session) !== pending) return
+        pendingReplay.delete(session)
+        if (!closing) pending.run()
+      })
+    }))
+    const scheduleReplay = (agent: Agent, signal: AbortSignal, turn: number, step: number, former: boolean): boolean => {
+      const session = agent.session
+      if (!(session instanceof NativeSession)) return false
+      if (!former) clearedTeamReplay.delete(session)
+      const scope = (): 'direct' | 'former' | 'silent' => {
+        if (former) return 'former'
+        const proof = teamRoleProofs.get(agent)
+        return proof?.signal === signal && proof.cut.proofCurrent() && teamRole(agent.id, proof.cut.ownerSessionId) === 'direct'
+          ? 'direct' : 'silent'
+      }
       const warn = (reason: string) => {
-        let warned = warnedReplay.get(agent.session)
-        if (warned === undefined) { warned = new Set(); warnedReplay.set(agent.session, warned) }
+        let warned = warnedReplay.get(session)
+        if (!warned) { warned = new Set(); warnedReplay.set(session, warned) }
         if (!warned.has(reason)) { warned.add(reason); ctx.logger('mattpocock-controls').warn('Historical model-surface replay could not be reconciled: %s', reason) }
       }
-      try {
-        const result = stripOwnedCollaborationReplay(agent.session, { turn, step }, teamRole, roleOnly)
-        for (const gap of result.unsupported) warn(gap)
-        return result.startsRequestSeries
-      } catch {
-        warn('surface-reconciliation-failed')
-        return false
-      }
+      pendingReplay.set(session, { turn, step, run() {
+        if (signal.aborted || agent.session !== session || liveScope(agent) !== agent) return
+        try {
+          const result = stripOwnedCollaborationReplay(session, { turn, step }, former ? '' : teamRoleText(agent, signal), scope())
+          for (const gap of result.unsupported) warn(gap)
+          if (former && !result.unsupported.length) clearedTeamReplay.add(session)
+        } catch { warn('surface-reconciliation-failed') }
+      } })
+      // Replacements bump contentGeneration. Only a native tool history change
+      // without a replacement needs an explicit request series boundary.
+      try { return hasCollaborationToolHistory(session, scope()) }
+      catch { warn('tool-history-unavailable'); return true }
     }
     disposers.push(ctx.on('agent/pre-step', async ({ agent, signal, turn, step }, next): Promise<PreStepDecision> => {
       const began = performance.now()
@@ -3359,14 +3401,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         return owner !== undefined && mayUseInstruments(agent, owner)
       }
       const allowedAtAssembly = (assembled?.allowed ?? allowedNow) && modelRoleAllowed()
-      // Only silent assemblies rebase: an already assembled ON step may complete
-      // normally even if the policy changes before these downstream listeners run.
-      const role = teamRoleText(agent, signal)
-      if (!allowedAtAssembly) clearedTeamReplay.delete(session)
-      const clearFormerRole = allowedAtAssembly && session.header.origin === 'subagent' && !clearedTeamReplay.has(session)
-      if (clearFormerRole) clearedTeamReplay.add(session)
-      const startsSeries = !allowedAtAssembly ? reconcileSilentReplay(agent, turn, step, role)
-        : clearFormerRole && reconcileSilentReplay(agent, turn, step, '', true)
+      pendingReplay.delete(session)
       const handedToNative = performance.now()
       const decision = await next()
       const returned = performance.now()
@@ -3377,12 +3412,24 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const silentDecision = (): PreStepDecision => {
         signal.throwIfAborted()
         pointerAdmission.delete(agent)
-        const rebased = reconcileSilentReplay(agent, turn, step, teamRoleText(agent, signal)) || startsSeries
+        const rebased = scheduleReplay(agent, signal, turn, step, false)
         const messages = decision.messages.filter(message => !isOwnedCollaborationReplayMessage(message))
         return !rebased && messages.length === decision.messages.length ? decision
           : { ...decision, messages, ...(rebased ? { startsRequestSeries: true as const } : {}) }
       }
+      const proof = teamRoleProofs.get(agent)
+      if (proof?.signal === signal && proof.needsRegistration && proof.cut.proofCurrent() && active.admitTeamMember
+        && teamRole(agent.id, proof.cut.ownerSessionId) === 'direct') {
+        // Assembly stays read-only. After admission, fill a missing association once
+        // and renew the policy proof invalidated by that write before refreshContext.
+        try {
+          const caller = agentCaller(ctx, agent)
+          await active.admitTeamMember(caller, signal)
+          await refreshTeamProof(agent, signal)
+        } catch { signal.throwIfAborted() }
+      }
       if (!allowedAtAssembly || !modelRoleAllowed()) return silentDecision()
+      const startsSeries = session.header.origin === 'subagent' && !clearedTeamReplay.has(session) && scheduleReplay(agent, signal, turn, step, true)
       try {
         const withoutOwned = () => {
           const messages = decision.messages.filter(message => !isOwnedSnapshot(message))
@@ -3443,7 +3490,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           })
           return prepared
         }
-        return { ...decision, get messages() {
+        return { ...decision, ...(startsSeries ? { startsRequestSeries: true as const } : {}), get messages() {
           const prepared = entries.filter(visible)
           // Observe an exact native append even when an outer, lawful listener
           // copies this array without using its iterator. This is not publication proof.
@@ -3511,19 +3558,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // Capture even if a separate native setting suppresses dynamic context.
       if (agent !== undefined && toolStep?.agent === agent && modelSelection !== undefined && signal !== undefined) {
         assembledAdmission.set(agent, { signal, ...toolAdmission(agent, toolStep) })
-        teamRoleProofs.delete(agent)
-        const owner = toolOwner.get(agent)
-        if (agent.session.header.origin === 'subagent' && (owner === undefined || teamState(agent.id, owner)?.summary.role === 'member')) {
-          const cut = await readPreStepPolicy(agent, signal)
-          if (cut?.policy.collaborationEnabled === true && teamState(agent.id, cut.ownerSessionId)?.summary.role === 'member') {
-            let member: Awaited<ReturnType<NonNullable<RuntimeFacade['teamMemberContext']>>>
-            if (active.teamMemberContext && teamRole(agent.id, cut.ownerSessionId) === 'direct') {
-              try { member = await active.teamMemberContext(agentCaller(ctx, agent), signal) }
-              catch { signal.throwIfAborted() } // Optional data must not block native work.
-            }
-            teamRoleProofs.set(agent, { signal, cut, ...(member === undefined ? {} : { member }) })
-          }
-        }
+        await refreshTeamProof(agent, signal)
       }
       const accepted = await next()
       if (agent === undefined) return accepted

@@ -12,6 +12,12 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+<a id="team-cold-replay"></a>
+
+## Team 冷续接修复（2026-12-12，alpha.19）
+
+所有者授权补研、修复、推送、GitHub 预发布并为本机 Web Profile 安装同一回验制品，沿用 alpha.18 的宿主、渠道和排除项。只在原生步骤已打开后追加历史替换；不改旧日志或宿主。成员保留当前获准的专用工具声明，不恢复全局仪器。直属负责人从 `status` 取得当前关联的模式凭据 `modeToken`，`report` 必须原样带回；Team 关开后旧请求失效，包括重复请求。不改变链接身份、持久格式、任务归属或业务判断。
+
 <a id="team-v2"></a>
 
 ## Team v2：整票自治与分层调度（2026-12-12，P0/P1 已实现，已授权预发布）

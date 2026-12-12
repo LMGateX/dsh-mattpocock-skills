@@ -232,6 +232,7 @@ export interface RuntimeFacade {
     applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>;
     applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>;
     teamAction?(caller: HostCaller, request: TeamRequest, signal: AbortSignal): Promise<HostJson>;
+    admitTeamMember?(caller: HostCaller, signal: AbortSignal): Promise<void>;
     teamMemberContext?(caller: HostCaller, signal: AbortSignal): Promise<{
         text: string;
         current(): boolean;

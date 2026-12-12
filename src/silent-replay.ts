@@ -1,12 +1,13 @@
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextSnapshotSection, Message, SystemMessage, SystemPromptSectionState, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEventInput, SessionSeq } from '@deepseek-ai/dsh-session'
-import { isCollaborationToolName, stripSilentPtcSdk } from './silent-ptc-sdk.js'
+import { isCollaborationToolName, stripSilentPtcSdk, type ReplayScope } from './silent-ptc-sdk.js'
 
-function hasCollaborationToolHistory(session: Session): boolean {
+export function hasCollaborationToolHistory(session: Session, scope: ReplayScope = 'silent'): boolean {
   const { tools, updates } = session.toolHistory()
-  return tools.some(tool => isCollaborationToolName(tool.name))
-    || updates.some(update => update.additions.some(tool => isCollaborationToolName(tool.name)))
+  const stale = ({ name }: { name: string }) => name === 'mattpocock_team' ? scope !== 'direct'
+    : scope !== 'former' && isCollaborationToolName(name)
+  return tools.some(stale) || updates.some(update => update.additions.some(stale))
 }
 
 /** True only for a standalone generated collaboration message, never an ordinary chat mention. */
@@ -75,7 +76,7 @@ function isStructuredSystemSection(value: unknown): value is SystemPromptSection
     && 'contentIndex' in value && Number.isInteger(value.contentIndex)
 }
 
-export function stripPtcSystemMessage(message: SystemMessage): SystemMessage | 'unsupported' | undefined {
+export function stripPtcSystemMessage(message: SystemMessage, scope: ReplayScope = 'silent'): SystemMessage | 'unsupported' | undefined {
   const sections: readonly unknown[] | undefined = message.source.sections
   if (!Array.isArray(sections) || !sections.some(section => section !== null && typeof section === 'object'
     && 'name' in section && section.name === 'tools:sdk')) return undefined
@@ -90,7 +91,7 @@ export function stripPtcSystemMessage(message: SystemMessage): SystemMessage | '
     || (section !== target && section.state === 'active' && section.contentIndex === index))) return 'unsupported'
   const original = message.content[index]
   if (original?.type !== 'text') return 'unsupported'
-  const stripped = stripSilentPtcSdk(original.text)
+  const stripped = stripSilentPtcSdk(original.text, scope)
   if (stripped.status === 'unsupported') return 'unsupported'
   if (stripped.status !== 'stripped') return undefined
   const content = message.content.map((block, i) => i === index ? { ...original, text: stripped.text } : block)
@@ -102,7 +103,7 @@ export function stripPtcSystemMessage(message: SystemMessage): SystemMessage | '
 }
 
 interface Position { readonly turn: number; readonly step: number }
-export type CollaborationReplayGap = 'standalone-format' | 'runtime-context-format' | 'ptc-sdk-format'
+export type CollaborationReplayGap = 'standalone-format' | 'runtime-context-format' | 'ptc-sdk-format' | 'missing-system-head'
 export interface CollaborationReplayResult {
   readonly startsRequestSeries: boolean
   readonly unsupported: readonly CollaborationReplayGap[]
@@ -118,23 +119,25 @@ function shadow(seq: SessionSeq) {
  * one historical node and contributes no model message, text, or tool change.
  */
 export function stripOwnedCollaborationReplay(
-  session: Session, position: Position = { turn: 0, step: 0 },
-  teamRole = '', roleOnly = false,
+  session: Session, position: Position, teamRole = '', scope: ReplayScope = 'silent',
 ): CollaborationReplayResult {
+  const roleOnly = scope === 'former'
   const writes: SessionEventInput[] = []
   const unsupported = new Set<CollaborationReplayGap>()
-  for (const seq of session.surface.nodes) {
+  let systemHead = false
+  const nodes = session.surface.nodes
+  for (const seq of nodes) {
     // Exact-version compatibility: Session has no non-deprecated synchronous
     // event reader for its own positional surface. Do not scan the raw log.
     const event = session.eventAt(seq)
+    if (seq === nodes[0]) systemHead = event?.type === 'system/message'
     if (event?.type !== 'system/message' && event?.type !== 'user/message') continue
     // Other producers may already have projected this node (e.g. redacted a
     // different block). A replacement must preserve the current view, not
     // resurrect raw text just because an older event still stores it.
     const message = session.deriveEventMessage(event)
     if (event.type === 'system/message' && message?.role === 'system') {
-      if (roleOnly) continue
-      const replacement = stripPtcSystemMessage(message)
+      const replacement = stripPtcSystemMessage(message, scope)
       if (replacement === 'unsupported') unsupported.add('ptc-sdk-format')
       else if (replacement !== undefined) writes.push(['system/message', { ...position, message: replacement }, shadow(seq)])
       continue
@@ -148,6 +151,9 @@ export function stripOwnedCollaborationReplay(
     const replacement = standalone ? null : stripRuntimeContext(message, teamRole, roleOnly)
     if (replacement === 'unsupported') {
       unsupported.add('runtime-context-format')
+    } else if (replacement === null && !systemHead) {
+      // V4 forbids introducing a system node on a legacy user-first surface.
+      unsupported.add('missing-system-head')
     } else if (replacement === null) {
       writes.push(['system/message', { ...position, message: createMessage({
         role: 'system', content: [], source: { kind: 'system-prompt', sections: [] },
@@ -157,5 +163,5 @@ export function stripOwnedCollaborationReplay(
     }
   }
   if (writes.length > 0) session.append(writes)
-  return { startsRequestSeries: writes.length > 0 || !roleOnly && hasCollaborationToolHistory(session), unsupported: [...unsupported] }
+  return { startsRequestSeries: writes.length > 0 || hasCollaborationToolHistory(session, scope), unsupported: [...unsupported] }
 }

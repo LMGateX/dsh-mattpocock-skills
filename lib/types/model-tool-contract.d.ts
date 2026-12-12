@@ -19,6 +19,7 @@ export type TeamRequest = {
 }) | (TeamFence & {
     readonly action: 'report';
     readonly linkId: string;
+    readonly modeToken: string;
     readonly expectedReportRevision: number;
     readonly report: TeamReport;
 });

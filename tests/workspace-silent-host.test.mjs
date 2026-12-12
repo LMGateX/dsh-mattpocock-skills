@@ -72,14 +72,30 @@ test('Team v2 admits role guidance without global instruments and restores ordin
   const compact = await runtime.readInputProgress(operator, child.id, signal())
   assert.deepEqual(compact.team, { role: 'member' }); assert.equal(compact.windows, null); assert.equal(compact.records, null)
   assert.equal(board.reads, readsBeforeMemberUse, 'unlinked prompts and member panel do not sample the board')
- assert.equal((await f.execute('mattpocock_team', { request: { action: 'status', taskId: 'task-1' } }, child)).isError, true)
-  const admitted = await ctx.systemPrompt.assemble({ scope: child, agent: child, toolStep: capture(ctx, child), signal: signal(), modelSelection: { provider: 'test', model: 'test' } })
+  assert.equal((await f.execute('mattpocock_team', { request: { action: 'status', taskId: 'task-1' } }, child)).isError, true)
+  const { renderToolsSdk } = await loadSDK('@deepseek-ai/dsh-tool-registry-ptc')
+  const teamSdk = renderToolsSdk([{ name: 'mattpocock_team', description: 'Team delivery', parameters: { type: 'object' }, output: {} }])
+  const boundary = (type, step) => ctx.emit('session/event', child.session, child.session.append(type, { turn: 1, step }))
+  child.session.append('turn/start', { turn: 1 })
+  boundary('step/start', 1)
+  child.session.append('system/message', { turn: 1, step: 1, message: sdk.createMessage({
+    role: 'system', content: [{ type: 'text', text: teamSdk }],
+    source: { kind: 'system-prompt', sections: [{ name: 'tools:sdk', state: 'active', contentIndex: 0, order: 1 }] },
+  }) }, { surfaceOp: 'append' })
+  const control = signal()
+  const admitted = await ctx.systemPrompt.assemble({ scope: child, agent: child, toolStep: capture(ctx, child), signal: control, modelSelection: { provider: 'test', model: 'test' } })
   const sections = admitted.contexts.filter(section => section.name === 'mattpocock-team-role').map(({ name, text }) => ({ name, text }))
   assert.equal(sections.length, 1)
   const retained = sdk.createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot', sections },
     content: [{ type: 'text', text: '<system-reminder>\nThe following information describes your current session:\n\n' + sections[0].text + '\n</system-reminder>' }] })
   child.session.append('user/message', retained, { surfaceOp: 'append' })
   child.session.append('user/message', peer, { surfaceOp: 'append' })
+  boundary('step/end', 1)
+  await ctx.waterfall('agent/pre-step', { agent: child, signal: control, turn: 1, step: 2 }, async () => ({ kind: 'enter', messages: [peer] }))
+  boundary('step/start', 2)
+  await Promise.resolve()
+  assert.equal(child.session.deriveMessages()[0].content[0].text, teamSdk, 'the direct member still needs its SDK on step two')
+  boundary('step/end', 2)
   assert.equal((await runtime.readInputProgress(operator, fork.id, signal())).team, undefined)
   assert.doesNotMatch(await promptFor(fork), /Team direct member|Team helper/)
   assert.ok(owned(capture(ctx, root)).includes('mattpocock_record'))
@@ -93,9 +109,18 @@ test('Team v2 admits role guidance without global instruments and restores ordin
   board.rootUnavailable = false
   board.setMode(false)
   assert.doesNotMatch(await promptFor(child), /Team direct member/)
-  await pre(child, 3)
+  const before = child.session.seq
+  await pre(child, 3, [peer])
+  assert.equal(child.session.seq, before, 'a proposal alone must not rewrite history')
+  // This fixture uses a detached Session. Publish the same committed boundary as SessionStore.
+  boundary('step/start', 3)
+  await Promise.resolve()
   const currentSurface = [...child.session.surface.nodes].map(seq => child.session.deriveEventMessage(child.session.eventAt(seq)))
   assert.ok(currentSurface.some(message => message?.id === peer.id))
+  assert.doesNotMatch(JSON.stringify(currentSurface), /mattpocock_team:/)
+  boundary('step/end', 3)
+  child.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.deepEqual(await coldReplay(child.session), child.session.deriveMessages())
   assert.ok(!currentSurface.some(message => message?.id === retained.id), 'former Team guidance is absent from the ordinary surface')
   assert.ok(child.session.ownEvents().some(event => event.type === 'user/message' && event.data.id === retained.id), 'reconciliation preserves raw history')
   assert.ok(owned(capture(ctx, child)).includes('mattpocock_record'))
@@ -141,6 +166,33 @@ test('settings turn off collaboration in existing owner and child tool sets with
   await runtime.savePolicy(operator, enabled, 2, signal())
   for (const agent of [a, child, b]) assert(owned(capture(ctx, agent)).includes('mattpocock_controls'), 're-enabled trusted Agents see the tool on their next capture')
 })
+
+async function coldReplay(session) {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { SessionStore } = await loadSDK('@deepseek-ai/dsh-session-store')
+  const { SessionQueryEngine } = await loadSDK('@deepseek-ai/dsh-session-query')
+  const jsonl = await loadSDK('@deepseek-ai/dsh-session-persistence-jsonl')
+  const directory = await mkdtemp(join(tmpdir(), 'team-replay-'))
+  const ctx = new sdk.Context()
+  try {
+    await ctx.plugin(typeof jsonl.apply === 'function' ? jsonl : jsonl.default, { root: directory, compression: 'zstd' })
+    await ctx.plugin((await loadSDK('@deepseek-ai/dsh-session-data-persisted')).default)
+    const store = new SessionStore(ctx), query = new SessionQueryEngine(ctx)
+    const writer = await ctx.sessionPersistence.create(session.header)
+    try { await writer.append(await session.readEvents()); await writer.flush() }
+    finally { await writer.close() }
+    const cold = await query.observeSession(session.id, { projectionMode: 'none' })
+    try {
+      assert.equal(store.get(session.id), undefined, 'cold read without a live Agent')
+      return createTestSession(session.id, cold.events, cold.header, cold.inheritedEventCount).deriveMessages()
+    } finally { cold[Symbol.dispose]() }
+  } finally {
+    await ctx.fiber.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+}
 
 // Capture the real AgentLoop and LlmRuntime output at an inert adapter; no Profile or network.
 const requestProbes = ['native', 'ptc'].flatMap(executor => [false, true].map(held => ({ executor, held })))
@@ -323,6 +375,10 @@ for (const { executor, held } of requestProbes) test(
   assert(!serialized.includes('fixture-not-yet-admitted-plugin-snapshot'))
   assertUnrelated(request, 'ordinary second input')
   assert.deepEqual(agent.session.ownEvents().slice(0, original.length), original, 'earlier raw transcript and request records are unchanged')
+  // A Session snapshot alone does not check the V4 lifecycle. Close and reopen real JSONL.
+  const cold = await coldReplay(agent.session)
+  const prompts = messages => messages.filter(message => message.role === 'user' || message.role === 'system')
+  assert.deepEqual(prompts(cold), prompts(request.messages), 'cold replay keeps the same silent prompts')
   await runtime.savePolicy(operator, enabled, 2, signal())
   await follow('ordinary re-enabled input')
   assertEnabled(requests.at(-1))

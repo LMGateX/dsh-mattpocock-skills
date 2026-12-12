@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fixture, mountedFixture, actualAgent, core, caller, operator, signal, policy, teamFixture, ticket, workflow, loadSDK } from './fixtures/runtime-host.mjs'
+import { fixture, mountedFixture, actualAgent, core, caller, operator, signal, policy, sdk, teamFixture, ticket, workflow, loadSDK } from './fixtures/runtime-host.mjs'
 import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const { createUserMessage } = await loadSDK('@deepseek-ai/dsh-llm')
@@ -29,7 +29,8 @@ test('Team v2 preserves native messages, self-claim and original ownership throu
   } })
   const { root, child, runtime, ctx } = f
   const base = modePolicy('async-decision')
-  await f.saveEnabledFixturePolicy({ ...base, defaults: { ...base.defaults, display: { inputSummary: true } } })
+  // Existing members were created while collaboration was off. Do not pre-register them.
+  await runtime.savePolicy(operator, { ...base, defaults: { ...base.defaults, display: { inputSummary: true } } }, 0, signal())
   const rootCaller = caller(root.id)
   const write = (expectedRevision, command) => runtime.applyInstrument(rootCaller, root.id, { workflowId: 'flow', expectedRevision, ...command }, signal())
   await write(0, { action: 'put-workflow', operationId: 'flow', value: workflow })
@@ -43,13 +44,22 @@ test('Team v2 preserves native messages, self-claim and original ownership throu
   const b = await make('B', [a.id]), c = await make('C')
   const update = (actor, row, action, extra = {}) => team.updateTask(actor, { taskId: row.id, expectedRevision: row.revision, action, ...extra })
   a = await update(child, a, 'claim')
+  const link = await runtime.teamAction(rootCaller, { action: 'link', workflowId: 'flow', localTicketId: 'A', generation: 1, taskId: a.id, taskRevision: a.revision }, signal())
+  const admission = { scope: child, agent: child, toolStep: sdk.ToolStep.capture(ctx.tools, child), signal: signal(), modelSelection: { provider: 'test', model: 'test' } }
+  const assembly = await ctx.systemPrompt.assemble(admission)
+  await assert.rejects(runtime.teamMemberContext(caller(child.id), signal()), { code: 'unknown-session' })
+  await ctx.waterfall('agent/pre-step', { ...admission, turn: 1, step: 1 }, async () => ({ kind: 'enter', messages: [] }))
+  assert.match(JSON.stringify(ctx.systemPrompt.refreshContext(assembly, admission)), /Current verified linked delivery tasks/)
+  const status = await runtime.teamAction(caller(child.id), { action: 'status', taskId: a.id }, signal())
+  assert.equal(status.linkId, link.linkId)
+  assert.match((await runtime.teamMemberContext(caller(child.id), signal())).text, /Current verified linked delivery tasks/)
   const question = createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: child.id, stopReason: 'completed', summary: 'Question' }, content: [{ type: 'text', text: 'A is waiting for an A1/A2 decision.' }] })
   await update(f.agents.get('independent'), c, 'claim')
   // Simulate one ticket-local feedback cycle. No Lead message or board write starts the next action.
   const reviewerResult = createUserMessage({ source: { kind: 'agent-message', form: 'relay', senderSessionId: 'reviewer' }, content: [{ type: 'text', text: 'Found a boundary case; add one assertion and retest.' }] })
   const peerInput = createUserMessage({ source: { kind: 'agent-message', form: 'relay', senderSessionId: 'independent' }, content: [{ type: 'text', text: 'C can supply the independent fixture.' }] })
   const inbox = [reviewerResult, peerInput]
-  const reviewStep = await ctx.waterfall('agent/pre-step', { agent: child, turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages: inbox }))
+  const reviewStep = await ctx.waterfall('agent/pre-step', { agent: child, turn: 1, step: 2, signal: signal() }, async () => ({ kind: 'enter', messages: inbox }))
   assert.deepEqual(reviewStep.messages, inbox)
   assert.equal(team.getTask(root, c.id).status, 'in_progress', 'independent C can continue while A is waiting')
   assert.equal(team.getTask(root, b.id).ready, false)

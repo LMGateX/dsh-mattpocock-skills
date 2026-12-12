@@ -6,19 +6,19 @@ type TeamFence = { readonly taskId: string; readonly generation: number; readonl
 export type TeamRequest = { readonly action: 'status'; readonly taskId: string }
   | (TeamFence & { readonly action: 'link'; readonly workflowId: string; readonly localTicketId: string })
   | (TeamFence & { readonly action: 'unlink'; readonly linkId: string })
-  | (TeamFence & { readonly action: 'report'; readonly linkId: string; readonly expectedReportRevision: number; readonly report: TeamReport })
+  | (TeamFence & { readonly action: 'report'; readonly linkId: string; readonly modeToken: string; readonly expectedReportRevision: number; readonly report: TeamReport })
 export function parseTeamRequest(value: unknown): TeamRequest {
   const { action } = record(value, 'Team request')
   if (action === 'status') return { action, taskId: id(record(value, 'Team status', ['action', 'taskId']).taskId, 'taskId') }
   if (action !== 'link' && action !== 'unlink' && action !== 'report') throw new ControlsError('invalid-input', 'Team action must be link, unlink, status or report')
   const r = record(value, 'Team ' + action, ['action', 'taskId', 'generation', 'taskRevision',
-    ...(action === 'link' ? ['workflowId', 'localTicketId'] : action === 'unlink' ? ['linkId'] : ['linkId', 'expectedReportRevision', 'report'])])
+    ...(action === 'link' ? ['workflowId', 'localTicketId'] : action === 'unlink' ? ['linkId'] : ['linkId', 'modeToken', 'expectedReportRevision', 'report'])])
   const fence = { taskId: id(r.taskId, 'taskId'), generation: revision(r.generation, 'generation'), taskRevision: revision(r.taskRevision, 'taskRevision') }
   if (fence.generation === 0 || fence.taskRevision === 0) throw new ControlsError('invalid-input', 'generation and taskRevision must be positive')
   if (action === 'link') return { ...fence, action, workflowId: id(r.workflowId, 'workflowId'), localTicketId: id(r.localTicketId, 'localTicketId') }
   const linkId = id(r.linkId, 'linkId')
   return action === 'unlink' ? { ...fence, action, linkId }
-    : { ...fence, action, linkId, expectedReportRevision: revision(r.expectedReportRevision, 'expectedReportRevision'), report: parseTeamReport(r.report) }
+    : { ...fence, action, linkId, modeToken: id(r.modeToken, 'modeToken'), expectedReportRevision: revision(r.expectedReportRevision, 'expectedReportRevision'), report: parseTeamReport(r.report) }
 }
 
 /** Publicly discoverable query vocabulary; it describes shape, not caller access. */

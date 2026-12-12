@@ -1167,11 +1167,17 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   // This route has its own authorization barriers and never enters snapshot(), history,
   // native replay, resource inspection or the model-consumption frontier.
-  const teamActor=async(caller:HostCaller,signal:AbortSignal,lead:boolean)=>{
+  const teamActor=async(caller:HostCaller,signal:AbortSignal,lead:boolean,registerMember=false)=>{
     if(caller.kind!=='agent'||caller.sessionId===null)denied('Team tools require the actual agent session')
     const sid=caller.sessionId!,agent=ports.liveAgent(sid),session=agent?.session
     if(agent===undefined)denied('Team tools require a live agent')
-    const view=await identity(caller,sid,signal,false),{instance}=view
+    // A member created while collaboration was off has no controls association.
+    // Register only a verified direct member, outside the read/effect FIFO.
+    if(registerMember){
+      const parent=session?.header.parentSession
+      if(!parent||ports.teamRole?.(sid,parent)!=='direct')denied('Team reports require a direct member')
+    }
+    const view=await identity(caller,sid,signal,registerMember),{instance}=view
     if(view.policy.features.windows.status!=='configured')denied('Team delivery requires the configured T window')
     const authorized=()=>!signal.aborted&&ports.liveAgent(sid)===agent&&agent!.session===session&&ports.teamRole?.(sid,instance.ownerSessionId)===(lead?'lead':'direct')
     if(!authorized())denied(lead?'Team link management requires the Lead':'Team reports require a direct member')
@@ -1179,9 +1185,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const leases=async()=>new Map((await windowsProgram.readTicketLeasesAtCut(view,signal)).filter(row=>row.held).map(row=>[teamTicketKey(row),row]))
     return {sid,agent:agent!,session,view,board,leases,authorized}
   }
+  // Bind even the first report to the mode seen by status without exposing the root log position.
+  const teamModeToken=(link:TeamLink,board:Board)=>createHash('sha256').update(canonical([link.linkId,board.modeEpoch])).digest('hex')
   const teamStatusView=(link:TeamLink,board:Board,task:BoardTask)=>{
     const report=currentTeamReport(link,board,task)
-    return {taskId:link.taskId,linkId:link.linkId,generation:link.generation,taskRevision:task.revision,reportRevision:report?.revision??0,report:report?.value??null}
+    return {taskId:link.taskId,linkId:link.linkId,generation:link.generation,taskRevision:task.revision,modeToken:teamModeToken(link,board),reportRevision:report?.revision??0,report:report?.value??null}
   }
   const currentOwnedTeamLink=(doc:RuntimeDocument,instance:InstrumentInstance,leases:ReadonlyMap<string,TicketLease>,board:Board,sid:string,taskId:string)=>{
     const link=doc.teamLinks?.find(row=>linkMatches(row,instance)&&row.taskId===taskId&&linkHeld(row,leases)),task=board.tasks.get(taskId)
@@ -1191,7 +1199,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   const teamAction=async(caller:HostCaller,request:TeamRequest,signal:AbortSignal):Promise<HostJson>=>{
     const lead=request.action==='link'||request.action==='unlink'
-    const initial=await teamActor(caller,signal,lead)
+    const initial=await teamActor(caller,signal,lead,request.action==='status')
     const effect=async()=>{
       const actor=await teamActor(caller,signal,lead),instance=actor.view.instance
       if(initial.agent!==actor.agent||initial.session!==actor.session||!sameObservedBody(initial.view.instance,instance))denied('Team caller identity changed')
@@ -1237,6 +1245,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
         }
         const owned=currentOwnedTeamLink(doc,instance,leases,board,actor.sid,request.taskId),{link}=owned
         if(link.generation!==request.generation||link.linkId!==request.linkId)throw new ControlsError('revision-conflict','Team delivery link changed; read status')
+        if(request.modeToken!==teamModeToken(link,board))throw new ControlsError('revision-conflict','Team mode changed; read status')
         const previous=currentTeamReport(link,board,owned.task)
         if(previous!==undefined&&canonical(previous.value)===canonical(request.report)){result=parseHostJson(teamStatusView(link,board,owned.task));return doc}
         if((previous?.revision??0)!==request.expectedReportRevision)throw new ControlsError('revision-conflict','Team report changed; read status')
@@ -2726,6 +2735,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     },
     async applyTicketWindow(caller,sessionId,command:TicketWindowCommand,signal){const view=await identity(caller,sessionId,signal);return track(view.instance.instrumentInstanceId,async()=>{signal.throwIfAborted();await check(caller,sessionId,signal);if(command.action!=='release')await requireRegisteredTicket(caller,sessionId,command.workflowId,command.localTicketId);const result=await windows.apply(caller.principalId,sessionId,command);const historyCapture=await captureSafely(view,()=>captureOthers(view,caller));modelMutationOutcomes.set(result,{historyCapture});return result})},
     teamAction,teamMemberContext,
+    async admitTeamMember(caller,signal){await teamActor(caller,signal,false,true)},
     async resourceAction(caller,sessionId,input:ResourceAction,signal){
       const request=parseResourceAction(input),view=await identity(caller,sessionId,signal)
       return queue.read(signal,async()=>{

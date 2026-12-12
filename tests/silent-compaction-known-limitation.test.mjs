@@ -31,7 +31,7 @@ test('DSH 0.3.0-alpha.1 diagnostic: observe native compactRegion declarations af
   try {
     ;({ stripOwnedCollaborationReplay } = await import('../src/silent-replay.ts'))
   } finally { hook.deregister() }
-  const [{ Context }, { SessionStore }, { SessionProjectionRegistry }, { BasicCompactionEngine }, { createUserMessage }] = await Promise.all([
+  const [{ Context }, { SessionStore }, { SessionProjectionRegistry }, { BasicCompactionEngine }, { createUserMessage, createMessage }] = await Promise.all([
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-session-store'), load('@deepseek-ai/dsh-session-projection'),
     load('@deepseek-ai/dsh-compaction-basic'), load('@deepseek-ai/dsh-llm'),
   ])
@@ -51,13 +51,15 @@ test('DSH 0.3.0-alpha.1 diagnostic: observe native compactRegion declarations af
   const session = await mountTestSession(ctx, ctx.sessions, 'silent-compaction-limitation', { cwd: '/synthetic' })
   const config = { provider: 'offline-fake', model: 'offline-fake' }
   const schema = { name: 'mattpocock_record', description: 'HISTORICAL_COLLABORATION_TOOL_SCHEMA', parameters: { type: 'object' } }
+  session.append('turn/start', { turn: 1 })
+  session.append('step/start', { turn: 1, step: 1 })
   session.append('request/header', { reason: 'initial', header: { config, tools: [schema] } })
   const user = (text, source = { kind: 'user' }) => session.append('user/message', createUserMessage({ source, content: [{ type: 'text', text }] }), { surfaceOp: 'append' })
+  session.append('system/message', { turn: 1, step: 1, message: createMessage({ role: 'system', content: [], source: { kind: 'system-prompt', sections: [] } }) }, { surfaceOp: 'append' })
   const first = user('Unrelated user context before.')
   const body = 'HISTORICAL_COLLABORATION_RUNTIME_BODY'
   const owned = user(body, { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text: body }] })
   const last = user('Unrelated user context after.')
-  session.append('turn/start', { turn: 1 })
 
   // Match the gap before the normal AgentLoop commits the requested series reset.
   assert.deepEqual(stripOwnedCollaborationReplay(session, { turn: 1, step: 1 }), { startsRequestSeries: true, unsupported: [] })

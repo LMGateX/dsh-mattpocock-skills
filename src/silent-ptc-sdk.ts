@@ -100,7 +100,9 @@ function keepMembers(body: string, members: Member[]): string {
   return kept.length ? kept.map(({ start, end }) => body.slice(start, end)).join('') + '\n' : ''
 }
 
-function canonicalProjection(text: string): string | undefined {
+export type ReplayScope = 'silent' | 'direct' | 'former'
+
+function canonicalProjection(text: string, scope: ReplayScope): string | undefined {
   if (!text.startsWith(heading) || !text.endsWith(suffix)) return undefined
   const before = text.indexOf(prelude)
   if (before < 0) return undefined
@@ -112,7 +114,12 @@ function canonicalProjection(text: string): string | undefined {
   const argsBody = text.slice(argsStart, argsEnd), outputBody = text.slice(outputStart, outputEnd)
   const args = parseMap(argsBody, true), output = parseMap(outputBody, false)
   if (!args || !output || args.length !== output.length || args.some((member, i) => member.key !== output[i]!.key)) return undefined
-  if (!args.some(member => collaborationTools.has(member.key))) return text
+  const owned = args.filter(member => collaborationTools.has(member.key))
+  // A direct member retains its dedicated binding across unchanged steps.
+  // Never partially shadow a mixed SDK: the no-op system replacement loses
+  // section attribution, so a later withdrawal could not clean it again.
+  const teamOnly = owned.length === 1 && owned[0]!.key === 'mattpocock_team'
+  if (!owned.length || (scope === 'direct' && teamOnly) || (scope === 'former' && !teamOnly)) return text
   return text.slice(0, argsStart) + keepMembers(argsBody, args) + separator + keepMembers(outputBody, output) + suffix
 }
 
@@ -152,8 +159,8 @@ export interface SilentPtcSdkProjection {
   readonly text: string
 }
 
-export function stripSilentPtcSdk(text: string): SilentPtcSdkProjection {
-  const projected = canonicalProjection(text)
+export function stripSilentPtcSdk(text: string, scope: ReplayScope = 'silent'): SilentPtcSdkProjection {
+  const projected = canonicalProjection(text, scope)
   if (projected !== undefined) return { status: projected === text ? 'unchanged' : 'stripped', text: projected }
   return { status: hasOwnedDeclaration(text) ? 'unsupported' : 'unchanged', text }
 }

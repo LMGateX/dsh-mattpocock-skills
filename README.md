@@ -1,6 +1,6 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.18 — Team v2 for DSH 0.3.0-alpha.1.** Give the owner the same whole-ticket scope in the shared task and the first message. Set a separate helper budget so the owner can delegate, review and retest without step-by-step instructions. [Copyable rules (Chinese)](<CONTROLS.md#team-project-rules>) · [Dispatch review (Chinese)](<docs/TEAM_MODE_V2_PLAN.md#team-v2-dispatch-review>). On DSH 0.2.3-alpha.4 keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14).
+**0.24.0-alpha.19 — Team v2 for DSH 0.3.0-alpha.1.** Fixes out-of-step replay writes on new steps, not previously damaged logs. Read `status` again before reporting. [Cold replay (Chinese)](<docs/TEAM_COLD_REPLAY.md>). Give the owner the same whole-ticket scope in the shared task and the first message. Set a separate helper budget so the owner can delegate, review and retest without step-by-step instructions. [Copyable rules (Chinese)](<CONTROLS.md#team-project-rules>) · [Dispatch review (Chinese)](<docs/TEAM_MODE_V2_PLAN.md#team-v2-dispatch-review>). On DSH 0.2.3-alpha.4 keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14).
 
 Public-source DSH adapter and reproducible distribution bundle for the Matt Pocock Skills channels maintained in [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution).
 
