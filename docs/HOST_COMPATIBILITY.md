@@ -1,5 +1,9 @@
 # DSH 宿主版本兼容性核对
 
+## 0.24.0-alpha.16：原生 Team 首版
+
+延续 alpha.15 的精确 DSH `0.3.0-alpha.1` 与 Node 声明，不新增宿主依赖或版本豁免。Team 服务为可选能力：未接入的组合仍走原路径，已接入但暂无法核实角色时不把成员当作普通会话放权。见[Team 使用规则](<../CONTROLS.md#team-project-rules>)。
+
 ## 0.24.0-alpha.15：精确适配 DSH 0.3.0-alpha.1
 
 本版只匹配[上游标签的提交 `741a7ae`](https://github.com/deepseek-ai/deepseek-harness/commit/741a7ae1a55f760398cf93ae3fd9dbd97cb07e90)对应的 DSH `0.3.0-alpha.1`，Node 仍为 `^24.22.3 || >=26.13.1`。旧宿主 `0.2.3-alpha.4` 留在插件 alpha.14，不用版本豁免。

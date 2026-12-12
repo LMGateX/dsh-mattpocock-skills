@@ -1,6 +1,6 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.15 — DSH 0.3.0-alpha.1 compatibility.** Use this prerelease only with that exact DSH version. On DSH 0.2.3-alpha.4, keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14). The Node.js requirement, Skills and collaboration records are unchanged. See [host compatibility](<docs/HOST_COMPATIBILITY.md>).
+**0.24.0-alpha.16 — Agent Teams for DSH 0.3.0-alpha.1.** The Lead manages tickets, acceptance, and decisions; members work through native assignments and messages. A candidate handoff does not complete a shared task. See the [copyable project rules (Chinese)](<CONTROLS.md#team-project-rules>). Use this prerelease only with that exact DSH version. On DSH 0.2.3-alpha.4, keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14). The Node.js requirement, Skills and collaboration record formats are unchanged. See [host compatibility](<docs/HOST_COMPATIBILITY.md>).
 
 Public-source DSH adapter and reproducible distribution bundle for the Matt Pocock Skills channels maintained in [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution).
 

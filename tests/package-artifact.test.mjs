@@ -51,9 +51,9 @@ function validMembers() {
   ]
 }
 
-test('0.24.0-alpha.15 package policy admits exactly two metadata locale files and exports', () => {
-  const candidate = { ...packageJson, version: '0.24.0-alpha.15' }
-  assert.equal(validatePackagePolicy(candidate).version, '0.24.0-alpha.15')
+test('0.24.0-alpha.16 package policy admits exactly two metadata locale files and exports', () => {
+  const candidate = { ...packageJson, version: '0.24.0-alpha.16' }
+  assert.equal(validatePackagePolicy(candidate).version, '0.24.0-alpha.16')
   assert.deepEqual(PACKAGE_FILES_ALLOWLIST.filter(path => path.startsWith('locale/')), ['locale/en.json', 'locale/zh.json'])
 })
 
@@ -61,7 +61,7 @@ test('package policy accepts the current private source-only manifest', () => {
   const result = validatePackagePolicy(packageJson)
   assert.deepEqual(result, {
     name: '@lmgatex/dsh-mattpocock-skills',
-    version: '0.24.0-alpha.15',
+    version: '0.24.0-alpha.16',
     private: true,
     files: PACKAGE_FILES_ALLOWLIST.length,
     peerDependencies: Object.keys(EXPECTED_PEERS).sort(),

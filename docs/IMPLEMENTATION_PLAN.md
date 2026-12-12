@@ -6,7 +6,7 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 <a id="team-v1-plan"></a>
 
-## Team 首版（2026-12-12，源码已实现，未发布或安装）
+## Team 首版与 alpha.16 预发布（2026-12-12）
 
 按[已采纳的范围](<DESIGN.md#team-v1>)和[执行单](<TEAM_MODE_PLAN.md>)推进。实施基线为本插件 `0.24.0-alpha.15`（`d3187c2`，DSH `0.3.0-alpha.1`）或已包含该提交的兼容版本；不要在旧版重做逐票收口。
 
@@ -17,7 +17,7 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 交接走查使用 DSH 0.3.0-alpha.1 原生 Team 任务转换及内存会话；用户答复回传和集成验收动作由测试模拟，不代表模型执行或当前 Web 已生效。
 
-不要求复杂 TDD、先红后绿或多轮独立审计。旧批次的发布、安装和测试活动不是本批任务。
+不要求复杂 TDD、先红后绿或多轮独立审计。发布前以 DSH `0.3.0-alpha.1` 验证源码及同一归档，核验生成物、锁定 vendor、严格 tarball 与隔离 Headless 的 stable/beta。通过后非强制原子推送主线和新 annotated tag；GitHub 预发布不替换 stable latest。下载五件资产逐字节回验后，经官方 Plugin Manager 安装同一归档到现有本机 Web Profile，分开核实磁盘版本、Host 应用状态和浏览器状态。结果见[验证摘要](<VERIFICATION.md>)；不自动重启。
 
 <a id="dsh-030-alpha1-gates"></a>
 

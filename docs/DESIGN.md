@@ -20,7 +20,7 @@ This document is the authoritative implementation contract. A later implementati
 
 首版只让 Lead 管理插件协作窗口和用户裁决。成员用原生消息提出问题、交回候选和验证证据，不收插件的 T/S/M 或全局调度输入；Lead 记录、回传、组织集成验收。交回候选不等于整票完成。项目约定指导模型行动，插件不自动派工、判定交付、合并或释放 T。只在 Team 生效时取代原有冲突的切片派发与成员工具指引。
 
-按[精简实施计划](<IMPLEMENTATION_PLAN.md#team-v1-plan>)以 alpha.15 兼容基线在独立工作树实施。未授权发布、安装、重启、生产数据变更或改动宿主和上游技能。
+按[精简实施计划](<IMPLEMENTATION_PLAN.md#team-v1-plan>)以 alpha.15 兼容基线在独立工作树实施。所有者随后授权将[可复制的项目指令](<../CONTROLS.md#team-project-rules>)纳入随包文档，非强制推送并发布 `v0.24.0-alpha.16` GitHub 预发布，回验后为现有本机 Web Profile 安装同一归档。不替换稳定 latest、不发布到 npm、不自动重启、不切换用户设置、不迁移生产数据、不改宿主或上游技能。
 
 ## 0.24.0-alpha.15：DSH 0.3.0-alpha.1 兼容发版
 

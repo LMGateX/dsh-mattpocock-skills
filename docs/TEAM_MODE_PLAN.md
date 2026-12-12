@@ -1,6 +1,6 @@
 # Team 首版实施单：Lead 管票，成员交回候选
 
-2026-12-12 · 已按本执行单完成源码实施，未发布或安装。依据[设计决策](DESIGN.md#team-v1)。保留实施顺序和核验命令，作为验收参考。
+2026-12-12 · 已按本执行单完成源码实施。依据[设计决策](DESIGN.md#team-v1)。保留实施顺序和核验命令，作为验收参考；预发布及本机安装结果见[公开验证摘要](<VERIFICATION.md>)。
 
 **先认版本。** 以 `d3187c27b57d1d1f7869497ae271556015b1ce63`（插件 `0.24.0-alpha.15`、DSH `0.3.0-alpha.1`）或含该提交的兼容版本为起点。若仍在 `60886e7` / alpha.11，先换到目标版本的独立干净工作树，带入本次文档增量。不要覆盖原工作区、整份复制旧设计，或重做 alpha.14 已有的[逐票收口](https://github.com/LMGateX/dsh-mattpocock-skills/blob/d3187c27b57d1d1f7869497ae271556015b1ce63/docs/TICKET_CLOSEOUT.md)。下列源码与测试路径均相对目标版本。
 
@@ -35,7 +35,7 @@
 2. 不要把工作区总闸关掉来实现成员静默。保留 Lead 对后代运行、结算和工作树的原观察路径、已存记录及用户权限。不要删改原生历史、消息或上游技能。新派整票优先独立上下文，继承对话的成员可能已有父会话历史。
 3. 在 `src/runtime.ts` 的 `preStep` / 快照和 `src/controls/consumption.ts` 的 `facts`、`ownerActionKey`、`protocol` 接入 Lead 模式。无插件票关联时保留逐票覆盖「未知」，不因 M 有人就宣称某票在跑，也不因无人运行就重派；主提示替换「空位补切片」为下方整票规则。交付去重看真实负责人和任务变化，不仅看 M；只发必要摘要，不复制任务板正文。保持每步至多一份、无变化不重发、超时不回放旧值。
 
-**整票规则（Lead 的简短指引，不是执行器）：** 让 Lead 在委派时附上成员职责，成员不依赖插件提示。[项目指令示例](TEAM_MODE_RESEARCH.md#从开票到合入建议的实际用法)可供使用者选用；不改本仓 `AGENTS.md`。
+**整票规则（Lead 的简短指引，不是执行器）：** 让 Lead 在委派时附上成员职责，成员不依赖插件提示。应用项目可采用[可复制的项目指令](<../CONTROLS.md#team-project-rules>)；插件不改任何项目的 `AGENTS.md`。
 
 - Lead 先核对原票、前置依赖和验收目标，再占 T，给一位直属成员整票责任。更新共享板不会唤醒成员，须原生派发或发消息；返工优先续派原人。写前核实专属工作树、分支和基线，无法隔离就串行。
 - 成员交回候选提交、基线、测试与未决问题。Lead 核实后将任务转给自己，仍为进行中；需要返工再交还。合入获准目标并复验后，由 Lead 标共享任务完成、按约定收口并释放 T。提前完成会错误放开后继。
@@ -75,4 +75,4 @@ node --test --test-name-pattern='Team v1|the admitted native settlement|settings
 
 **走查一次即可：** B 依赖 A，C 独立。A 提问期间 C 可继续；用户回复只交给当前负责人；A 交回后 B 仍不可领；Lead 验收并标完成后 B 才可领。用合成场景说明结果即可，不要为此调用生产会话。提示出现不证明真实模型必然遵循。
 
-**交付检查。** 按目标仓库开发命令运行 `pnpm exec tsc -p tsconfig.json`、`pnpm exec tsc -p tsconfig.client.json --noEmit`、`node scripts/build-client.mjs --out lib/client.js --declaration`，检查生成物与差异。按仓库要求在干净候选上做预打包和实际安装包校验；不能验证时明确列出缺口，不把源码通过说成制品已验收。交接只报告变更、测试和遗留项。未经另行授权不推送、不发布、不安装、不重启、不改生产记录。
+**交付检查。** 按目标仓库开发命令运行 `pnpm exec tsc -p tsconfig.json`、`pnpm exec tsc -p tsconfig.client.json --noEmit`、`node scripts/build-client.mjs --out lib/client.js --declaration`，检查生成物与差异。按仓库要求在干净候选上做预打包和实际安装包校验；不能验证时明确列出缺口，不把源码通过说成制品已验收。发布与本机安装按[本批门禁](<IMPLEMENTATION_PLAN.md#team-v1-plan>)执行，不自动重启或变更生产记录。
