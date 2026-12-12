@@ -12,6 +12,10 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+## 0.24.0-alpha.15：DSH 0.3.0-alpha.1 兼容发版
+
+从[官方发布标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-alpha.1)核对源码；在独立工作树适配本插件实际使用的公开接口，仅声明精确宿主 `0.3.0-alpha.1`，Node 门槛不变。保留授权、业务数据、持久格式、vendor、双渠道及 provider 优先级，不扩大远程执行或 worktree 强绑定范围。通过[隔离门禁](IMPLEMENTATION_PLAN.md#dsh-030-alpha1-gates)后非强制推送及发布 GitHub 预发布，不替换稳定版、不安装或激活本机 DSH/Profile、不重启、不迁移生产数据、不 npm publish。
+
 ## 0.24.0-alpha.14：轻量任务标记与逐票收口（2026-12-11）
 
 所有者已认可[轻量标记及 root 调度合同](<TICKET_CLOSEOUT.md>)：agent 只在关键转换标记既有引用，不重写票；结算后逐票检查，优先验收交付在办票，局部停点不能当成整票暂停。模型提示不取代项目约定，也不设通用业务审批。获准隔离实施、测试、独立复核、非强制推送、GitHub 预发布、同一下载回验归档原位安装到现有本机 DSH Web Profile。首次真实标记的 V6 CAS 是按操作新增表示，非后台迁移或历史重写；保持旧数据可读，不改宿主、vendor、provider、channel，不自动重启、不迁移生产票、不 npm publish。

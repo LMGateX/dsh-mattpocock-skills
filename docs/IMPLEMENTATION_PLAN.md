@@ -4,6 +4,14 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="dsh-030-alpha1-gates"></a>
+
+## DSH 0.3.0-alpha.1：隔离适配与发版门禁
+
+1. 固定官方标签和发布 SDK；用精确宿主做版本拒绝对照、Host/Client 类型检查及完整源码回归。保留原有的权限、静默、回放、工作树和原生客户端断言。
+2. 检查锁定 vendor 与生成物；冻结候选源码，对同一归档进行严格包验证、完整回归和无凭据、隔离 Headless 的 stable/beta registry 对照。
+3. 全绿并复核后非强制原子推送主线和新 annotated tag，发布不改变稳定 latest 的 GitHub 预发布，回验五件下载资产。明确排除安装或变更本机 DSH/Profile。
+
 <a id="ticket-closeout-gates"></a>
 
 ## alpha.14：逐票收口与轻量标记验收

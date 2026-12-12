@@ -1,5 +1,14 @@
 # DSH 宿主版本兼容性核对
 
+## 0.24.0-alpha.15：精确适配 DSH 0.3.0-alpha.1
+
+本版只匹配[上游标签的提交 `741a7ae`](https://github.com/deepseek-ai/deepseek-harness/commit/741a7ae1a55f760398cf93ae3fd9dbd97cb07e90)对应的 DSH `0.3.0-alpha.1`，Node 仍为 `^24.22.3 || >=26.13.1`。旧宿主 `0.2.3-alpha.4` 留在插件 alpha.14，不用版本豁免。
+
+- [Session 状态注册](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-alpha.1/docs/upgrade-guide/v0.2.3-alpha.4/session-state-map/guide.zh.md)和[数据与服务绑定](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-alpha.1/docs/upgrade-guide/v0.2.3-alpha.4/session-data-service-binding/guide.zh.md)：真实 Session 测试需绑定创建数据的服务并挂载 Store 内核状态；官方组合已有 provider。本插件经 [SessionQuery](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-alpha.1/packages/session-query/session-query/src/observation.ts) 读取子代理目录。无论冷读还是热读，宿主都会在发出租约前拒绝含停止视图的投影，沿用既有的未知覆盖处理，不用前缀冒充当前事实。
+- [Continuable provider](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-alpha.1/docs/upgrade-guide/v0.2.3-alpha.4/subagent-continuable-provider/guide.zh.md) 改为声明式；插件仍调用原生 `startActivation`，不替换 provider。[工作目录上下文](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-alpha.1/docs/upgrade-guide/v0.2.3-alpha.4/working-directory-context-plugin/guide.zh.md)由基础组合提供。根目录记录不能证明子代理首次绑定，不开放显式 worktree 强绑定。
+- [执行主机更名](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-alpha.1/docs/upgrade-guide/v0.2.3-alpha.4/exec-host-rename/guide.zh.md)影响原生嵌套工具测试的 parent 对象；插件不声明远程执行能力，也不配置独立 PTC bootstrap 或 SSH daemon。
+- Web 继续使用原生输入栏、标题栏、侧栏、设置与工具卡插槽和共享 React，不依赖已改名的 session-panel 活动注册 API。插件不使用 Forge、CUA、投屏、聊天导入或模型目录接口；无需为这些宿主变化调整组合。未操作生产 Profile 或会话数据。
+
 ## 0.24.0-alpha.12：精确适配 DSH 0.2.3-alpha.4
 
 [上游发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.3-alpha.4)的固定源码为 [`da0d9842537f4ce472691d53ad9467eaa5a0b0a8`](https://github.com/deepseek-ai/deepseek-harness/commit/da0d9842537f4ce472691d53ad9467eaa5a0b0a8)。要求精确 `engines.dsh: 0.2.3-alpha.4`；Node `^24.22.3 || >=26.13.1` 不变，兼容验收使用 Node 24.22.3。alpha.3 用户应继续使用此前兼容的插件版本，不替换稳定版。

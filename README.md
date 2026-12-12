@@ -1,5 +1,7 @@
 # DSH Matt Pocock Skills
 
+**0.24.0-alpha.15 — DSH 0.3.0-alpha.1 compatibility.** Use this prerelease only with that exact DSH version. On DSH 0.2.3-alpha.4, keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14). The Node.js requirement, Skills and collaboration records are unchanged. See [host compatibility](<docs/HOST_COMPATIBILITY.md>).
+
 Public-source DSH adapter and reproducible distribution bundle for the Matt Pocock Skills channels maintained in [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution).
 
 **Current status:** The core adapter and historical Phase 4 artifact verification are complete. The Phase 5 behavioral campaign is closed but failed: two trials passed and one had a hard failure. The collaboration implementation and review fixes have passed mechanical source/build/test acceptance; results and separately recorded clean-source artifact gates are described in [the public verification summary](<docs/VERIFICATION.md>). Public source alone does not authorize installation, activation or deployment; the latest accepted owner authorization and independently verified delivery state govern each batch. npm publication and automatic service restart remain excluded.

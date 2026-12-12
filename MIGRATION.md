@@ -1,5 +1,9 @@
 # Migrating an existing repository across Skills v1.3
 
+## Plugin 0.24.0-alpha.15 — DSH 0.3.0-alpha.1
+
+Use this bundle only on DSH `0.3.0-alpha.1`; keep alpha.14 on `0.2.3-alpha.4`. No plugin data migration or channel change is needed. The V6 downgrade constraint below still applies.
+
 ## Plugin 0.24.0-alpha.14 — task progress
 
 - Installation does not migrate, backfill or reclassify records, turn on collaboration, or wake agents. Existing references without progress remain unmarked. Refresh an already-open Web page to load the current companion client.
