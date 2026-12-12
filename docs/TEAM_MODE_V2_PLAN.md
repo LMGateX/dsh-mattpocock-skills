@@ -160,3 +160,13 @@ node --test --test-concurrency=1 --test-name-pattern='Team v[12]|settings turn o
 **修正。** 同时检查共享任务和首条委派，分开列出负责人的范围、助手数量和验证预算。授权允许时，负责人把独立工作交给自己的助手；助手向其显式回传，由负责人继续修复、复验。只读预检仍可作为明确的局部任务，不能冒充整票授权。旧任务需要在真实权限内纠正，并向当前负责人说明替换了哪些指令；升级插件不会改写既有任务或消息。
 
 **验收。** 以实际父子委派、回传后的后续工作和整票验收为准；参见[三票走查](<TEAM_MODE_V2_PLAN.md#checks>)。测试能验证提示投递和宿主状态转换，不能证明模型一定主动下派或消息一定唤醒。
+
+<a id="team-v2-alpha18-release"></a>
+
+## alpha.18 发布与本机应用
+
+- [GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.18)以 `fe3946bde92ae3e904abdcd9919b142c0e07d708` 为冻结源码；`main` 与新 annotated tag 经非强制原子推送。稳定 `latest` 保持 `v0.23.0`。
+- 冻结源码与绑定同一归档的回归各 **1,839/1,839**，零跳过、零失败。预打包与严格归档验证通过：78 项生成物字节一致，vendor 未变，归档 183 个常规文件，stable/beta 各 27 项 Skills，精确 DSH `0.3.0-alpha.1` 的隔离 Headless 中两渠道的源码与归档注册字节一致。
+- GitHub 五件资产的大小与摘要一致，下载后逐字节比对并再次严格验包。归档 **715,244 B**，SHA-256 `9800cca5f151023c3c6a0ddd7fbba0cf21d39fa1b5fb6cb7ed6654f979d84b36`，pnpm `11.8.0`。
+- 官方管理器用该下载归档升级现有 Web Profile，返回 `application: applied`；插件启用，Host 行为 `active`。已安装文件与归档一致，定向回归 **9/9**；pnpm 的 peer 提示未阻止升级或激活。相对于安装前即时基线，Profile 配置补丁未变，未重启。未验证原会话按新规则续跑，也未做登录态浏览器验证。
+- 会话识别符和详细证据仅本机留存；公开仓库只收录上面的派单复盘。
