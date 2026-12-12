@@ -2,6 +2,13 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.15：DSH 0.3.0-alpha.1 兼容发版（2026-12-12，UTC+08:00）
+
+- [上游精确标签](https://github.com/deepseek-ai/deepseek-harness/tree/741a7ae1a55f760398cf93ae3fd9dbd97cb07e90)与发布 SDK 分别核验。Node `24.22.3`、pnpm `11.8.0`；[兼容范围](HOST_COMPATIBILITY.md)仅限 DSH `0.3.0-alpha.1`。适配版本声明、锁与原生验收夹具；从前版重建的 Host、Client、声明、vendor 与 catalog 字节不变。
+- 冻结源码 [`c2368a6`](https://github.com/LMGateX/dsh-mattpocock-skills/commit/c2368a68e25b7420606b65a2532ef820f787ec19)。冻结源码及绑定同一归档的完整套件各 **1,833/1,833**，均无失败、取消或跳过；归档模式显式绑定 Host 模块、闭合 Client 与 PluginManager，源码专用断言仍测源码。精确静默准入 **11/11**。通过 Host/Client 类型检查、全量生成字节、锁定 Skills 和严格包校验。
+- [GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.15)：非强制原子推送 `main` 和新 annotated tag；稳定 latest 保持 `v0.23.0`。归档 **695,053 B / 183 个常规文件**；SHA-256 `fb8a367ffc35016ac8c043fa7069bc43393295dae8ae46d5d2b0b8ff9d16a39c`。五个下载资产与原件逐字节一致，GitHub API 的大小、摘要均相符。发行前和下载后的归档分别通过严格校验与独立 Headless 运行；stable/beta 各 **27** 个 Skills，逐渠道源码与归档的 registry 报告字节一致。
+- 只在独立工作树和临时配置中验收。**未安装或激活到现有本机 DSH/Profile、未重启服务、未迁移生产数据。** 隔离 DOM 并非登录态 GUI 验收。此记录在发行后追加，不移动标签或重打包。
+
 ## 0.24.0-alpha.14：轻量任务状态与逐票收口（2026-12-11，UTC+08:00）
 
 - [冻结契约](TICKET_CLOSEOUT.md)和[验收门禁](IMPLEMENTATION_PLAN.md#ticket-closeout-gates)经独立 Standards、Spec 与界面复核。真实挂载工具、Store、Session 和隔离 DOM 验证：第一次写标记才产生 V6，具名阻塞不可缺字段，标记作者与引用来源作者分离；结算同一步在运行总数不变时仍能识别换票，核对多票已受理与原执行/新授权冲突，无法观测的原生收件箱待运行保持未知。原生通知保序，不新增 wake、自动派工或释放。
