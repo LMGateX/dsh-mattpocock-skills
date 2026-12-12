@@ -52,8 +52,15 @@ test('Team v2 admits role guidance without global instruments and restores ordin
     const prompt = await promptFor(agent, step)
     assert.doesNotMatch(prompt, /mattpocock_record|Collaboration instruments/)
     assert.match(prompt, /direct delegator/)
-    if (agent === child) assert.match(prompt, /if explicitly entrusted with a whole ticket/)
-    else assert.doesNotMatch(prompt, /Team direct member/)
+    if (agent === child) {
+      assert.match(prompt, /if explicitly entrusted with a whole ticket/)
+      assert.match(prompt, /use subagent.*first independent/i)
+      assert.match(prompt, /each result.*without waiting for the Lead/i)
+      assert.match(prompt, /send_message.*lead.*complete candidate/i)
+    } else {
+      assert.match(prompt, /Team helper:.*send_message.*direct delegator/)
+      assert.doesNotMatch(prompt, /Team direct member|complete candidate/)
+    }
     assert.deepEqual((await pre(agent, 2, [peer])).messages, [peer])
   }
   const capturedRead = await executeRegistryTool(ctx, { name: 'mattpocock_record', arguments: { request: { action: 'read' } }, callId: 'team-stale-record', agent: child, signal: signal(), toolStep: old }, loadSDK)
@@ -74,6 +81,7 @@ test('Team v2 admits role guidance without global instruments and restores ordin
   child.session.append('user/message', retained, { surfaceOp: 'append' })
   child.session.append('user/message', peer, { surfaceOp: 'append' })
   assert.equal((await runtime.readInputProgress(operator, fork.id, signal())).team, undefined)
+  assert.doesNotMatch(await promptFor(fork), /Team direct member|Team helper/)
   assert.ok(owned(capture(ctx, root)).includes('mattpocock_record'))
   const lead = await runtime.readSession(operator, root.id, signal())
   assert.equal(lead.windows.T.used, 1, 'the captured release did not mutate T')

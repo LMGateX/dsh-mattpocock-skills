@@ -49,6 +49,13 @@ test('declares one private installable DSH bundle', async () => {
   ])
 })
 
+test('Team v2 ships the copyable project instructions verbatim', async () => {
+  const rules = await readFile(join(root, 'docs/TEAM_MODE_V2_PROJECT_RULES.md'), 'utf8')
+  const guide = await readFile(join(root, 'CONTROLS.md'), 'utf8')
+  const section = guide.split('<a id="team-project-rules"></a>')[1]
+  assert.equal(section?.split('```markdown\n')[1]?.split('\n```')[0], rules.trimEnd())
+})
+
 test('exports the closed channel set declared by the vendored distribution', async () => {
   const plugin = await import('../lib/index.js')
   assert.equal(plugin.name, 'dsh-mattpocock-skills')

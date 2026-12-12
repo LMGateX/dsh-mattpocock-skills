@@ -65,6 +65,10 @@ test('Team v2 preserves native messages, self-claim and original ownership throu
   const decision = await ctx.waterfall('agent/pre-step', { agent: root, messages, turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages }))
   assert.deepEqual(decision.messages.slice(0, 3), messages)
   const text = textFrom(decision.messages.slice(3))
+  // A ticket label cannot undo a one-shot assignment which forbids the owner from delegating.
+  assert.match(text, /both the shared task and the first message.*whole ticket/i)
+  assert.match(text, /helper slots.*owner.*subagent/i)
+  assert.match(text, /correct.*send_message.*same owner/i)
   assert.match(text, /Keep the original member responsible for follow-up/)
   assert.doesNotMatch(text, /transfer the shared task to yourself/)
   assert.match(text, /verify the current responsible member and explicitly relay the answer/)

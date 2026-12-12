@@ -3312,16 +3312,23 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const teamRoleProofs = new WeakMap<Agent, { signal: AbortSignal; cut: NonNullable<Awaited<ReturnType<typeof readPreStepPolicy>>>;
       member?: Awaited<ReturnType<NonNullable<RuntimeFacade['teamMemberContext']>>> }>()
     const clearedTeamReplay = new WeakSet<Session>()
-    const helperRule = 'Team helper: complete the assigned scope. Before ending, use send_message to give your direct delegator the result, evidence and gaps. A board update does not notify or wake them; your result does not complete the whole ticket.'
+    const helperRule = 'Before ending your subtask, use send_message to return results, evidence and gaps to your direct delegator. A board update does not notify them. Do not close the whole ticket.'
+    const directMemberRule = [
+      'Team direct member: if explicitly entrusted with a whole ticket, verify ownership. Claim it at the current revision if ready and unowned; if already yours, start now. Check worktree, baseline and write scope. Flag conflicting limits to the Lead; never exceed them.',
+      'As verified owner, within budget, use subagent now for the first independent implementation, test or review. Give helpers disjoint scopes and require send_message back to you. Continue other work. If unable to delegate, state why and do permitted work yourself.',
+      'On each result, integrate, review, fix, retest and delegate remaining checks without waiting for the Lead. Ask peers directly for inputs. Escalate only authority or budget gaps, unresolved conflicts, user choices or whole-ticket blockers. Wait only when nothing independent remains; name trigger, notifier and next action.',
+      'Use send_message to lead for the complete candidate with baseline, commits, evidence per requirement and risks. Keep ownership for rework until Lead acceptance.',
+      'If assigned only a helper task instead: ' + helperRule,
+    ].join(' ')
     const teamRoleText = (agent: Agent, signal?: AbortSignal): string => {
       const proof = teamRoleProofs.get(agent)
       if (proof === undefined || proof.signal !== signal || !proof.cut.proofCurrent()
         || teamState(agent.id, proof.cut.ownerSessionId)?.summary.role !== 'member') return ''
       const { header } = agent.session
       if (header.origin !== 'subagent' || header.parentSession === undefined) return ''
-     if (header.parentSession !== proof.cut.ownerSessionId) return helperRule
+      if (header.parentSession !== proof.cut.ownerSessionId) return 'Team helper: work only on the assigned subtask. ' + helperRule
       const member = proof.member?.current() === true ? '\n' + proof.member.text : ''
-      return 'Team direct member: if explicitly entrusted with a whole ticket, verify the native task and claim it at its current revision if ready and unowned. If already yours, start without another approval. Check actual worktree, baseline and write scope. Within scope and budget, split, delegate, integrate, review, fix and retest until the whole ticket is ready; a slice result is not a stopping point. Message peers directly for needed inputs; escalate only real conflicts, authority/budget changes, user choices or a whole-ticket blocker. If no independent work remains, name the wait, who will notify you and the restart condition. Hand off the complete candidate and keep ownership for follow-up until Lead accepts. Otherwise follow the helper rule. ' + helperRule + member
+      return directMemberRule + member
     }
     const reconcileSilentReplay = (agent: Agent, turn: number, step: number, teamRole = '', roleOnly = false): boolean => {
       if (!(agent.session instanceof NativeSession)) return false
