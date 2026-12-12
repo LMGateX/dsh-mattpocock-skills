@@ -262,6 +262,8 @@ export interface WindowUsageProjection {
 }
 /** Object capability captured only by trusted construction; never serialize as a tool. */
 export interface WindowProgramPort {
+    /** Internal current T read on an already authorized plugin cut. Never exported as a tool or Remote. */
+    readTicketLeasesAtCut(view: SessionControlsView, signal: AbortSignal): Promise<readonly TicketLease[]>;
     readUsageAtCut(view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal): Promise<WindowUsageProjection>;
     readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows>;
     reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>;

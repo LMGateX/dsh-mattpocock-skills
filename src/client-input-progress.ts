@@ -7,6 +7,11 @@ import type { InputProgress, TeamSummary } from './controls/remote-contract.js'
 
 export type InputProgressChoice = 'T' | 'S' | 'M' | 'pending' | 'awaiting'
 export const teamMemberCountText = (team: Extract<TeamSummary, { role: 'lead' }>): string => '成员 ' + (team.used ?? '未知')
+export function teamDeliveryText(team: Extract<TeamSummary, { role: 'lead' }>): string {
+  const delivery = team.delivery
+  return delivery === undefined ? teamMemberCountText(team) : '整票负责人 ' + (delivery.owners ?? '未知')
+    + ' · 待核 ' + (delivery.review ?? '未知') + ' · 等待 ' + (delivery.waiting ?? '未知') + ' · 待集成 ' + (delivery.candidates ?? '未知')
+}
 export function teamInputHint(team: TeamSummary | undefined): string | null {
   if (team?.role === 'member') return '团队成员：请使用原生共享任务和消息，票窗口与裁决在主会话处理。'
   return team?.role === 'unknown' ? '团队角色未知；不显示旧窗口或裁决。' : null
@@ -122,7 +127,7 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
         h('span', null, '任务引用 ' + summary.totalTaskReferences + ' · 旧票 ' + summary.totalTickets + '（业务报告） · ' + (summary.countingScope === 'assignment' ? '当前分配范围统计' : '当前实例统计')),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
         pending === 0 ? pick('pending', '裁决设置', '裁决设置') : pick('pending', '待你裁决 ' + count(pending)),
-        windowEntry('T'), value.team?.role === 'lead' ? pick('M', teamMemberCountText(value.team)) : windowEntry('S'),
+        windowEntry('T'), value.team?.role === 'lead' ? pick('M', teamDeliveryText(value.team)) : windowEntry('S'),
         policy?.status === 'active' ? h('span', { 'data-recommendation-policy': 'active',
           title: '推荐支持预授权已启用' + (policy.expiresAt === null ? ' · 持续生效' : ''),
           'aria-label': '推荐支持预授权已启用' + (policy.expiresAt === null ? '（持续生效）' : ''),

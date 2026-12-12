@@ -245,6 +245,8 @@ export interface WindowUsageProjection {
 
 /** Object capability captured only by trusted construction; never serialize as a tool. */
 export interface WindowProgramPort {
+  /** Internal current T read on an already authorized plugin cut. Never exported as a tool or Remote. */
+  readTicketLeasesAtCut(view: SessionControlsView, signal: AbortSignal): Promise<readonly TicketLease[]>
   readUsageAtCut(view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal): Promise<WindowUsageProjection>
   readModelRows(principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal): Promise<WindowModelRows>
   reserveExecution(principal: string, sessionId: string, request: ExecutionRequest): Promise<ExecutionReservation>
@@ -819,6 +821,7 @@ export class SessionWindows {
       compactHistory: (principal: string, sessionId: string, request: WindowCompactRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#compact(principal, sessionId, request, signal, progress),
       purgeHistory: (principal: string, sessionId: string, request: WindowPurgeRequest, signal?: AbortSignal, progress?: CleanupWriteProgress) => this.#purge(principal, sessionId, request, signal, progress),
       readUsageAtCut: (view: SessionControlsView, activity: NativeSubagentActivity | undefined, signal: AbortSignal) => this.#readUsageAtCut(view, activity, signal),
+      readTicketLeasesAtCut: async (view: SessionControlsView, signal: AbortSignal) => (await this.#load(view.instance, signal)).tickets,
       readModelRows: (principal: string, sessionId: string, selection: WindowModelRowSelection, signal?: AbortSignal) => this.#readModelRows(principal, sessionId, selection, signal) }))
   }
   async read(principal: string, sessionId: string, signal?: AbortSignal): Promise<WindowSnapshot> {

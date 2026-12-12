@@ -11,12 +11,13 @@ const textFrom = messages => {
 }
 const modePolicy = mode => policy(undefined, { pendingDecisions: { enabled: true, interactionMode: mode } })
 
-test('Team v1 preserves native messages and requires explicit handoff, decision relay and acceptance',
+test('Team v2 preserves native messages, self-claim and original ownership through acceptance',
   { skip: !process.env.DSH_CONTROLS_HOST_ROOT }, async t => {
   const { TeamService } = await loadSDK('@deepseek-ai/dsh-agent-team')
   const f = await mountedFixture(t, { async configureBeforeMount(input) {
     const { ctx, root, agents } = input
     for (const id of ['replacement', 'independent']) agents.set(id, actualAgent(id, { parent: root.id, managed: true }))
+    agents.set('reviewer', actualAgent('reviewer', { parent: input.child.id, managed: true }))
     root.session = createTestSession(root.id, [], root.session.header)
     teamFixture(input, { native: true })
     ctx.provide('sessions', { get: id => agents.get(id)?.session, flush: async () => true })
@@ -41,9 +42,15 @@ test('Team v1 preserves native messages and requires explicit handoff, decision 
   let a = await make('A')
   const b = await make('B', [a.id]), c = await make('C')
   const update = (actor, row, action, extra = {}) => team.updateTask(actor, { taskId: row.id, expectedRevision: row.revision, action, ...extra })
-  a = await update(root, a, 'reassign', { owner: child.id })
+  a = await update(child, a, 'claim')
   const question = createUserMessage({ source: { kind: 'subagent-settled', form: 'notice', senderSessionId: child.id, stopReason: 'completed', summary: 'Question' }, content: [{ type: 'text', text: 'A is waiting for an A1/A2 decision.' }] })
   await update(f.agents.get('independent'), c, 'claim')
+  // Simulate one ticket-local feedback cycle. No Lead message or board write starts the next action.
+  const reviewerResult = createUserMessage({ source: { kind: 'agent-message', form: 'relay', senderSessionId: 'reviewer' }, content: [{ type: 'text', text: 'Found a boundary case; add one assertion and retest.' }] })
+  const peerInput = createUserMessage({ source: { kind: 'agent-message', form: 'relay', senderSessionId: 'independent' }, content: [{ type: 'text', text: 'C can supply the independent fixture.' }] })
+  const inbox = [reviewerResult, peerInput]
+  const reviewStep = await ctx.waterfall('agent/pre-step', { agent: child, turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages: inbox }))
+  assert.deepEqual(reviewStep.messages, inbox)
   assert.equal(team.getTask(root, c.id).status, 'in_progress', 'independent C can continue while A is waiting')
   assert.equal(team.getTask(root, b.id).ready, false)
   const pendingBefore = await runtime.readInputProgress(operator, root.id, signal())
@@ -58,14 +65,14 @@ test('Team v1 preserves native messages and requires explicit handoff, decision 
   const decision = await ctx.waterfall('agent/pre-step', { agent: root, messages, turn: 1, step: 1, signal: signal() }, async () => ({ kind: 'enter', messages }))
   assert.deepEqual(decision.messages.slice(0, 3), messages)
   const text = textFrom(decision.messages.slice(3))
-  assert.match(text, /transfer the shared task to yourself and keep it in_progress/)
+  assert.match(text, /Keep the original member responsible for follow-up/)
+  assert.doesNotMatch(text, /transfer the shared task to yourself/)
   assert.match(text, /verify the current responsible member and explicitly relay the answer/)
   assert.match(text, /Only after integration .* and acceptance checks/)
   const pendingAfter = await runtime.readInputProgress(operator, root.id, signal())
   assert.equal(pendingAfter.windows.T.used, pendingBefore.windows.T.used)
   assert.equal(pendingAfter.records.summary.pendingUserDecisionCount, 1, 'guidance does not write an answer or close a record')
   assert.equal(team.getTask(root, a.id).ownerId, 'replacement', 'notices do not auto-transfer the task')
-  a = await update(root, a, 'reassign', { owner: root.id })
   assert.equal(a.status, 'in_progress')
   await assert.rejects(update(child, b, 'claim'), { code: 'TEAM_TASK_BLOCKED' })
   // Stand in for a Lead that has verified the actual integration and acceptance.

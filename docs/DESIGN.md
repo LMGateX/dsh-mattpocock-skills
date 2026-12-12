@@ -12,6 +12,18 @@
 
 This document is the authoritative implementation contract. A later implementation choice may refine mechanics, but it must not contradict a locked decision below. Changing a locked decision requires explicit owner approval and an update to this document in the same commit.
 
+<a id="team-v2"></a>
+
+## Team v2：整票自治与分层调度（2026-12-12，P0/P1 本地实现）
+
+[实施单](<TEAM_MODE_V2_PLAN.md>)面向 `0.24.0-alpha.16` 及其兼容后继。以下决定替代首版的「成员完全静默、候选交接即转给 Lead」及与此冲突的切片调度指引。`alpha.16` 的实际行为仍见[已发布指南](<../CONTROLS.md#team-project-rules>)。
+
+- **一票一位交付负责人。** Team 仍使用原生子代理树和共享任务板。Lead 管计划、硬依赖、T、跨票冲突、真正的用户裁决和目标分支验收。整票共享任务表达原票的交付目标；就绪时优先并行委派、自领开工。占 T、挂在 Lead 名下、成员在册或共享任务进行中都不是开工证据。
+- **负责人管整票，助手向直属委派者交付。** 负责人在既有权限、写区和资源预算内自行拆派、整合、评审、修复与复验，能独立推进就继续。伙伴直接交换输入，只有超出本票职责的事项才升级。明确用消息通知下一棒；结束一轮、写看板或收到入箱回执均不保证后续执行。整票候选交回时原负责人留任补验，只有实际换人才改派。Lead 合入并验收后显式完成共享任务，再按项目约定释放 T。
+- **角色指导与仪器权限分离。** 按[投递约束](<CONSUMPTION.md#team-v2-delivery>)向核实的 Team 成员提供职责提示，不恢复全局工具或快照。原生任务归属、插件票的定位和数据授权分别核验。M 继续表示负责中成员（可能包含助手），S 保持真实运行口径，均不充当交付进度、空位或机器资源许可。业务结论来自原票、项目约定和有来源的报告，不从执行信号推断。
+
+先交付角色指导，再做逐票可见性；资源调度及异常续推独立评估。保持原生 Team 开关、非 Team 行为、协作关闭静默及既有权限。本轮仅在指定工作树实施并验证 P0/P1，不是上线记录；不沿用首版的发布与安装授权，不改消费项目、宿主、上游技能、渠道或 provider 优先级。
+
 <a id="team-v1"></a>
 
 ## Team 首版：整票委派、成员占位与集中裁决（2026-12-12，已认可，源码已实现）

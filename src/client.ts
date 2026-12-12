@@ -13,7 +13,7 @@ import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { NativeSubagentTree, createSubagentNavigationSource } from './client-subagents.js'
-import { CompactInputProgress, teamInputHint, teamMemberCountText, useInputProgress } from './client-input-progress.js'
+import { CompactInputProgress, teamDeliveryText, teamInputHint, teamMemberCountText, useInputProgress } from './client-input-progress.js'
 import type { InputProgressChoice } from './client-input-progress.js'
 import { countTaskMarkers, readTaskMarker, taskMarkerLabel, workflowReferenceSummaryLine } from './client-task-progress.js'
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
@@ -955,7 +955,7 @@ export function compactInstrumentSummary(view: ClientSessionSnapshot): { readonl
   const ticket = '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + (records === null ? '未知' : countText(records.summary.totalTickets)) + '（业务报告）' + (custom ? ' · ' + custom : '') + (statuses.length > 2 ? ' · 更多 ' + (statuses.length - 2) : '')
   const [T = 'T 未知', S = 'S 未知'] = windowSummary(view.windows, view.health)
   const resource = resourceSummary(view)
-  const parts = ['待用户裁决 ' + (records === null ? '未知' : countText(records.summary.pendingUserDecisionCount)), ticket, T, view.team?.role === 'lead' ? teamMemberCountText(view.team) : S,
+  const parts = ['待用户裁决 ' + (records === null ? '未知' : countText(records.summary.pendingUserDecisionCount)), ticket, T, view.team?.role === 'lead' ? teamDeliveryText(view.team) : S,
     bindingSummary(view), observationSummary(view), resource.label]
   const detail = '实例 ' + view.instance.instrumentInstanceId + ' · ' + (records?.summary.countingScope ?? '统计未知') + ' · ' + parts.join(' · ') + (needsRecordCheck(inputRecords(view)) ? ' · 记录核对' : '')
     + (statuses.length ? ' · 完整状态：' + statuses.map(row => row.text).join(' · ') : '') + (resource.reason === null ? '' : ' · 资源读取原因：' + resource.reason)
@@ -1768,7 +1768,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
       records === null ? diagnostic('任务引用与旧票报告未知') : h('span', null, '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + countText(records.summary.totalTickets) + '（业务报告） · ' + countingScopeText(records.summary.countingScope)),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
         pending === 0 ? h('button', { type: 'button', 'aria-label': '裁决设置', 'aria-expanded': selected === 'pending', 'aria-controls': regionPrefix, style: { ...inputTextButtonStyle, color: decisionSecondary }, onClick: () => selected === 'pending' ? close() : select('pending') }, '裁决设置') : entrance('pending', '待你裁决 ' + countText(pending)),
-        windowEntrance('T'), team === undefined ? windowEntrance('S') : entrance('M', teamMemberCountText(team)),
+        windowEntrance('T'), team === undefined ? windowEntrance('S') : entrance('M', teamDeliveryText(team)),
         policyActive ? h('span', { key: 'recommendation-policy', 'data-recommendation-policy': 'active', title: '推荐支持预授权已启用' + (policy?.expiresAt === null ? ' · 持续生效' : ''), 'aria-label': '推荐支持预授权已启用' + (policy?.expiresAt === null ? '（持续生效）' : ''), style: { color: 'var(--dsw-alias-state-success-primary, #2f855a)', fontWeight: 600, whiteSpace: 'nowrap' } }, '推荐支持 启用') : null,
         pending === 0 && needsRecordCheck(records) ? entrance('awaiting', '记录核对', true) : null,
         props.readingControl?.returnToCompact ? h('button', { type: 'button', style: inputTextButtonStyle, onClick: props.readingControl.returnToCompact }, '返回轻量摘要') : null)),
@@ -1817,7 +1817,21 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
 }
 
 function TeamMembers({ team }: { readonly team: NonNullable<Extract<ClientSessionSnapshot['team'], { role: 'lead' }>> }): ReactElement {
+  const delivery = team.delivery
+  const activity = { unknown: '运行未知', unlinked: '未关联', ready: '就绪待领', blocked: '原生依赖未就绪', 'assigned-unconfirmed': '已在办，待核运行',
+    'owner-running': '负责人在跑', 'helper-running': '已核实助手在跑', 'no-visible-run': '无可见运行', 'native-completed': '原生任务已完成；仍占 T' } as const
   return h('div', { 'aria-label': '负责中成员与共享任务' },
+    delivery === undefined ? null : h('div', { 'aria-label': '逐票交付状态' },
+      diagnostic(teamDeliveryText(team) + ' · 运行证据与负责人报告分别显示；不以运行状态判断验收。'),
+      delivery.rows === undefined ? diagnostic('逐票详情未知。') : h('ul', null, ...delivery.rows.map(row => {
+        const report = row.report?.value
+        return h('li', { key: JSON.stringify([row.workflowId, row.localTicketId]) },
+          row.workflowId + ' / ' + row.localTicketId + ' · ' + (row.taskId ?? '无关联') + ' · ' + activity[row.activity]
+            + (row.ownerId === null ? '' : ' · ' + (team.members?.find(member => member.ownerId === row.ownerId)?.name ?? row.ownerId)),
+          report === undefined ? null : h('p', null, '负责人报告：' + (report.state === 'waiting'
+            ? '等待 ' + report.condition + '；通知人 ' + report.notifier + '；恢复 ' + report.resume
+            : report.state === 'candidate' ? '待集成 · ' + report.evidence : report.summary)))
+      })), delivery.omitted ? diagnostic('另有 ' + delivery.omitted + ' 张票。') : null),
     diagnostic(teamMemberCountText(team) + ' · 按进行中任务的非 Lead 负责人去重，不是在线人数或配额。'),
     team.members === undefined ? diagnostic('成员详情未知。') :
       h('ul', null, ...team.members.map(row => h('li', { key: row.ownerId, title: row.ownerId },

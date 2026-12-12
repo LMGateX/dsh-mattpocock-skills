@@ -4,6 +4,23 @@ import { immutableDocumentParser } from './versioned-storage.js'
 import type { VersionedStorage } from './versioned-storage.js'
 import { parseNativeExecutionFact } from './native-executions.js'
 import type { NativeExecutionFact } from './native-executions.js'
+import { parseTeamReport, type TeamReport } from './remote-contract.js'
+
+export interface TeamLink {
+  readonly linkId: string; readonly instrumentInstanceId: string; readonly rootSessionId: string; readonly taskId: string
+  readonly workflowId: string; readonly localTicketId: string; readonly generation: number
+  readonly report?: { readonly revision: number; readonly taskRevision: number; readonly modeEpoch: number; readonly authorSessionId: string; readonly value: TeamReport }
+}
+function parseTeamLink(value: unknown): TeamLink {
+  const r = record(value, 'Team link', ['linkId', 'instrumentInstanceId', 'rootSessionId', 'taskId', 'workflowId', 'localTicketId', 'generation', 'report'])
+  const generation = revision(r.generation, 'Team link generation')
+  if (generation === 0) throw new ControlsError('invalid-state', 'Team link generation must be positive')
+  const report = r.report === undefined ? undefined : record(r.report, 'current Team report', ['revision', 'taskRevision', 'modeEpoch', 'authorSessionId', 'value'])
+  return { linkId: id(r.linkId, 'linkId'), instrumentInstanceId: id(r.instrumentInstanceId, 'instrumentInstanceId'), rootSessionId: id(r.rootSessionId, 'rootSessionId'),
+    taskId: id(r.taskId, 'taskId'), workflowId: id(r.workflowId, 'workflowId'), localTicketId: id(r.localTicketId, 'localTicketId'), generation,
+    ...(report === undefined ? {} : { report: { revision: revision(report.revision, 'report revision'), taskRevision: revision(report.taskRevision, 'task revision'),
+      modeEpoch: revision(report.modeEpoch, 'Team mode epoch'), authorSessionId: id(report.authorSessionId, 'report author'), value: parseTeamReport(report.value) } }) }
+}
 
 /** Host-produced task permissions and exact execution associations; never model receipts. */
 export interface TaskAssignment {
@@ -26,12 +43,13 @@ export interface RuntimeDocument {
   readonly notifications:readonly OwnerNotification[]
   /** Native-observed lifecycle facts, one row per native child session; never a strong binding. */
   readonly nativeExecutions: readonly NativeExecutionFact[]
+  readonly teamLinks?: readonly TeamLink[]
 }
 export type RuntimeStorage = VersionedStorage<RuntimeDocument>
 export const INITIAL_RUNTIME_DOCUMENT: RuntimeDocument = freeze({schemaVersion: 1, revision: 0, assignments: [], bindings: [], notifications: [], nativeExecutions: []})
 export const parseRuntimeDocument = immutableDocumentParser((value): RuntimeDocument => {
   try {
-    const r = record(value, 'runtime bindings', ['schemaVersion', 'revision', 'assignments', 'bindings', 'notifications', 'nativeExecutions'])
+    const r = record(value, 'runtime bindings', ['schemaVersion', 'revision', 'assignments', 'bindings', 'notifications', 'nativeExecutions', 'teamLinks'])
     if(r.schemaVersion !== 1) throw new ControlsError('invalid-state','unsupported runtime binding schema')
     const assignments = array(r.assignments, 'assignments').map(value => {
       const a = record(value, 'assignment', ['sessionId','parentSessionId','instrumentInstanceId','workflowId','ticketIds'])
@@ -62,6 +80,11 @@ export const parseRuntimeDocument = immutableDocumentParser((value): RuntimeDocu
     // Old documents predate the C field: an absent array parses as empty, and no history is invented.
     const nativeExecutions=array(r.nativeExecutions??[],'nativeExecutions').map(parseNativeExecutionFact)
     if(new Set(nativeExecutions.map(row=>row.executionId)).size!==nativeExecutions.length)throw new ControlsError('invalid-state','duplicate native execution identity')
-    return freeze({schemaVersion:1,revision:revision(r.revision,'runtime revision'),assignments,bindings,notifications,nativeExecutions})
+    const teamLinks = r.teamLinks === undefined ? undefined : array(r.teamLinks, 'Team links').map(parseTeamLink)
+    if (teamLinks !== undefined && [teamLinks.map(row => row.linkId),
+      teamLinks.map(row => JSON.stringify([row.instrumentInstanceId,row.rootSessionId,row.taskId])),
+      teamLinks.map(row => JSON.stringify([row.instrumentInstanceId,row.workflowId,row.localTicketId]))].some(keys => new Set(keys).size !== keys.length))
+      throw new ControlsError('invalid-state', 'duplicate Team delivery link')
+    return freeze({schemaVersion:1,revision:revision(r.revision,'runtime revision'),assignments,bindings,notifications,nativeExecutions,...(teamLinks===undefined?{}:{teamLinks})})
   } catch(error) { if(error instanceof ControlsError && error.code==='invalid-state') throw error; throw new ControlsError('invalid-state','invalid durable runtime binding document: '+String(error)) }
 })

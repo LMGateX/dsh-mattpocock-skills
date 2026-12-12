@@ -1,5 +1,7 @@
 # Team 首版实施单：Lead 管票，成员交回候选
 
+> 本文记录 alpha.16 首版。后续整票自治按 [Team v2 实施单](<TEAM_MODE_V2_PLAN.md>)，不要沿用本页的旧基线和接管流程。
+
 2026-12-12 · 已按本执行单完成源码实施。依据[设计决策](DESIGN.md#team-v1)。保留实施顺序和核验命令，作为验收参考；预发布及本机安装结果见[公开验证摘要](<VERIFICATION.md>)。
 
 **先认版本。** 以 `d3187c27b57d1d1f7869497ae271556015b1ce63`（插件 `0.24.0-alpha.15`、DSH `0.3.0-alpha.1`）或含该提交的兼容版本为起点。若仍在 `60886e7` / alpha.11，先换到目标版本的独立干净工作树，带入本次文档增量。不要覆盖原工作区、整份复制旧设计，或重做 alpha.14 已有的[逐票收口](https://github.com/LMGateX/dsh-mattpocock-skills/blob/d3187c27b57d1d1f7869497ae271556015b1ce63/docs/TICKET_CLOSEOUT.md)。下列源码与测试路径均相对目标版本。

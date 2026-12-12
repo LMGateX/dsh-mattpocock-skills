@@ -6,6 +6,7 @@ import type { SessionEvent, SessionHeader, UserMessage } from '@deepseek-ai/dsh-
 import type { ToolExecution, ToolExecutionResult, ToolRunContext, ToolGuard } from '@deepseek-ai/dsh-tools';
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry';
+import { type TeamRequest } from './model-tool-contract.js';
 import type { ControlsStorage } from './controls/storage.js';
 import type { ControlsAuthority, SessionControlsView, TrustedSession } from './controls/index.js';
 import type { InstrumentStorage } from './controls/instrument-storage.js';
@@ -62,9 +63,21 @@ export type HostCapabilities = Omit<typeof HOST_CAPABILITIES, 'nativeInitialChil
     readonly nativeInitialChildCwd: 'supported' | 'unsupported';
     readonly allNativeWakeAdmission: 'supported' | 'unsupported';
 };
+type NativeTeamTask = {
+    readonly status: 'pending' | 'in_progress' | 'completed' | 'deleted';
+    readonly revision: number | null;
+    readonly ownerId: string | null;
+    readonly ready: boolean | null;
+};
+interface TeamBoard {
+    readonly tasks: ReadonlyMap<string, NativeTeamTask>;
+    readonly modeEpoch: number;
+    readonly proof: string;
+}
 interface TeamCut {
     readonly summary: TeamSummary;
     readonly token: string;
+    readonly board?: TeamBoard;
 }
 export interface NativeCountDrift {
     /** The counted run whose live Agent disappeared without a paired `subagent/end`. */
@@ -218,6 +231,11 @@ export interface RuntimeFacade {
     withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>;
     applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>;
     applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>;
+    teamAction?(caller: HostCaller, request: TeamRequest, signal: AbortSignal): Promise<HostJson>;
+    teamMemberContext?(caller: HostCaller, signal: AbortSignal): Promise<{
+        text: string;
+        current(): boolean;
+    } | undefined>;
     resourceAction(caller: HostCaller, sessionId: string, request: ResourceAction, signal: AbortSignal): Promise<unknown>;
     historyAction?(caller: HostCaller, sessionId: string, input: HostJson, signal: AbortSignal, projectRead?: import('./model-tools.js').ModelHistoryProjector): Promise<unknown>;
     worktreeAction?(caller: HostCaller, sessionId: string, input: HostJson, signal: AbortSignal): Promise<unknown>;
@@ -289,6 +307,8 @@ export interface HostPorts {
     readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>;
     /** Synchronous native read on one authorized owner cut. Never wake or restore sessions. */
     teamState?(sessionId: string, ownerSessionId: string, board?: 'compact' | 'detail'): TeamCut | undefined;
+    /** The exact native root and current direct-member edge, not a plugin data grant. */
+    teamRole?(sessionId: string, ownerSessionId: string): 'lead' | 'direct' | 'helper' | undefined;
     /** @internal Automatic pre-step only: a fresh proof for an exact registered live owner.
      * Undefined means the original authority path is required; null means no current proof. */
     readPreparedOwnerCut?(agent: Agent, signal: AbortSignal): Promise<SessionControlsView | null | undefined>;

@@ -1,5 +1,28 @@
 import type { ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { ControlsError } from './controls/validation.js';
+import { type TeamReport } from './controls/remote-contract.js';
+type TeamFence = {
+    readonly taskId: string;
+    readonly generation: number;
+    readonly taskRevision: number;
+};
+export type TeamRequest = {
+    readonly action: 'status';
+    readonly taskId: string;
+} | (TeamFence & {
+    readonly action: 'link';
+    readonly workflowId: string;
+    readonly localTicketId: string;
+}) | (TeamFence & {
+    readonly action: 'unlink';
+    readonly linkId: string;
+}) | (TeamFence & {
+    readonly action: 'report';
+    readonly linkId: string;
+    readonly expectedReportRevision: number;
+    readonly report: TeamReport;
+});
+export declare function parseTeamRequest(value: unknown): TeamRequest;
 /** Publicly discoverable query vocabulary; it describes shape, not caller access. */
 export declare const RECORD_QUERY_KINDS: readonly ["workflow", "ticket", "task-reference", "decision", "status-count", "window-ticket", "window-execution", "worktree-binding", "worktree-observation", "resource", "native-execution", "pending-release", "native-stop", "capability", "health"];
 export type RecordQueryKind = (typeof RECORD_QUERY_KINDS)[number];

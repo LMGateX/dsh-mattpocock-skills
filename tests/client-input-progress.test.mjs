@@ -17,24 +17,31 @@ function progress(view) {
     windows: null, health: [{ scope: 'windows', status: 'unknown', reason: 'fixture-windows-unavailable' }] }
 }
 
-test('Team v1 compact and expanded views agree, then return to S without stale member details', { skip: !hostRoot }, async t => {
+test('Team v2 compact and expanded views agree, then return to S without stale delivery details', { skip: !hostRoot }, async t => {
   const view = snapshot('native-owner')
   const usage = (used, capacity) => ({ used, capacity, available: capacity - used, overcommitted: false, overage: 0, gap: capacity - used })
-  view.windows = { instance: view.instance, scope: { kind: 'coordinator' }, T: usage(1, 2), S: { ...usage(1, 3), countKnown: true, depth: null }, tickets: [], executions: [] }
+  view.windows = { instance: view.instance, scope: { kind: 'coordinator' }, T: usage(2, 3), S: { ...usage(1, 3), countKnown: true, depth: null }, tickets: [], executions: [] }
   view.team = { role: 'lead', used: 2, members: [{ ownerId: 'alpha', name: '甲', taskIds: ['task-1', 'task-2'], omittedTasks: 0 }, { ownerId: 'beta', name: '乙', taskIds: ['task-3'], omittedTasks: 0 }], omittedMembers: 0 }
+  const deliveryCounts = { owners: 1, review: 1, waiting: 1, candidates: 0 }
+  view.team.delivery = { ...deliveryCounts, omitted: 0, rows: [
+    { workflowId: 'flow', localTicketId: 'A', generation: 1, taskId: 'task-1', ownerId: 'alpha', activity: 'helper-running', report: { authorSessionId: 'alpha', value: { state: 'waiting', condition: '独立输入', notifier: '乙', resume: '复验' } } },
+    { workflowId: 'flow', localTicketId: 'B', generation: 1, taskId: null, ownerId: null, activity: 'unlinked', report: null },
+  ] }
   let current = view
   const f = await mount(t, { view, components: [0, 3], readInputProgress: async () => ok({ ...progress(current), windows: { T: current.windows.T, S: current.windows.S }, health: [],
-    ...(current.team === undefined ? {} : { team: { role: 'lead', used: current.team.used } }) }) })
+    ...(current.team === undefined ? {} : { team: { role: 'lead', used: current.team.used, delivery: deliveryCounts } }) }) })
   const composer = f.container.querySelector('textarea'); composer.value = '未发送草稿'; composer.focus()
   const section = () => f.container.querySelector('[aria-label="协作进度摘要"]')
   const member = () => section().querySelector('[data-input-entrance="M"]')
   const detail = () => section().querySelector('[aria-label="团队成员详情"]')
   const count = () => [section().querySelector('[data-input-entrance="T"]').textContent, member().textContent]
-  assert.deepEqual(count(), ['T 1/2', '成员 2'])
+  assert.deepEqual(count(), ['T 2/3', '整票负责人 1 · 待核 1 · 等待 1 · 待集成 0'])
   assert.equal(section().querySelector('[data-input-entrance="S"]'), null)
   await React.act(async () => member().click())
-  assert.deepEqual(count(), ['T 1/2', '成员 2'])
+  assert.deepEqual(count(), ['T 2/3', '整票负责人 1 · 待核 1 · 等待 1 · 待集成 0'])
   assert.match(detail()?.textContent ?? '', /甲：task-1、task-2/)
+  assert.match(detail().textContent, /flow \/ A.*助手在跑.*负责人报告：等待 独立输入/)
+  assert.match(detail().textContent, /flow \/ B.*未关联/)
   assert.match(detail().querySelector('details > summary').textContent, /S 在跑诊断/)
   const { team: _, ...ordinary } = view
   current = f.initial.view = ordinary
@@ -42,7 +49,7 @@ test('Team v1 compact and expanded views agree, then return to S without stale m
   assert.equal(detail(), null)
   assert.equal(member(), null)
   assert.equal(section().querySelector('[data-input-entrance="S"]')?.textContent, 'S 1/3')
-  assert.doesNotMatch(section().textContent, /甲|task-1/)
+  assert.doesNotMatch(section().textContent, /甲|task-1|逐票交付状态|待集成/)
   assert.equal(composer.value, '未发送草稿')
   assert.strictEqual(composer.ownerDocument.activeElement, composer)
 })

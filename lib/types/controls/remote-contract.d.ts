@@ -60,12 +60,49 @@ export interface NativeStopRow {
         readonly businessState: 'open' | 'cleaned';
     }[];
 }
+export type TeamReport = {
+    readonly state: 'progress';
+    readonly summary: string;
+} | {
+    readonly state: 'waiting';
+    readonly condition: string;
+    readonly notifier: string;
+    readonly resume: string;
+} | {
+    readonly state: 'candidate';
+    readonly evidence: string;
+};
+export declare function parseTeamReport(value: unknown): TeamReport;
+declare const teamActivity: readonly ["unknown", "unlinked", "ready", "blocked", "assigned-unconfirmed", "owner-running", "helper-running", "no-visible-run", "native-completed"];
+export type TeamActivity = (typeof teamActivity)[number];
+export interface TeamDeliveryRow {
+    readonly workflowId: string;
+    readonly localTicketId: string;
+    readonly generation: number;
+    readonly taskId: string | null;
+    readonly ownerId: string | null;
+    readonly activity: TeamActivity;
+    readonly report: {
+        readonly authorSessionId: string;
+        readonly value: TeamReport;
+    } | null;
+}
+export interface TeamDelivery {
+    readonly owners: number | null;
+    readonly review: number | null;
+    readonly waiting: number | null;
+    readonly candidates: number | null;
+    readonly rows?: readonly TeamDeliveryRow[];
+    readonly omitted?: number;
+}
+export declare const TEAM_DELIVERY_ROW_LIMIT = 12;
 /** Omitted by older Hosts and by verified ordinary Sessions. */
 export type TeamSummary = {
     readonly role: 'member' | 'unknown';
 } | {
     readonly role: 'lead';
     readonly used: number | null;
+    readonly delivery?: TeamDelivery;
     readonly members?: readonly {
         readonly ownerId: string;
         readonly name: string | null;

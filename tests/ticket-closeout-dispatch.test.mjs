@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { actualAgent, caller, mountedFixture, operator, policy, sdk, signal, teamFixture, ticket, workflow } from './fixtures/runtime-host.mjs'
+import { actualAgent, caller, loadSDK, mountedFixture, operator, policy, sdk, signal, teamFixture, ticket, workflow } from './fixtures/runtime-host.mjs'
+import { executeRegistryTool } from './fixtures/nested-tool.mjs'
 import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const factsMarker = 'Current runtime facts (null means unavailable/unknown, not zero):\n'
@@ -47,11 +48,12 @@ test('Team v1 counts distinct responsible members and refreshes same-count reass
   const f = await ready(t, null, host => { board = teamFixture(host, { tasks: firstTasks }) })
   const read = () => f.runtime.readInputProgress(operator, 'root', signal())
   const [first] = owned(await propose(f, 1))
-  assert.deepEqual(facts(first).team, { role: 'lead', used: 2 })
+  assert.equal(facts(first).team.used, 2)
+  assert.equal(facts(first).team.delivery.review, 2)
   assert.equal(facts(first).windows.runningDiagnostic.count, 1)
   assert.deepEqual(dispatchRows(first).find(row => row[1] === 'B'), ['flow', 'B', 1, 'unknown'])
   assert.doesNotMatch(body(first), /do not copy this task body|Root closeout:/)
-  assert.deepEqual((await read()).team, { role: 'lead', used: 2 })
+  assert.equal((await read()).team.used, 2)
   const detail = await f.runtime.readSession(operator, 'root', signal())
   assert.deepEqual(detail.team.members.map(row => [row.ownerId, row.taskIds]), [['child', ['task-1', 'task-2']], ['sibling', ['task-3']]])
   confirm(f, first)
@@ -70,7 +72,8 @@ test('Team v1 counts distinct responsible members and refreshes same-count reass
   board.unavailable = true
   board.setTasks([])
   const [unknown] = owned(await propose(f, 5))
-  assert.deepEqual(facts(unknown).team, { role: 'lead', used: null })
+  assert.equal(facts(unknown).team.used, null)
+  assert.equal(facts(unknown).team.delivery.owners, null)
   const unavailable = await read()
   assert.equal(unavailable.team.used, null)
   assert.equal(unavailable.windows.T.used, 2)
@@ -87,6 +90,79 @@ test('Team v1 counts distinct responsible members and refreshes same-count reass
   }, { prepend: true }))
   assert.deepEqual([...((await propose(f, 6, [peer])).messages)], [peer], 'late same-count reassignment fences the candidate, not native input')
   assert.equal(owned(await propose(f, 7)).length, 1, 'the next request can publish the new board')
+})
+
+
+test('Team v2 fences linked reports by role, task revision, mode and held T generation', async t => {
+  let board, helper
+  const first = { id: 'task-a', status: 'pending', ready: true, revision: 1 }
+  const f = await ready(t, null, host => {
+    helper = actualAgent('helper', { parent: 'child', managed: true })
+    helper.status = 'idle'; host.agents.set(helper.id, helper)
+    board = teamFixture(host, { tasks: [first] })
+  })
+  const { runtime, child, root, agents, ctx } = f
+  const cmd = (agent, request) => f.execute('mattpocock_team', { request }, agent)
+  const ok = async (agent, request) => {
+    const result = await cmd(agent, request); assert.notEqual(result.isError, true, JSON.stringify(result)); return result.value
+  }
+  const base = { action: 'link', workflowId: 'flow', localTicketId: 'A', generation: 1, taskId: first.id, taskRevision: 1 }
+  const status = { action: 'status', taskId: first.id }
+  const link = await ok(root, base)
+  assert.deepEqual(await ok(root, base), link)
+  assert.equal((await cmd(root, { ...base, localTicketId: 'B' })).isError, true)
+  assert.equal((await cmd(child, status)).isError, true)
+  const task = { ...first, status: 'in_progress', ready: false, ownerId: child.id, revision: 2 }
+  const helperTask = { id: 'task-helper', status: 'in_progress', ownerId: helper.id, revision: 1 }
+  board.setTasks([task, helperTask])
+  const receipt = await ok(child, status)
+  assert.deepEqual(Object.keys(receipt).sort(), ['generation','linkId','report','reportRevision','taskId','taskRevision'])
+  assert.equal((await cmd(helper, status)).isError, true)
+  assert.equal((await cmd(root, status)).isError, true)
+  const report = { action: 'report', linkId: receipt.linkId, generation: 1, taskId: task.id, taskRevision: 2, expectedReportRevision: 0,
+    report: { state: 'waiting', condition: 'fixture input', notifier: 'peer', resume: 'review and retest' } }
+  assert.equal((await cmd(child, { ...report, authorSessionId: root.id })).isError, true)
+  const saved = await ok(child, report)
+  assert.deepEqual(await ok(child, report), saved)
+  const prompt = agent => ctx.systemPrompt.assemble({ scope: agent, agent, toolStep: sdk.ToolStep.capture(ctx.tools, agent), signal: signal(), modelSelection: { provider: 'test', model: 'test' } }).then(value => JSON.stringify(value))
+  assert.match(await prompt(child), /Current verified linked delivery tasks.*task-a/)
+  assert.doesNotMatch(await prompt(helper), /Current verified linked delivery tasks/)
+  const show = async () => (await runtime.readSession(operator, root.id, signal())).team.delivery
+  let delivery = await show()
+  assert.equal(delivery.owners, 1); assert.equal(delivery.waiting, 1); assert.equal(delivery.review, 1)
+  assert.equal(delivery.rows.find(row => row.localTicketId === 'A').activity, 'owner-running')
+  assert.equal((await runtime.readInputProgress(operator, root.id, signal())).team.used, 2)
+  const [notice] = owned(await propose(f, 1)); assert.ok(notice); confirm(f, notice)
+  board.setTasks([task, { ...helperTask, revision: 2, status: 'completed' }])
+  assert.deepEqual(owned(await propose(f, 2)), [], 'routine helper task completion does not repeat a Lead snapshot')
+  const captured = sdk.ToolStep.capture(ctx.tools, child)
+  board.setTasks([{ ...task, ownerId: 'sibling', revision: 3 }, helperTask])
+  assert.equal((await cmd(child, report)).isError, true)
+  assert.equal((await executeRegistryTool(ctx, { name: 'mattpocock_team', arguments: { request: report }, callId: 'stale-Team', agent: child, signal: signal(), toolStep: captured }, loadSDK)).isError, true)
+  assert.equal((await ok(agents.get('sibling'), status)).report, null)
+  assert.doesNotMatch(await prompt(child), /Current verified linked delivery tasks/)
+  const [moved] = owned(await propose(f, 3)); assert.ok(moved); confirm(f, moved)
+  assert.equal(facts(moved).team.delivery.rows.find(row => row.taskId === task.id).ownerId, 'sibling')
+  board.setTasks([{ ...task, revision: 4 }, helperTask])
+  assert.equal((await ok(child, status)).report, null, 'A→B→A does not revive a previous report')
+  const newReport = { ...report, taskRevision: 4 }
+  await ok(child, newReport)
+  board.setMode(false); board.setMode(true)
+  assert.equal((await ok(child, status)).report, null, 'reenabling Team does not revive prior reports')
+  board.unavailable = true; board.setTasks([{ ...task, revision: 4 }, helperTask])
+  delivery = await show()
+  assert.equal(delivery.owners, null); assert.equal(delivery.waiting, null); assert.ok(delivery.rows.every(row => row.activity === 'unknown' && row.report === null))
+  assert.equal((await cmd(child, status)).isError, true)
+  board.unavailable = false; board.setTasks([{ ...task, revision: 4 }, helperTask])
+  for (const action of ['release', 'reacquire']) await runtime.applyTicketWindow(caller(root.id), root.id, { action, operationId: action + '-a', workflowId: 'flow', localTicketId: 'A', generation: 1 }, signal())
+  assert.equal((await cmd(child, newReport)).isError, true)
+  assert.equal((await show()).rows.find(row => row.localTicketId === 'A').activity, 'unlinked')
+  const next = await ok(root, { ...base, generation: 2, taskRevision: 4 })
+  assert.notEqual(next.linkId, link.linkId)
+  const unlink = { action: 'unlink', taskId: task.id, generation: 2, linkId: next.linkId, taskRevision: 4 }
+  assert.equal((await cmd(root, { ...unlink, linkId: link.linkId })).isError, true)
+  assert.deepEqual(await ok(root, unlink), await ok(root, unlink))
+  assert.equal((await cmd(child, status)).isError, true)
 })
 
 test('the admitted native settlement prioritizes a same-count change in per-ticket running coverage', async t => {

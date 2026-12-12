@@ -4,6 +4,20 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+<a id="team-v2-plan"></a>
+
+## Team v2：整票自治（2026-12-12，P0/P1 本地完成）
+
+依[已认可设计](<DESIGN.md#team-v2>)，从 [Team v2 实施单](<TEAM_MODE_V2_PLAN.md#start>)进入。以含 `7db08e5` 的 alpha.16 为起点；以下首版和历史发布清单不是本轮任务。
+
+- [x] [P0 角色与派单](<TEAM_MODE_V2_PLAN.md#p0>)：Lead 少协调，负责人推进到整票交付，助手显式回传。改随包项目规则，保留工具隔离。
+- [x] [P1 逐票可见性](<TEAM_MODE_V2_PLAN.md#p1>)：先做明确关联，再按职责显示运行事实、等待说明和待集成候选。
+- [ ] [P2 后续](<TEAM_MODE_V2_PLAN.md#p2>)：依据走查决定是否需要资源租约和有界异常续推，先核实权限与宿主能力。
+
+[最小验证](<TEAM_MODE_V2_PLAN.md#checks>)以现有用例和一次小场景为主，可先实现再补测。不要求复杂 TDD、多代理评审或重演生产会话。按完成的阶段分别记结果；不要把提示可见、模型遵循、制品验证和实际部署混写。
+
+本地验证和遗留事项见[实施结果](<TEAM_MODE_V2_PLAN.md#team-v2-results>)。不执行 P2、推送、发版、安装或配置改动。
+
 <a id="team-v1-plan"></a>
 
 ## Team 首版与 alpha.16 预发布（2026-12-12）

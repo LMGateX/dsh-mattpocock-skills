@@ -3,17 +3,23 @@ import { test } from 'node:test'
 import { actualAgent, caller, createRuntime, host, loadSDK, mountedFixture, operator, policy, sdk, signal, teamFixture, ticket, workflow } from './fixtures/runtime-host.mjs'
 import { operatorPeer } from './fixtures/peer.mjs'
 import { executeRegistryTool } from './fixtures/nested-tool.mjs'
+import { createTestSession } from './fixtures/session-sdk.mjs'
 
 const installedHost = { skip: !process.env.DSH_CONTROLS_HOST_ROOT && 'set DSH_CONTROLS_HOST_ROOT for installed-host probes' }
 const capture = (ctx, agent) => sdk.ToolStep.capture(ctx.tools, agent)
 const owned = step => step.declarations.map(t => t.name).filter(name => name.startsWith('mattpocock_'))
 const execute = (ctx, agent, toolStep) => executeRegistryTool(ctx, { name: 'mattpocock_controls', arguments: { request: { action: 'read' } }, callId: 'silent-controls', agent, signal: signal(), toolStep }, loadSDK)
 
-test('Team v1 silences authorized descendants, rejects stale calls and restores ordinary behavior', installedHost, async t => {
+test('Team v2 admits role guidance without global instruments and restores ordinary behavior', installedHost, async t => {
   let board, nested, fork
   const f = await mountedFixture(t, { configureBeforeMount(input) {
     nested = actualAgent('nested', { parent: 'child', managed: true })
     fork = actualAgent('ordinary-fork', { parent: 'root' })
+    for (const agent of [input.child, nested]) {
+      const descriptor = agent.session.ownEvents()[0]
+      agent.session = createTestSession(agent.id, [], agent.session.header)
+      agent.session.append(descriptor.type, descriptor.data)
+    }
     input.agents.set(nested.id, nested); input.agents.set(fork.id, fork)
     input.child.status = 'running'; nested.status = 'idle'
     board = teamFixture(input, { enabled: false, tasks: [{ id: 'task-1', ownerId: 'child', status: 'in_progress' }] })
@@ -30,6 +36,8 @@ test('Team v1 silences authorized descendants, rejects stale calls and restores 
   await runtime.assign(caller(root.id), { sessionId: child.id, workflowId: 'flow', ticketIds: ['A'] }, signal())
   await runtime.assign(caller(child.id), { sessionId: nested.id, workflowId: 'flow', ticketIds: ['A'] }, signal())
   const pre = (agent, step, messages = []) => ctx.waterfall('agent/pre-step', { agent, turn: 1, step, signal: signal() }, async () => ({ kind: 'enter', messages }))
+  const promptFor = (agent, toolStep = capture(ctx, agent)) => ctx.systemPrompt.assemble({ scope: agent, agent, toolStep, signal: signal(), modelSelection: { provider: 'test', model: 'test' } }).then(assembly => JSON.stringify(assembly))
+  const peer = sdk.createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep peer input.' }] })
   const old = capture(ctx, child)
   assert.ok(owned(old).includes('mattpocock_record'))
   const ordinary = await f.execute('mattpocock_record', { request: { action: 'read' } }, child)
@@ -39,11 +47,14 @@ test('Team v1 silences authorized descendants, rejects stale calls and restores 
   const readsBeforeMemberUse = board.reads
   for (const agent of [child, nested]) {
     const step = capture(ctx, agent)
-    assert.deepEqual(owned(step), [])
+    assert.deepEqual(owned(step), agent === child ? ['mattpocock_team'] : [])
     assert.ok(step.declarations.some(tool => tool.name === 'test_native_team'))
-    const prompt = await ctx.systemPrompt.assemble({ scope: agent, agent, toolStep: step, signal: signal(), modelSelection: { provider: 'test', model: 'test' } })
-    assert.doesNotMatch(JSON.stringify(prompt), /mattpocock_record|Collaboration instruments/)
-    assert.deepEqual((await pre(agent, 2)).messages, [])
+    const prompt = await promptFor(agent, step)
+    assert.doesNotMatch(prompt, /mattpocock_record|Collaboration instruments/)
+    assert.match(prompt, /direct delegator/)
+    if (agent === child) assert.match(prompt, /if explicitly entrusted with a whole ticket/)
+    else assert.doesNotMatch(prompt, /Team direct member/)
+    assert.deepEqual((await pre(agent, 2, [peer])).messages, [peer])
   }
   const capturedRead = await executeRegistryTool(ctx, { name: 'mattpocock_record', arguments: { request: { action: 'read' } }, callId: 'team-stale-record', agent: child, signal: signal(), toolStep: old }, loadSDK)
   assert.equal(capturedRead.isError, true, 'pinned record overview must not leak T/S')
@@ -53,18 +64,32 @@ test('Team v1 silences authorized descendants, rejects stale calls and restores 
   assert.equal(userRead.team.role, 'member'); assert.ok(userRead.records, 'operator keeps the existing authorized read')
   const compact = await runtime.readInputProgress(operator, child.id, signal())
   assert.deepEqual(compact.team, { role: 'member' }); assert.equal(compact.windows, null); assert.equal(compact.records, null)
-  assert.equal(board.reads, readsBeforeMemberUse, 'only a verified Lead read samples the board')
+  assert.equal(board.reads, readsBeforeMemberUse, 'unlinked prompts and member panel do not sample the board')
+ assert.equal((await f.execute('mattpocock_team', { request: { action: 'status', taskId: 'task-1' } }, child)).isError, true)
+  const admitted = await ctx.systemPrompt.assemble({ scope: child, agent: child, toolStep: capture(ctx, child), signal: signal(), modelSelection: { provider: 'test', model: 'test' } })
+  const sections = admitted.contexts.filter(section => section.name === 'mattpocock-team-role').map(({ name, text }) => ({ name, text }))
+  assert.equal(sections.length, 1)
+  const retained = sdk.createUserMessage({ source: { kind: 'runtime-context', form: 'snapshot', sections },
+    content: [{ type: 'text', text: '<system-reminder>\nThe following information describes your current session:\n\n' + sections[0].text + '\n</system-reminder>' }] })
+  child.session.append('user/message', retained, { surfaceOp: 'append' })
+  child.session.append('user/message', peer, { surfaceOp: 'append' })
   assert.equal((await runtime.readInputProgress(operator, fork.id, signal())).team, undefined)
   assert.ok(owned(capture(ctx, root)).includes('mattpocock_record'))
   const lead = await runtime.readSession(operator, root.id, signal())
   assert.equal(lead.windows.T.used, 1, 'the captured release did not mutate T')
   assert.equal(lead.windows.S.used, 1, 'native running observation remains available to Lead')
   board.rootUnavailable = true
+  assert.doesNotMatch(await promptFor(child), /Team direct member/)
   assert.deepEqual(owned(capture(ctx, child)), [])
   assert.equal((await runtime.readInputProgress(operator, root.id, signal())).team.role, 'unknown')
   board.rootUnavailable = false
   board.setMode(false)
+  assert.doesNotMatch(await promptFor(child), /Team direct member/)
   await pre(child, 3)
+  const currentSurface = [...child.session.surface.nodes].map(seq => child.session.deriveEventMessage(child.session.eventAt(seq)))
+  assert.ok(currentSurface.some(message => message?.id === peer.id))
+  assert.ok(!currentSurface.some(message => message?.id === retained.id), 'former Team guidance is absent from the ordinary surface')
+  assert.ok(child.session.ownEvents().some(event => event.type === 'user/message' && event.data.id === retained.id), 'reconciliation preserves raw history')
   assert.ok(owned(capture(ctx, child)).includes('mattpocock_record'))
   assert.notEqual((await f.execute('mattpocock_record', { request: { action: 'read' } }, child)).isError, true)
   board.setMode(true)
@@ -72,6 +97,7 @@ test('Team v1 silences authorized descendants, rejects stale calls and restores 
   for (const agent of [root, child]) {
     assert.deepEqual(owned(capture(ctx, agent)), [])
     assert.deepEqual((await pre(agent, 4)).messages, [])
+    assert.doesNotMatch(await promptFor(agent), /Team direct member|Team helper/)
   }
 })
 

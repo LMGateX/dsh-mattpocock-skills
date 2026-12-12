@@ -42,21 +42,68 @@ export interface NativeStopRow {
   /** Trees this child created with the native tool, so one terminal item also names its trees. */
   readonly createdWorktrees?: readonly { readonly path: string; readonly branch: string; readonly businessState: 'open' | 'cleaned' }[]
 }
+export type TeamReport = { readonly state: 'progress'; readonly summary: string }
+  | { readonly state: 'waiting'; readonly condition: string; readonly notifier: string; readonly resume: string }
+  | { readonly state: 'candidate'; readonly evidence: string }
+export function parseTeamReport(value: unknown): TeamReport {
+  const { state } = record(value, 'Team report')
+  if (state === 'progress') return { state, summary: id(record(value, 'Team progress', ['state', 'summary']).summary, 'summary') }
+  if (state === 'candidate') return { state, evidence: id(record(value, 'Team candidate', ['state', 'evidence']).evidence, 'evidence pointer') }
+  if (state === 'waiting') {
+    const r = record(value, 'Team wait', ['state', 'condition', 'notifier', 'resume'])
+    return { state, condition: id(r.condition, 'wait condition'), notifier: id(r.notifier, 'notifier'), resume: id(r.resume, 'resume action') }
+  }
+  return invalid('Team report.state must be progress, waiting or candidate')
+}
+const teamActivity = ['unknown', 'unlinked', 'ready', 'blocked', 'assigned-unconfirmed', 'owner-running', 'helper-running', 'no-visible-run', 'native-completed'] as const
+export type TeamActivity = (typeof teamActivity)[number]
+export interface TeamDeliveryRow {
+  readonly workflowId: string; readonly localTicketId: string; readonly generation: number
+  readonly taskId: string | null; readonly ownerId: string | null; readonly activity: TeamActivity
+  readonly report: { readonly authorSessionId: string; readonly value: TeamReport } | null
+}
+export interface TeamDelivery {
+  readonly owners: number | null; readonly review: number | null; readonly waiting: number | null; readonly candidates: number | null
+  readonly rows?: readonly TeamDeliveryRow[]; readonly omitted?: number
+}
+export const TEAM_DELIVERY_ROW_LIMIT = 12
+function parseTeamDelivery(value: unknown, detail: boolean): TeamDelivery {
+  const r = record(value, 'Team delivery', ['owners', 'review', 'waiting', 'candidates', 'rows', 'omitted'])
+  const count = (v: unknown) => v === null ? null : revision(v, 'Team delivery count')
+  const summary = { owners: count(r.owners), review: count(r.review), waiting: count(r.waiting), candidates: count(r.candidates) }
+  if (r.rows === undefined && r.omitted === undefined) return summary
+  if (!detail) invalid('unexpected Team delivery details')
+  const rows = summaryArray(r.rows, 'Team delivery rows', TEAM_DELIVERY_ROW_LIMIT).map((value): TeamDeliveryRow => {
+    const row = record(value, 'Team delivery row', ['workflowId', 'localTicketId', 'generation', 'taskId', 'ownerId', 'activity', 'report'])
+    const nullableId = (v: unknown, name: string) => v === null ? null : id(v, name)
+    if (!teamActivity.some(activity => activity === row.activity)) invalid('invalid Team activity')
+    const ownerId = nullableId(row.ownerId, 'Team delivery owner')
+    const report = row.report === null ? null : record(row.report, 'Team delivery report', ['authorSessionId', 'value'])
+    if (report !== null && (ownerId === null || ownerId !== report.authorSessionId)) invalid('Team report author differs from owner')
+    return { workflowId: id(row.workflowId, 'workflowId'), localTicketId: id(row.localTicketId, 'localTicketId'),
+      generation: revision(row.generation, 'Team delivery generation'), taskId: nullableId(row.taskId, 'Team task ID'), ownerId,
+      activity: row.activity as TeamActivity, report: report === null ? null : { authorSessionId: ownerId!, value: parseTeamReport(report.value) } }
+  })
+  return { ...summary, rows, omitted: revision(r.omitted, 'omitted Team delivery rows') }
+}
+
 /** Omitted by older Hosts and by verified ordinary Sessions. */
 export type TeamSummary = { readonly role: 'member' | 'unknown' } | {
   readonly role: 'lead'; readonly used: number | null
+  readonly delivery?: TeamDelivery
   readonly members?: readonly { readonly ownerId: string; readonly name: string | null; readonly taskIds: readonly string[]; readonly omittedTasks: number }[]
   readonly omittedMembers?: number
 }
 export function parseTeamSummary(value: unknown, detail: boolean): TeamSummary | undefined {
   if (value === undefined) return undefined
-  const row = record(value, 'team summary', ['role', 'used', 'members', 'omittedMembers'])
+  const row = record(value, 'team summary', ['role', 'used', 'members', 'omittedMembers', 'delivery'])
   if (row.role === 'member' || row.role === 'unknown') {
     record(row, 'team role', ['role']); return { role: row.role }
   }
   if (row.role !== 'lead') invalid('invalid team role')
   const used = row.used === null ? null : revision(row.used, 'team member count')
-  if (row.members === undefined && row.omittedMembers === undefined) return { role: 'lead', used }
+  const delivery = row.delivery === undefined ? {} : { delivery: parseTeamDelivery(row.delivery, detail) }
+  if (row.members === undefined && row.omittedMembers === undefined) return { role: 'lead', used, ...delivery }
   if (!detail || used === null) invalid('unexpected team member details')
   const omittedMembers = revision(row.omittedMembers, 'omitted team members')
   const members = summaryArray(row.members, 'team members', 16).map(value => {
@@ -68,7 +115,7 @@ export function parseTeamSummary(value: unknown, detail: boolean): TeamSummary |
     return { ownerId: id(member.ownerId, 'team member ID'), name, taskIds, omittedTasks: revision(member.omittedTasks, 'omitted team tasks') }
   })
   if (members.length + omittedMembers !== used || new Set(members.map(member => member.ownerId)).size !== members.length) invalid('inconsistent team member count')
-  return { role: 'lead', used, members, omittedMembers }
+  return { role: 'lead', used, members, omittedMembers, ...delivery }
 }
 export interface RuntimeSnapshot {
   readonly sessionId: string

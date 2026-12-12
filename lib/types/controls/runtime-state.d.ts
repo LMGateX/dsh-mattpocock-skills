@@ -1,6 +1,23 @@
 import type { ExecutionToken } from './windows.js';
 import type { VersionedStorage } from './versioned-storage.js';
 import type { NativeExecutionFact } from './native-executions.js';
+import { type TeamReport } from './remote-contract.js';
+export interface TeamLink {
+    readonly linkId: string;
+    readonly instrumentInstanceId: string;
+    readonly rootSessionId: string;
+    readonly taskId: string;
+    readonly workflowId: string;
+    readonly localTicketId: string;
+    readonly generation: number;
+    readonly report?: {
+        readonly revision: number;
+        readonly taskRevision: number;
+        readonly modeEpoch: number;
+        readonly authorSessionId: string;
+        readonly value: TeamReport;
+    };
+}
 /** Host-produced task permissions and exact execution associations; never model receipts. */
 export interface TaskAssignment {
     readonly sessionId: string;
@@ -32,6 +49,7 @@ export interface RuntimeDocument {
     readonly notifications: readonly OwnerNotification[];
     /** Native-observed lifecycle facts, one row per native child session; never a strong binding. */
     readonly nativeExecutions: readonly NativeExecutionFact[];
+    readonly teamLinks?: readonly TeamLink[];
 }
 export type RuntimeStorage = VersionedStorage<RuntimeDocument>;
 export declare const INITIAL_RUNTIME_DOCUMENT: RuntimeDocument;

@@ -17,19 +17,19 @@ import type { InstrumentAuthority, InstrumentScope, InstrumentCurrentSnapshot, I
 import { modelBackendDiagnostic, modelDiagnosticCode, modelObservationDiagnostic, modelSource, sourceKey, sourceVersion } from './model-tools.js'
 import type { ModelIdentity, ModelSource, ModelRow, ModelCollection, ModelCurrent } from './model-tools.js'
 import { isRecordQueryKind, RecordRequestError } from './model-tool-contract.js'
-import type { RecordQueryKind } from './model-tool-contract.js'
+import type { RecordQueryKind, TeamRequest } from './model-tool-contract.js'
 import { SessionWindows, parseWindowDocument } from './controls/windows.js'
-import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest, WindowModelRows } from './controls/windows.js'
+import type { ExecutionToken, WindowProgramPort, WindowCompactRequest, WindowPurgeRequest, WindowModelRows, TicketLease } from './controls/windows.js'
 import { InstrumentConsumption } from './controls/consumption.js'
 import type { ConsumptionIdentity, ConsumptionProgramPort, ConsumptionReadTiming, ConsumptionSnapshot, TicketCloseoutRow } from './controls/consumption.js'
 import { createResourceModule, ResourceError, parseResourceDocument } from './controls/resources.js'
 import { concreteGitAdapter, probeWorktree } from './controls/git-worktrees.js'
 import { INITIAL_RUNTIME_DOCUMENT, parseRuntimeDocument } from './controls/runtime-state.js'
-import type { RuntimeDocument, RuntimeStorage, TaskAssignment } from './controls/runtime-state.js'
+import type { RuntimeDocument, RuntimeStorage, TaskAssignment, TeamLink } from './controls/runtime-state.js'
 import { applyNativeExecutionEvent, latestNativeExecutions, nativeChildrenForObservation, projectNativeExecution } from './controls/native-executions.js'
 import type { NativeExecutionEvent } from './controls/native-executions.js'
-import { parseHostJson, parseResourceAction, parseSessionSummaryRequest, SUMMARY_RESPONSE_LIMIT, parseInputProgress } from './controls/remote-contract.js'
-import type { HostCaller, HostJson, ResourceAction, RuntimeSnapshot, SessionSummary, SessionSummaryRequest, SessionSummaryResult, SessionSummaryBatch, InputProgress } from './controls/remote-contract.js'
+import { parseHostJson, parseResourceAction, parseSessionSummaryRequest, SUMMARY_RESPONSE_LIMIT, parseInputProgress, TEAM_DELIVERY_ROW_LIMIT } from './controls/remote-contract.js'
+import type { HostCaller, HostJson, ResourceAction, RuntimeSnapshot, SessionSummary, SessionSummaryRequest, SessionSummaryResult, SessionSummaryBatch, InputProgress, TeamDelivery, TeamDeliveryRow } from './controls/remote-contract.js'
 import type { InstrumentAuthor, InstrumentCommand, InstrumentCompactInput, InstrumentPurgeHistoryInput } from './controls/instrument-state.js'
 import type { TicketWindowCommand } from './controls/windows.js'
 import type { EffectivePolicy, PolicyIntent } from './controls/policy.js'
@@ -362,6 +362,83 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   /** Start from the count-source roster, not recent execution rows or a set of the same size.
    * Each counted member needs a verifiable, effective assignment before proving a negative. */
+  const effectiveLiveTicket=(owner:string,instanceId:string,assignments:ReadonlyMap<string,TaskAssignment>,cut:ReturnType<typeof captureLiveCut>,childId:string)=>{
+    const assignment=assignments.get(childId)
+    if(assignment===undefined)return undefined
+    const ticketIds=new Set(assignment.ticketIds),seen=new Set<string>()
+    let cursor=childId
+    while(cursor!==owner){
+      const live=cut.rows.get(cursor),grant=assignments.get(cursor)
+      if(seen.has(cursor)||seen.size>=64||live?.origin!=='subagent'||live.parent===undefined||live.headerId!==cursor||live.sessionId!==cursor
+        ||grant?.instrumentInstanceId!==instanceId||grant.parentSessionId!==live.parent||grant.workflowId!==assignment.workflowId)return undefined
+      seen.add(cursor)
+      if(cursor!==childId){const allowed=new Set(grant.ticketIds);for(const ticket of ticketIds)if(!allowed.has(ticket))ticketIds.delete(ticket)}
+      cursor=live.parent
+    }
+    return {workflowId:assignment.workflowId,ticketIds}
+  }
+  const teamTicketKey=(row:Pick<TicketLease,'workflowId'|'localTicketId'>)=>canonical([row.workflowId,row.localTicketId])
+  const linkMatches=(link:TeamLink,instance:InstrumentInstance)=>link.instrumentInstanceId===instance.instrumentInstanceId&&link.rootSessionId===instance.ownerSessionId
+  const linkHeld=(link:TeamLink,leases:ReadonlyMap<string,TicketLease>)=>leases.get(teamTicketKey(link))?.generation===link.generation
+  type TeamAt=NonNullable<ReturnType<NonNullable<HostPorts['teamState']>>>
+  const teamVersion=(team:TeamAt|undefined)=>team?.board?.proof??team?.token
+  type Board=NonNullable<TeamAt['board']>
+  type BoardTask=NonNullable<ReturnType<Board['tasks']['get']>>
+  const currentTeamReport=(link:TeamLink,board:Board,task:BoardTask)=>{
+    const report=link.report
+    return task.status==='in_progress'&&report?.authorSessionId===task.ownerId&&report.taskRevision===task.revision&&report.modeEpoch===board.modeEpoch?report:undefined
+  }
+  const teamDeliveryAtCut=(team:TeamAt,instance:InstrumentInstance,doc:RuntimeDocument|undefined,tickets:readonly TicketLease[]|undefined,cut:ReturnType<typeof captureLiveCut>,detail:boolean):TeamDelivery|undefined=>{
+    if(team.summary.role!=='lead'||ports.teamRole===undefined)return undefined
+    const {board}=team,root=instance.ownerSessionId
+    const held=new Map((tickets??[]).filter(row=>row.held).map(row=>[teamTicketKey(row),row]))
+    const links=new Map((doc?.teamLinks??[]).filter(link=>linkMatches(link,instance)&&linkHeld(link,held)).map(link=>[teamTicketKey(link),link]))
+    const known=board!==undefined&&tickets!==undefined&&doc!==undefined
+    const owners=new Set<string>(),owned=new Map<string,number>()
+    if(board)for(const task of board.tasks.values())if(task.status==='in_progress'&&task.ownerId!==null&&task.ownerId!==root)owned.set(task.ownerId,(owned.get(task.ownerId)??0)+1)
+    const nativeFacts=new Map(doc?.nativeExecutions.filter(row=>row.instrumentInstanceId===instance.instrumentInstanceId).map(row=>[row.sessionId,row])??[])
+    const assignments=new Map((doc?.assignments??[]).map(row=>[row.sessionId,row]))
+    const helpers=new Map<string,Set<string>>()
+    if(known&&links.size>0)for(const sid of cut.runningSessionIds??[]){
+      if(cut.rows.get(sid)?.status!=='running'||ports.teamRole(sid,root)!=='helper')continue
+      const lane=effectiveLiveTicket(root,instance.instrumentInstanceId,assignments,cut,sid)
+      if(lane?.workflowId==null||lane.ticketIds.size!==1)continue
+      const localTicketId=[...lane.ticketIds][0]!, ancestors=new Set<string>()
+      for(let cursor=cut.rows.get(sid)?.parent;cursor!==undefined&&cursor!==root&&!ancestors.has(cursor);cursor=cut.rows.get(cursor)?.parent)ancestors.add(cursor)
+      const key=teamTicketKey({workflowId:lane.workflowId,localTicketId})
+      const prior=helpers.get(key)??new Set<string>();for(const id of ancestors)prior.add(id);helpers.set(key,prior)
+    }
+    let ownerCoverage=known
+    const rows=[...held.entries()].map(([key,lease]):TeamDeliveryRow=>{
+      const link=links.get(key),task=link===undefined?undefined:board?.tasks.get(link.taskId)
+      const row={workflowId:lease.workflowId,localTicketId:lease.localTicketId,generation:lease.generation,taskId:link?.taskId??null,ownerId:null,report:null}
+      if(!known)return {...row,activity:'unknown'}
+      if(link===undefined)return {...row,activity:'unlinked'}
+      if(task===undefined||task.status==='deleted'||task.revision===null){ownerCoverage=false;return {...row,activity:'unknown'}}
+      if(task.status==='completed')return {...row,activity:'native-completed'}
+      if(task.status==='pending')return {...row,activity:task.ready===true?'ready':task.ready===false?'blocked':'unknown'}
+      const ownerId=task.ownerId
+      if(ownerId===null||ownerId===root)return {...row,activity:'assigned-unconfirmed'}
+      const live=cut.rows.get(ownerId),observed=nativeFacts.get(ownerId)
+      const report=currentTeamReport(link,board!,task)
+      const actual=live===undefined?undefined:ports.teamRole?.(ownerId,root)
+      const proven=actual==='direct'||live===undefined&&(observed?.parentSessionId===root||report!==undefined)
+      if(!proven){ownerCoverage=false;return {...row,activity:'assigned-unconfirmed'}}
+      owners.add(ownerId)
+      const activity=live?.status==='running'&&owned.get(ownerId)===1?'owner-running'
+        :helpers.get(key)?.has(ownerId)?'helper-running'
+        :live?.status==='idle'||live===undefined&&(observed?.state==='ended'||observed?.state==='disposed')?'no-visible-run':'assigned-unconfirmed'
+      return {...row,ownerId,activity,report:report===undefined?null:{authorSessionId:report.authorSessionId,value:report.value}}
+    })
+    const needsReview=(row:TeamDeliveryRow)=>row.activity==='unknown'||row.activity==='unlinked'||row.activity==='assigned-unconfirmed'&&row.report===null
+      ||row.activity==='no-visible-run'&&(row.report===null||row.report.value.state==='progress')
+    const count=(test:(row:TeamDeliveryRow)=>boolean)=>known?rows.filter(test).length:null
+    const counts={owners:ownerCoverage?owners.size:null,review:count(needsReview),waiting:count(row=>row.report?.value.state==='waiting'),candidates:count(row=>row.report?.value.state==='candidate')}
+    if(!detail)return counts
+    rows.sort((a,b)=>Number(needsReview(b)||b.report?.value.state==='candidate')-Number(needsReview(a)||a.report?.value.state==='candidate')||teamTicketKey(a).localeCompare(teamTicketKey(b)))
+    return {...counts,rows:rows.slice(0,TEAM_DELIVERY_ROW_LIMIT),omitted:Math.max(0,rows.length-TEAM_DELIVERY_ROW_LIMIT)}
+  }
+
   const ticketCloseoutAtCut=(owner:string, instanceId:string, runtime:RuntimeDocument,
     windows:Pick<NonNullable<RuntimeSnapshot['windows']>,'tickets'|'executions'>, cut:ReturnType<typeof captureLiveCut>,
     usage?:NonNullable<RuntimeSnapshot['windows']>['S'], teamLead=false):readonly TicketCloseoutRow[]=>{
@@ -374,21 +451,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     // The actual S cut may independently attest zero even on adapters without roster support.
     const zero=usage?.countKnown===true && usage.used===0
     let complete=zero||memberIds!==undefined&&cut.countKnown&&(usage===undefined||usage.countKnown&&usage.used===counted.size)
-    const effectiveAssignment=(childId:string)=>{
-      const assignment=assignments.get(childId)
-      if(assignment===undefined)return undefined
-      const ticketIds=new Set(assignment.ticketIds),seen=new Set<string>()
-      let cursor=childId
-      while(cursor!==owner){
-        const live=cut.rows.get(cursor),grant=assignments.get(cursor)
-        if(seen.has(cursor)||seen.size>=64||live?.origin!=='subagent'||live.parent===undefined||live.headerId!==cursor||live.sessionId!==cursor
-          ||grant?.instrumentInstanceId!==instanceId||grant.parentSessionId!==live.parent||grant.workflowId!==assignment.workflowId)return undefined
-        seen.add(cursor)
-        if(cursor!==childId){const allowed=new Set(grant.ticketIds);for(const ticket of ticketIds)if(!allowed.has(ticket))ticketIds.delete(ticket)}
-        cursor=live.parent
-      }
-      return {workflowId:assignment.workflowId,ticketIds}
-    }
+    const effectiveAssignment=(childId:string)=>effectiveLiveTicket(owner,instanceId,assignments,cut,childId)
     type Binding = RuntimeDocument['bindings'][number]
     const bindingsByLease=new Map<string,Binding|null>(),bindingsByChild=new Map<string,Binding|null>()
     for(const binding of runtime.bindings){
@@ -418,7 +481,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const child=cut.rows.get(childId),binding=bindingsByChild.get(childId)
       const managed=binding!==undefined||child!==undefined&&exactExecutions.has(child.agent as Agent)
       const lane=managed?exactLane(binding,binding==null?undefined:leases.get(binding.leaseId)):effectiveAssignment(childId)
-      if(child?.status!=='running'||lane===undefined||lane.workflowId===null||lane.ticketIds.size===0){complete=false;continue}
+     if(child?.status!=='running'||lane===undefined||lane.workflowId===null||lane.ticketIds.size===0){complete=false;continue}
+      if(teamLead&&lane.ticketIds.size!==1)continue // Multi-ticket activity cannot establish a run for a specific Team ticket.
       for(const ticketId of lane.ticketIds)running.add(key(lane.workflowId,ticketId))
     }
     // Keep counts to exact known managed dispatches. Native inbox pending is not covered.
@@ -740,8 +804,8 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       // Compute affected owners before the CAS, while change() still retains immutable
       // unchanged rows by identity. Notification-only background writes may not be tracked
       // by a tool, but a prepared body must never outlive such a relevant in-flight write.
-      const before=new Set([...old.assignments,...old.bindings,...old.notifications,...old.nativeExecutions])
-      const after=new Set([...candidate.assignments,...candidate.bindings,...candidate.notifications,...candidate.nativeExecutions])
+      const before=new Set([...old.assignments,...old.bindings,...old.notifications,...old.nativeExecutions,...old.teamLinks??[]])
+      const after=new Set([...candidate.assignments,...candidate.bindings,...candidate.notifications,...candidate.nativeExecutions,...candidate.teamLinks??[]])
       const owners=new Set([...before,...after].filter(row=>!before.has(row)||!after.has(row)).map(row=>row.instrumentInstanceId))
       const settle=[...owners].map(owner=>stateWrite(owner,true))
       let swapped:boolean
@@ -1103,6 +1167,111 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
   }
   // This route has its own authorization barriers and never enters snapshot(), history,
   // native replay, resource inspection or the model-consumption frontier.
+  const teamActor=async(caller:HostCaller,signal:AbortSignal,lead:boolean)=>{
+    if(caller.kind!=='agent'||caller.sessionId===null)denied('Team tools require the actual agent session')
+    const sid=caller.sessionId!,agent=ports.liveAgent(sid),session=agent?.session
+    if(agent===undefined)denied('Team tools require a live agent')
+    const view=await identity(caller,sid,signal,false),{instance}=view
+    if(view.policy.features.windows.status!=='configured')denied('Team delivery requires the configured T window')
+    const authorized=()=>!signal.aborted&&ports.liveAgent(sid)===agent&&agent!.session===session&&ports.teamRole?.(sid,instance.ownerSessionId)===(lead?'lead':'direct')
+    if(!authorized())denied(lead?'Team link management requires the Lead':'Team reports require a direct member')
+    const board=()=>authorized()?readTeamAt(view,instance.ownerSessionId,'compact')?.board:undefined
+    const leases=async()=>new Map((await windowsProgram.readTicketLeasesAtCut(view,signal)).filter(row=>row.held).map(row=>[teamTicketKey(row),row]))
+    return {sid,agent:agent!,session,view,board,leases,authorized}
+  }
+  const teamStatusView=(link:TeamLink,board:Board,task:BoardTask)=>{
+    const report=currentTeamReport(link,board,task)
+    return {taskId:link.taskId,linkId:link.linkId,generation:link.generation,taskRevision:task.revision,reportRevision:report?.revision??0,report:report?.value??null}
+  }
+  const currentOwnedTeamLink=(doc:RuntimeDocument,instance:InstrumentInstance,leases:ReadonlyMap<string,TicketLease>,board:Board,sid:string,taskId:string)=>{
+    const link=doc.teamLinks?.find(row=>linkMatches(row,instance)&&row.taskId===taskId&&linkHeld(row,leases)),task=board.tasks.get(taskId)
+    if(link===undefined||task?.status!=='in_progress'||task.revision===null||task.revision<1||task.ownerId!==sid)
+      throw new ControlsError('access-denied','no current linked Team ticket owned by this member')
+    return {link,task}
+  }
+  const teamAction=async(caller:HostCaller,request:TeamRequest,signal:AbortSignal):Promise<HostJson>=>{
+    const lead=request.action==='link'||request.action==='unlink'
+    const initial=await teamActor(caller,signal,lead)
+    const effect=async()=>{
+      const actor=await teamActor(caller,signal,lead),instance=actor.view.instance
+      if(initial.agent!==actor.agent||initial.session!==actor.session||!sameObservedBody(initial.view.instance,instance))denied('Team caller identity changed')
+      const leases=await actor.leases()
+      const board=actor.board()
+      if(board===undefined)throw new ControlsError('association-conflict','native Team board unavailable')
+      const task=board.tasks.get(request.taskId)
+      const fence=()=>{
+        signal.throwIfAborted();const latest=actor.board()
+        if(latest===undefined||latest.modeEpoch!==board.modeEpoch||canonical(latest.tasks.get(request.taskId)??null)!==canonical(task??null))
+          throw new ControlsError('revision-conflict','Team mode, task or caller changed; reread and reconcile')
+      }
+      if(request.action==='status'){
+        const doc=await load(signal);fence()
+        const owned=currentOwnedTeamLink(doc,instance,leases,board,actor.sid,request.taskId)
+        return parseHostJson(teamStatusView(owned.link,board,owned.task))
+      }
+      if((task!==undefined&&task.revision!==request.taskRevision)||(task===undefined&&request.action!=='unlink'))
+        throw new ControlsError('revision-conflict','native task revision changed; reread the task')
+      let result:HostJson=null
+      await update(doc=>{
+        fence();const all=doc.teamLinks??[], scoped=all.filter(row=>linkMatches(row,instance))
+        const byTask=scoped.find(row=>row.taskId===request.taskId)
+        if(request.action==='unlink'){
+          if(byTask===undefined){result={status:'unlinked',taskId:request.taskId};return doc}
+          if(byTask.linkId!==request.linkId||byTask.generation!==request.generation)throw new ControlsError('revision-conflict','Team delivery link changed')
+          result={status:'unlinked',taskId:request.taskId};return {...doc,teamLinks:all.filter(row=>row!==byTask)}
+        }
+        if(request.action==='link'){
+          if(task?.status!=='pending'&&task?.status!=='in_progress')throw new ControlsError('invalid-input','link a pending or in-progress Team task')
+          const lease=leases.get(teamTicketKey(request))
+          if(lease===undefined||lease.generation!==request.generation)throw new ControlsError('revision-conflict','T is not held at that generation')
+          const sameTicket=scoped.find(row=>teamTicketKey(row)===teamTicketKey(lease))
+          if(byTask!==undefined&&linkHeld(byTask,leases)||sameTicket!==undefined&&linkHeld(sameTicket,leases)){
+            if(byTask===undefined||byTask!==sameTicket||byTask.generation!==lease.generation)
+              throw new ControlsError('operation-conflict','Team task or ticket already has a live link; unlink it first')
+            result={status:'linked',taskId:byTask.taskId,linkId:byTask.linkId,generation:byTask.generation};return doc
+          }
+          const row:TeamLink={linkId:randomUUID(),instrumentInstanceId:instance.instrumentInstanceId,rootSessionId:instance.ownerSessionId,taskId:request.taskId,
+            workflowId:lease.workflowId,localTicketId:lease.localTicketId,generation:lease.generation}
+          result={status:'linked',taskId:row.taskId,linkId:row.linkId,generation:row.generation}
+          return {...doc,teamLinks:[...all.filter(link=>!linkMatches(link,instance)||linkHeld(link,leases)),row]}
+        }
+        const owned=currentOwnedTeamLink(doc,instance,leases,board,actor.sid,request.taskId),{link}=owned
+        if(link.generation!==request.generation||link.linkId!==request.linkId)throw new ControlsError('revision-conflict','Team delivery link changed; read status')
+        const previous=currentTeamReport(link,board,owned.task)
+        if(previous!==undefined&&canonical(previous.value)===canonical(request.report)){result=parseHostJson(teamStatusView(link,board,owned.task));return doc}
+        if((previous?.revision??0)!==request.expectedReportRevision)throw new ControlsError('revision-conflict','Team report changed; read status')
+        const next:TeamLink={...link,report:{revision:increment(link.report?.revision??0),taskRevision:request.taskRevision,modeEpoch:board.modeEpoch,authorSessionId:actor.sid,value:request.report}}
+        result=parseHostJson(teamStatusView(next,board,owned.task));return {...doc,teamLinks:all.map(row=>row===link?next:row)}
+      })
+      fence()
+      return result
+    }
+    return request.action==='status'?queue.read(signal,effect):track(initial.view.instance.instrumentInstanceId,effect)
+  }
+  const teamMemberContext=async(caller:HostCaller,signal:AbortSignal)=>queue.read(signal,async()=>{
+    const actor=await teamActor(caller,signal,false),instance=actor.view.instance
+    const storageProof=versionedStorageProof(storage),windowProof=ports.consumptionStorageProof?.(instance.instrumentInstanceId,true,instance.controlWorkspaceId)
+    if(typeof storageProof!=='number'||windowProof===undefined||windowProof.includes(null))return undefined
+    const doc=await load(signal)
+    const links=doc.teamLinks?.filter(row=>linkMatches(row,instance))??[]
+    if(links.length===0)return undefined
+    const board=actor.board()
+    if(board===undefined)return undefined
+    const owned=links.filter(row=>board.tasks.get(row.taskId)?.status==='in_progress'&&board.tasks.get(row.taskId)?.ownerId===actor.sid)
+    if(owned.length===0)return undefined
+    const leases=await actor.leases()
+    const rows=owned.filter(row=>linkHeld(row,leases)).slice(0,3).flatMap(link=>{
+      const task=board.tasks.get(link.taskId)!
+      if(task.revision===null||task.revision<1)return []
+      const status=teamStatusView(link,board,task)
+      return [{taskId:status.taskId,reported:status.report?.state??null}]
+    })
+    if(rows.length===0)return undefined
+    const current=()=>actor.board()?.proof===board.proof&&storageProof===versionedStorageProof(storage)
+      &&sameSources(windowProof,ports.consumptionStorageProof?.(instance.instrumentInstanceId,true,instance.controlWorkspaceId)??[])
+    return current()?{current,text:'Current verified linked delivery tasks (your tasks only): '+JSON.stringify(rows)+'. Use mattpocock_team status then report only significant progress, waiting or a ready candidate; keep sending essential handoffs via native messages.'}:undefined
+  })
+
   const inputProgress=(caller:HostCaller,sessionId:string,signal:AbortSignal):Promise<InputProgress>=>queue.read(signal,async()=>{
     const conflict=()=>new ControlsError('revision-conflict','input progress authorization changed during read')
     const readCut=async()=>{
@@ -1148,16 +1317,31 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const native=ports.nativeSubagentProgressActivity?.(view.instance.ownerSessionId,view.instance.controlWorkspaceId,signal)
       return windowsProgram.readUsageAtCut({...view,policy:p},native,signal)
     })
+    let teamSummary=team?.summary
+    let teamRuntimeProof:number|null|undefined,teamWindowProof:StorageProof|undefined
+    if(team?.summary.role==='lead'&&p.features.windows.status==='configured'&&ports.teamRole!==undefined){
+      const teamSources=()=>ports.consumptionStorageProof?.(view.instance.instrumentInstanceId,true,view.instance.controlWorkspaceId)??[]
+      let doc:RuntimeDocument|undefined,leases:readonly TicketLease[]|undefined
+      try{
+        teamRuntimeProof=versionedStorageProof(storage);teamWindowProof=teamSources()
+        doc=await load(signal)
+        if(windowUsage!==null)leases=await windowsProgram.readTicketLeasesAtCut({...view,policy:p},signal)
+      }catch{signal.throwIfAborted()}
+      const delivery=teamDeliveryAtCut(team,view.instance,doc,leases,captureLiveCut(sessionId),false)
+      teamSummary={...team.summary,...(delivery===undefined?{}:{delivery})}
+    }
     const decisionPolicy=suppressed?undefined:await readOwnerPolicy({...view,policy:p},signal)
     const after=await readCut()
     const key=(cut:typeof before)=>canonical([cut.view.instance,cut.view.association,cut.view.documentRevision,cut.p,cut.permission,cut.grantRevision,cut.epoch])
     if(before.live!==after.live||before.liveSession!==after.liveSession||key(before)!==key(after)
-      ||team?.token!==readTeamAt(after.view,sessionId,'compact')?.token)throw conflict()
+      ||teamVersion(team)!==teamVersion(readTeamAt(after.view,sessionId,'compact'))
+      ||teamWindowProof!==undefined&&(teamRuntimeProof!==versionedStorageProof(storage)
+        ||!sameSources(teamWindowProof,ports.consumptionStorageProof?.(view.instance.instrumentInstanceId,true,view.instance.controlWorkspaceId)??[])))throw conflict()
     signal.throwIfAborted()
     const policy={configurationRevision:p.configurationRevision,controlWorkspaceId:p.controlWorkspaceId,workspaceVerified:p.workspaceVerified,
       extensionEnabled:p.extensionEnabled,workspaceEnabled:p.workspaceEnabled,collaborationEnabled:p.collaborationEnabled,display:p.display}
     return parseInputProgress({sessionId,caller,instance:view.instance,policy,policyGrants:{revision:before.grantRevision},scope:permission,
-      records,windows:windowUsage,health,...(team===undefined?{}:{team:team.summary}),...(decisionPolicy===undefined?{}:{ownerDecisionPolicy:{
+      records,windows:windowUsage,health,...(teamSummary===undefined?{}:{team:teamSummary}),...(decisionPolicy===undefined?{}:{ownerDecisionPolicy:{
         status:decisionPolicy.status==='active'&&decisionPolicy.expiresAt!==null&&decisionPolicy.expiresAt<=now()?'expired':decisionPolicy.status,expiresAt:decisionPolicy.expiresAt}})})
   }).catch(error=>{signal.throwIfAborted();throw error})
 
@@ -1479,10 +1663,10 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const team=readTeamAt(view,sessionId,board)
     const teamCurrent=()=>{
       const latest=readTeamAt(view,sessionId,board)
-      return latest?.token===team?.token&&(currentOnly||canonical(latest?.summary??null)===canonical(team?.summary??null))
+      return teamVersion(latest)===teamVersion(team)&&(currentOnly||canonical(latest?.summary??null)===canonical(team?.summary??null))
     }
-    const projectionKey=currentOnly?currentProjectionKey(view,permission,ownerDecisionPolicy,team?.token)
-      :sourceVersion([ownerDecisionPolicy,team?.token??null,team?.summary??null])+'|'+projectionBase+'|'+view.documentRevision+'|'+savedPolicy.revision+'|'+sourceVersion(permission)
+    const projectionKey=currentOnly?currentProjectionKey(view,permission,ownerDecisionPolicy,teamVersion(team))
+      :sourceVersion([ownerDecisionPolicy,teamVersion(team)??null,team?.summary??null])+'|'+projectionBase+'|'+view.documentRevision+'|'+savedPolicy.revision+'|'+sourceVersion(permission)
     const epoch=(currentOnly?modelEpoch:project).epoch(view.instance.instrumentInstanceId)
     const sources=currentOnly?sourceProof(view.instance,permission):[]
     const projection=projectionCache.get(projectionBase)
@@ -1620,8 +1804,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     }
     const ticketCloseout=currentOnly&&sessionId===view.instance.ownerSessionId&&permission.kind==='coordinator'&&windowView!==null
       ?ticketCloseoutAtCut(sessionId,view.instance.instrumentInstanceId,runtimeDocument,windowView,liveCut,windowView.S,team?.summary.role==='lead'):undefined
+    const delivery=team?.summary.role==='lead'&&permission.kind==='coordinator'&&view.policy.features.windows.status==='configured'
+      ?teamDeliveryAtCut(team,view.instance,runtimeDocument,windowView?.tickets,liveCut,true):undefined
+    const renderedTeam=team?.summary.role==='lead'&&delivery!==undefined?{...team.summary,delivery}:team?.summary
     const draft={sessionId,caller,delegateRegistered,ownerDecisionPolicy,policyGrants:{...grants,grants:grants.grants.filter(row=>permission.kind==='coordinator'?managed.has(row.sessionId):row.sessionId===sessionId)},instance:view.instance,policy:view.policy,...(assignment===undefined?{}:{assignment:assignmentScope?.kind==='assigned'?{workflowId:assignmentScope.workflowId,ticketIds:assignmentScope.ticketIds}:{workflowId:assignment.workflowId,ticketIds:assignment.ticketIds}}),records,windows:windowView,resources,worktreeBindings,worktreeObservations,pendingRelease:pendingReleaseFor(records,windowView),nativeStops,...(permission.kind==='coordinator'?{nativeExecutions}:{}),...(nativeCount===undefined?{}:{nativeCount}),...(ticketCloseout===undefined?{}:{ticketCloseout}),
-      ...(team===undefined?{}:{team:team.summary,...(currentOnly?{teamToken:team.token}:{})}),
+      ...(renderedTeam===undefined?{}:{team:renderedTeam,...(currentOnly?{teamToken:team!.token}:{})}),
       capabilities:Object.entries(ports.capabilities).map(([key,status])=>({key,status,reason:status==='unsupported'?key+'-host-seam-unavailable':null})),health}
     const value=observed?draft:freeze(draft)
     await validateProjection(caller,value,permission,signal,currentOnly||observed)
@@ -1658,7 +1845,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       return frozen
     }
     const current:CurrentProof|undefined=currentOnly?{key:projectionKey,liveToken,dependencies,epoch,sources,history:undefined,observedAt:performance.now(),
-      ...(team===undefined?{}:{teamToken:team.token}),
+      ...(team===undefined?{}:{teamToken:teamVersion(team)!}),
       eventDriven:liveCut.reusable&&sources.every(proof=>typeof proof==='number')&&resources.length===0&&windowView?.S.countKnown===true
         &&ownerDecisionPolicy.status!=='unknown'&&!health.some(row=>['stale','unknown','unavailable','error','failed'].includes(row.status))}:undefined
     attachCurrentCut(value,current)
@@ -2324,7 +2511,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
     const baselineKey=JSON.stringify([key.principalId,key.sessionId,key.instrumentInstanceId,key.ownerSessionId,view.instance.controlWorkspaceId,key.scopeFingerprint])
     // Source-proof cache policy is independent of whether the previous read was publishable.
     const team=readTeamAt(view,sessionId,'compact')
-    const projectionKey=currentProjectionKey(view,permission,ownerDecisionPolicy,team?.token)
+    const projectionKey=currentProjectionKey(view,permission,ownerDecisionPolicy,teamVersion(team))
     const prepareEpoch=modelEpoch.epoch(instanceId)
     const initialLive=captureLiveCut(view.instance.ownerSessionId)
     const priorCut=preparedCuts.get(identityKey)
@@ -2354,11 +2541,11 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       if(registered===null){if(stillCurrent())discardSessionPresentation(sessionId);return []}
       const current=registered===undefined?await modelIdentity(caller,sessionId,signal)
         :{view:registered,identity:{scope:await scope(caller.principalId,sessionId,registered,signal)}}
-      if(!teamModelAllowed(current.view,sessionId)||readTeamAt(current.view,sessionId,'compact')?.token!==team?.token)return []
+      if(!teamModelAllowed(current.view,sessionId)||teamVersion(readTeamAt(current.view,sessionId,'compact'))!==teamVersion(team))return []
       if(authorityWriting(instanceId)||epoch!==snapshotAuthority.epoch(instanceId)||!stillCurrent()
         ||current.view.policy.configurationRevision!==view.policy.configurationRevision
         ||canonical(current.view.instance)!==canonical(view.instance)||sourceVersion(current.identity.scope)!==key.scopeFingerprint)return []
-      if(!failed&&currentProjectionKey(current.view,current.identity.scope,ownerDecisionPolicy,team?.token)!==projectionKey)return []
+      if(!failed&&currentProjectionKey(current.view,current.identity.scope,ownerDecisionPolicy,teamVersion(team))!==projectionKey)return []
       if(assigned)step.pointer={instanceId,epoch,signal}
       const latestLive=captureLiveCut(view.instance.ownerSessionId),latestEpoch=modelEpoch.epoch(instanceId)
       const latestSources=sourceProof(view.instance,permission),latestHistory=historyProof(instanceId)
@@ -2538,6 +2725,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       await commit
     },
     async applyTicketWindow(caller,sessionId,command:TicketWindowCommand,signal){const view=await identity(caller,sessionId,signal);return track(view.instance.instrumentInstanceId,async()=>{signal.throwIfAborted();await check(caller,sessionId,signal);if(command.action!=='release')await requireRegisteredTicket(caller,sessionId,command.workflowId,command.localTicketId);const result=await windows.apply(caller.principalId,sessionId,command);const historyCapture=await captureSafely(view,()=>captureOthers(view,caller));modelMutationOutcomes.set(result,{historyCapture});return result})},
+    teamAction,teamMemberContext,
     async resourceAction(caller,sessionId,input:ResourceAction,signal){
       const request=parseResourceAction(input),view=await identity(caller,sessionId,signal)
       return queue.read(signal,async()=>{
@@ -2696,7 +2884,7 @@ export async function createRuntime(ports:HostPorts,options:RuntimeOptions={}):P
       const {cut,instance,permission,ownerPolicy}=proof,key=instance.instrumentInstanceId
       if(ownerPolicy.expiresAt!==null&&(ownerPolicy.status==='active'&&now()>=ownerPolicy.expiresAt||ownerPolicy.status==='expired'&&now()<ownerPolicy.expiresAt))return false
       try{return !stateWriting(key)&&cut.epoch===modelEpoch.epoch(key)&&(!cut.eventDriven||!historyFailures.has(key))
-        &&cut.teamToken===ports.teamState?.(agent.id,instance.ownerSessionId,'compact')?.token
+        &&cut.teamToken===teamVersion(ports.teamState?.(agent.id,instance.ownerSessionId,'compact'))
         &&(cut.eventDriven||performance.now()-cut.observedAt<reconciliationMs)
         &&sameSources(cut.sources,sourceProof(instance,permission))
         &&(typeof cut.history!=='number'||cut.history===historyProof(key))
