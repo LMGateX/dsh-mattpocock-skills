@@ -2,6 +2,13 @@
 
 本页记录合成数据、隔离 SDK/存储和公开接口上的机械验证，不公开原始用户/会话或本机环境记录。源码修复不等于部署、发布或绝对无缺陷保证。
 
+## 0.24.0-alpha.16：原生 Team 首版（2026-12-12，UTC+08:00）
+
+- [协作指南](<../CONTROLS.md#team-project-rules>)提供可复制的项目规则，不会自动修改项目指令。冻结源码 [`7db08e5`](https://github.com/LMGateX/dsh-mattpocock-skills/commit/7db08e5b7cb3eab3235c4daf862479ca5421b653)，精确宿主 DSH `0.3.0-alpha.1`、Node `24.22.3`、pnpm `11.8.0`。Host/Client 严格类型、78 项生成物与锁定 vendor 核验通过。源码与绑定同一归档的完整测试各 **1,837/1,837**，无失败或跳过；绑定归档的用例使用其中的 Host/Client 及 Plugin Manager 制品，源码专用断言仍读冻结源码。
+- 原生 Team 任务板隔离走查：A 等裁决时 C 可继续；A 交回候选并转给 Lead 时 B 仍不可领取；Lead 标完成后 B 才解锁，T 不自动释放。回传与验收动作由测试模拟，不是已登录页面或真实模型遵循率证据。
+- [GitHub 预发布](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.16)通过非强制原子推送主线与 annotated tag 发布，稳定 latest 保持 `v0.23.0`。归档 **702,705 B / 183 个常规文件**，SHA-256 `98239838db60f89e8d44b3dbee467b08d16d07c569848ac9eb5fc2d1405ad6ab`。五个下载资产与上传原件逐字节一致，GitHub 大小和摘要相符；上传前及下载后的归档均通过严格验包。隔离 Headless 的 stable、beta 各 **27** 项 Skills，源码与归档逐渠道 registry 字节一致。
+- 下载回验的同一归档经官方 Plugin Manager 安装到现有本机 Web Profile，返回 `application: applied`，Host 行为 `active`；183 个安装文件与归档逐字节一致，已安装字节定向回归 **9/9**。包管理器提示 peer 检查但未阻止安装或激活；现有 Profile 配置补丁字节未变。未重启、未主动切换 Team 或协作开关、未迁移生产数据、未验登录态浏览器。验证记录在发布后追加，不移动标签或替换归档。
+
 ## 0.24.0-alpha.15：DSH 0.3.0-alpha.1 兼容发版（2026-12-12，UTC+08:00）
 
 - [上游精确标签](https://github.com/deepseek-ai/deepseek-harness/tree/741a7ae1a55f760398cf93ae3fd9dbd97cb07e90)与发布 SDK 分别核验。Node `24.22.3`、pnpm `11.8.0`；[兼容范围](HOST_COMPATIBILITY.md)仅限 DSH `0.3.0-alpha.1`。适配版本声明、锁与原生验收夹具；从前版重建的 Host、Client、声明、vendor 与 catalog 字节不变。
