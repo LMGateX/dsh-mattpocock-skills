@@ -1,6 +1,6 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.17 — Team v2 for DSH 0.3.0-alpha.1.** Direct owners claim ready whole tickets, coordinate their own helpers, and keep responsibility through verification. The Lead handles cross-ticket exceptions and final acceptance, and can link held ticket generations for scoped delivery reporting and per-ticket status. See the [copyable project rules (Chinese)](<CONTROLS.md#team-project-rules>). Use this prerelease only with that exact DSH version; on DSH 0.2.3-alpha.4 keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14).
+**0.24.0-alpha.18 — Team v2 for DSH 0.3.0-alpha.1.** Give the owner the same whole-ticket scope in the shared task and the first message. Set a separate helper budget so the owner can delegate, review and retest without step-by-step instructions. [Copyable rules (Chinese)](<CONTROLS.md#team-project-rules>) · [Dispatch review (Chinese)](<docs/TEAM_MODE_V2_PLAN.md#team-v2-dispatch-review>). On DSH 0.2.3-alpha.4 keep the [alpha.14 bundle](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14).
 
 Public-source DSH adapter and reproducible distribution bundle for the Matt Pocock Skills channels maintained in [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution).
 

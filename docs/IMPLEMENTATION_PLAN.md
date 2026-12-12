@@ -18,9 +18,9 @@ This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is inte
 
 本地验证和遗留事项见[实施结果](<TEAM_MODE_V2_PLAN.md#team-v2-results>)。P2 不执行。
 
-**alpha.17 后的本地规则修订（未发布）**：按[整票派单走查](<TEAM_MODE_V2_PLAN.md#p0>)同步可复制规则、随包指南和 Lead／负责人／助手提示。回归覆盖首单与共享任务一致性指引、助手预算、主动下派、回传后继续和旧单纠正。是否实际派出助手并完成整票，仍以新会话的执行证据为准。
+**alpha.18 整票派单修订**：按[整票派单走查](<TEAM_MODE_V2_PLAN.md#p0>)同步可复制规则、随包指南和 Lead／负责人／助手提示。回归覆盖首单与共享任务一致性指引、助手预算、主动下派、回传后继续和旧单纠正。是否实际派出助手并完成整票，仍以新会话的执行证据为准。
 
-**alpha.17 门禁：** 验证冻结源码及同一归档的完整回归、双渠道隔离 Headless、Host/Web 生成物和锁定 vendor；非强制原子推送主线和新标签，发 GitHub 预发布，不更改稳定 latest。下载五件资产回验，使用官方管理器安装同一归档到现有 Web Profile，分别核实磁盘、Host 应用和现有服务；不改设置、不重启。
+**alpha.17 / alpha.18 门禁：** 验证冻结源码及同一归档的完整回归、双渠道隔离 Headless、Host/Web 生成物和锁定 vendor；非强制原子推送主线和新标签，发 GitHub 预发布，不更改稳定 latest。下载五件资产回验，使用官方管理器安装同一归档到现有 Web Profile，分别核实磁盘、Host 应用和现有服务；不改设置、不重启。
 
 <a id="team-v1-plan"></a>
 
