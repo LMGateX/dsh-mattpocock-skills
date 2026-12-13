@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { canonicalJson, createModelOutput, jsonBytes, modelEnvelope, modelReceipt, packModelRows, previewText, ModelOutputError } from './controls/model-output.js'
 import type { ModelBinding, ModelSource as ContentSource, ModelSourceDomain } from './controls/model-output.js'
@@ -11,7 +12,20 @@ import type { InstrumentInstance } from './controls/state.js'
 import type { HostCaller } from './controls/remote-contract.js'
 import { historyReferenceCoverage } from './controls/history.js'
 import type { HistoryRow } from './controls/history.js'
-import { parseRecordReadQuery } from './model-tool-contract.js'
+import type { ToolSelection } from './controls/policy.js'
+import { parseDecisionReadQuery, parseRecordReadQuery } from './model-tool-contract.js'
+
+const decisionTool = 'mattpocock_decision'
+const recordTool = 'mattpocock_record'
+type BodyTool = NonNullable<ModelBinding['detailTool']> | typeof recordTool
+type ContentTool = Exclude<BodyTool, typeof recordTool | typeof decisionTool>
+const contentDomains: Record<ContentTool, readonly ModelSourceDomain[]> = {
+  mattpocock_controls: ['policy'], mattpocock_history: ['history'], mattpocock_worktree: ['worktree-binding', 'observation'],
+  mattpocock_resource: ['resource'], mattpocock_audit: ['audit'],
+}
+export function isContentTool(name: string): name is ContentTool {
+  return Object.hasOwn(contentDomains, name)
+}
 
 const controlsMessages: Record<ControlsErrorCode, string> = {
   'invalid-input': 'Invalid request; check the documented tool input.',
@@ -128,12 +142,14 @@ export function modelObservationDiagnostic<T extends object>(value: T): T {
   const check=object('check' in value ? value.check : undefined),projected=modelBackendDiagnostic(check)
   return projected===check ? value : Object.freeze({...value,check:projected})
 }
-function binding(identity: ModelIdentity): ModelBinding {
+function binding(identity: ModelIdentity, tool: BodyTool = recordTool): ModelBinding {
   return { instanceId: identity.instance.instrumentInstanceId, workspaceId: identity.instance.controlWorkspaceId,
-    callerSessionId: identity.sessionId, principal: identity.caller.principalId, scopeFingerprint: sourceVersion(identity.scope) }
+    callerSessionId: identity.sessionId, principal: identity.caller.principalId, scopeFingerprint: sourceVersion(identity.scope),
+    ...(tool === recordTool ? {} : { detailTool: tool }) }
 }
-function identityFields(identity: ModelIdentity) {
+function identityFields(identity: ModelIdentity, decisionOnly = false) {
   const scope=identity.scope
+  if (decisionOnly) return { instance: identity.instance, sessionId: identity.sessionId, scope: { kind: scope.kind } }
   return {instance:identity.instance,sessionId:identity.sessionId,scope:scope.kind==='coordinator'?scope:{kind:scope.kind,workflowId:scope.workflowId,ticketCount:scope.ticketIds.length,fingerprint:sourceVersion(scope)}}
 }
 /** Domain-selected fields remain exact within their JSON byte budget. Oversized display
@@ -147,6 +163,21 @@ function previewFields(fields: Readonly<Record<string, unknown>>, byteLimit=256)
   }
   return {...exact,...(Object.keys(previews).length?{previews}:{})}
 }
+const pick = (row: Readonly<Record<string, unknown>>, keys: readonly string[]) =>
+  Object.fromEntries(keys.filter(key => row[key] !== undefined).map(key => [key, row[key]]))
+
+// Decisions and other current objects share the records domain. Both locator issuance
+// and every authorized chunk must select the same decision-only representation.
+function decisionSource(source: ModelSource): ContentSource {
+  const row = object(source.value)
+  if (source.domain !== 'records' || typeof row.workflowId !== 'string' || typeof row.decisionId !== 'string'
+    || source.key !== sourceKey('records', 'decision', row.workflowId, row.decisionId))
+    throw new ModelOutputError('unavailable', 'Selected decision unavailable')
+  const value = pick(object(row.value), ['question', 'status', 'pending', 'context', 'options', 'recommendation', 'impact', 'addressee', 'result'])
+  const fields = pick(row, ['workflowId', 'decisionId', 'revision', 'creator', 'provenance', 'view', 'registration', 'updatedAt', 'recommendationSupport', 'policyBinding', 'policySelection'])
+  return { domain: 'records', key: source.key, sourceVersion: source.sourceVersion, value: { ...fields, value } }
+}
+
 const queryFields=['kind','workflowId','recordId','limit','cursor'] as const
 const queryStringFields=['workflowId','recordId','cursor'] as const
 function parseQuery(value: unknown, kinds: readonly string[]) {
@@ -161,6 +192,15 @@ function parseQuery(value: unknown, kinds: readonly string[]) {
 /** One model adapter per Host mount; all tools share these stateless authenticated selectors. */
 export function createModelTools(runtime: RuntimeFacade) {
   const output=createModelOutput()
+  // Request-local routing only. The host and source resolvers still authorize each read.
+  const selection = new AsyncLocalStorage<ToolSelection>()
+  const withTools = <T>(tools: ToolSelection, run: () => Promise<T>) => selection.run(tools, run)
+  const hasRecord = () => (selection.getStore()?.record ?? true) === true
+  const bodyLink = (who: ModelIdentity, origin: string, source: ContentSource, placeholder = false) => {
+    const tool = origin === decisionTool || (!hasRecord() && isContentTool(origin)) ? origin : recordTool
+    const locator = placeholder ? output.locatorPlaceholder : output.locator
+    return { tool, action: isContentTool(tool) ? 'content' : 'detail', locator: locator(binding(who, tool), source) }
+  }
   const projectedHistory=new WeakMap<object, object>()
   // All locator issuers and the authorized detail resolver must hash the same safe body.
   const contentSource=(source:ModelSource):ContentSource=>{
@@ -191,9 +231,17 @@ export function createModelTools(runtime: RuntimeFacade) {
   let auditReader: ((caller:HostCaller,signal:AbortSignal)=>Promise<unknown>)|undefined
   const requireReads=()=>{if(!runtime.readModelIdentity||!runtime.readModelCurrent||!runtime.readModelSource)throw new ControlsError('feature-disabled','current-only model read capability unavailable; full snapshot fallback is not supported')}
   const identity=async(caller:HostCaller,signal:AbortSignal)=>{requireReads();return runtime.readModelIdentity!(caller,caller.sessionId!,signal)}
-  const recommendationRowFacts=(preview:Readonly<Record<string,unknown>>)=>Object.fromEntries(['recommendationSupport','policyBinding','policySelection'].filter(key=>preview[key]!==undefined).map(key=>[key,preview[key]]))
-  const rowValue=(who:ModelIdentity,row:ModelRow)=>({recordId:row.recordId,...(row.workflowId===undefined?{}:{workflowId:row.workflowId}),sourceVersion:row.sourceVersion,
-    ...previewFields(Object.fromEntries(Object.entries(row.preview).filter(([key])=>!['recommendationSupport','policyBinding','policySelection'].includes(key)))),...recommendationRowFacts(row.preview),...(row.durable?{detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(binding(who),contentSource(row))}}:{observation:{recordId:row.recordId,coverage:'live-current-only; reopen query after a change'}})})
+  const recommendationFields = ['recommendationSupport', 'policyBinding', 'policySelection']
+  const rowValue = (who: ModelIdentity, row: ModelRow, tool: string) => {
+    const decisionOnly = tool === decisionTool
+    const preview = decisionOnly
+      ? pick(row.preview, ['decisionId', 'revision', 'question', 'status', 'pending', 'view'])
+      : Object.fromEntries(Object.entries(row.preview).filter(([key]) => !recommendationFields.includes(key)))
+    return { recordId: row.recordId, ...(row.workflowId === undefined ? {} : { workflowId: row.workflowId }), sourceVersion: row.sourceVersion,
+      ...previewFields(preview), ...pick(row.preview, recommendationFields),
+      ...(row.durable ? { detail: bodyLink(who, tool, decisionOnly ? decisionSource(row) : contentSource(row)) }
+        : { observation: { recordId: row.recordId, coverage: 'live-current-only; reopen query after a change' } }) }
+  }
   const pageFilter=(query:ReturnType<typeof parseQuery>,kind:string)=>({kind,...(query.workflowId===undefined?{}:{workflowId:query.workflowId}),...(query.recordId===undefined?{}:{recordId:query.recordId})})
   const preparePageCursor=(who:ModelIdentity,query:ReturnType<typeof parseQuery>,tool:string,kind:string)=>
     query.cursor===undefined?undefined:output.preparePageCursor(binding(who),{tool,...pageFilter(query,kind)},query.cursor)
@@ -203,13 +251,27 @@ export function createModelTools(runtime: RuntimeFacade) {
     const selected=collection.rows.filter(row=>(query.workflowId===undefined||row.workflowId===query.workflowId)&&(query.recordId===undefined||row.recordId===query.recordId)).slice().sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0)
     const remaining=selected.filter(row=>last===null||row.key>last)
     // Only selected page candidates may hash/encode bodies; untouched rows remain references.
-    const rows=remaining.slice(0,query.limit).map(row=>({key:row.key,value:rowValue(who,row)}))
+    const rows=remaining.slice(0,query.limit).map(row=>({key:row.key,value:rowValue(who,row,tool)}))
     return packModelRows({rows,limit:query.limit,makeEnvelope:(emitted,index,packedMore)=>{
       const more=packedMore||remaining.length>rows.length
       const nextCursor=collection.coverage==='current'&&more&&index>=0?output.pageCursor(binding(who),{tool,...filter},collection.version,rows[index]!.key):null
       const next=nextCursor===null?null:{tool,request:{action:'read',query:{...filter,limit:query.limit,cursor:nextCursor}}}
-      return modelEnvelope('page',identityFields(who),{...extra,query:filter,coverage:collection.coverage,...previewFields({reason:collection.reason??null}),sourceVersion:collection.version,rows:emitted.map(row=>row.value),shown:emitted.length,total:collection.coverage==='current'?selected.length:null,more:collection.coverage==='current'?more:null,nextCursor,next})
+      return modelEnvelope('page',identityFields(who,tool===decisionTool),{...extra,query:filter,coverage:collection.coverage,...previewFields({reason:collection.reason??null}),sourceVersion:collection.version,rows:emitted.map(row=>row.value),shown:emitted.length,total:collection.coverage==='current'?selected.length:null,more:collection.coverage==='current'?more:null,nextCursor,next})
     }})
+  }
+  const decisions = async (caller: HostCaller, rawQuery: unknown, signal: AbortSignal, admitted?: ModelIdentity) => {
+    signal.throwIfAborted()
+    const query = parseDecisionReadQuery(rawQuery)
+    const prepared = query.cursor === undefined ? undefined : preparePageCursor(admitted ?? await identity(caller, signal), query, decisionTool, 'decision')
+    requireReads()
+    const view = await runtime.readModelCurrent!(caller, caller.sessionId!, signal, 'decision')
+    const selected = view.collections.decision
+    if (!selected) throw new ModelOutputError('unavailable', 'Decisions unavailable')
+    return page(view, selected, query, decisionTool, 'decision', prepared, {
+      revisions: pick(view.revisions, ['records', 'business', 'viewer']),
+      capabilities: pick(object(view.records?.capabilities), ['structuredDecisionResults', 'decisionRecommendationAdoption']),
+      ownerDecisionPolicy: view.ownerDecisionPolicy ?? null,
+    })
   }
   const current=async(caller:HostCaller,rawQuery:unknown,signal:AbortSignal,admitted?:ModelIdentity)=>{
     signal.throwIfAborted()
@@ -229,25 +291,46 @@ export function createModelTools(runtime: RuntimeFacade) {
     return modelEnvelope('current',identityFields(view),{...scopeDetail,revisions:view.revisions,ownerDecisionPolicy:view.ownerDecisionPolicy??null,policy:{configurationRevision:policy.configurationRevision,workspaceVerified:policy.workspaceVerified,extensionEnabled:policy.extensionEnabled,workspaceEnabled:policy.workspaceEnabled,features:policy.features,windows:policy.windows,pendingDecisions:policy.pendingDecisions,sources:policy.sources,detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(binding(view),contentSource(effective))}},records:view.records,windows:view.windows,nativeCount:view.nativeCount,collections})
   }
   const auditSources=(data:unknown):ModelRow[]=>list(object(data).episodes).map((entry,index)=>{const row=object(entry),id=String(row.episodeId??index);return {...modelSource('audit',[id],sourceVersion([object(data).episodeRevision??null,id,row.at]),row),recordId:id,durable:true,preview:{episodeId:id,observed:row.observed,possibleIssue:row.possibleIssue,severity:row.severity,verdict:row.verdict}}})
-  const detail=async(caller:HostCaller,request:Record<string,unknown>,signal:AbortSignal)=>{
-    record(request,'content detail',['action','locator','offset']);if(typeof request.locator!=='string')throw new ControlsError('invalid-input','detail requires locator')
-    const locator=request.locator
-    if(!runtime.withModelRead)throw new ControlsError('feature-disabled','permission-ordered content read capability unavailable; full fallback is not supported')
-    return runtime.withModelRead(caller,caller.sessionId!,signal,async()=>{
-    const who=await identity(caller,signal),bound=binding(who)
-    return finish(await output.readContent(bound,{locator,...(request.offset===undefined?{}:{offset:request.offset as number})},async selector=>{
-      // Source selection and the second identity check share the runtime permission FIFO.
-      if(selector.domain==='audit'){
-        if(!auditReader)throw new ModelOutputError('unavailable','Audit observation is unavailable')
-        const data=await auditReader(caller,signal),fresh=await identity(caller,signal)
-        if(canonicalJson(binding(fresh))!==canonicalJson(bound))throw new ModelOutputError('revision-conflict','Current source scope changed','current-view-changed')
-        const row=auditSources(data).find(row=>row.key===selector.key);return row?contentSource(row):null
+  const readBody = async (tool: BodyTool, caller: HostCaller, request: Record<string, unknown>, signal: AbortSignal) => {
+    const { locator } = record(request, 'content detail', ['action', 'locator', 'offset'])
+    if (typeof locator !== 'string') throw new ControlsError('invalid-input', 'A body locator is required')
+    if (!runtime.withModelRead) throw new ControlsError('feature-disabled', 'Permission-ordered content read capability unavailable')
+    return runtime.withModelRead(caller, caller.sessionId!, signal, async () => {
+      const who = await identity(caller, signal), bound = binding(who, tool)
+      const verify = (fresh: ModelIdentity) => {
+        if (canonicalJson(binding(fresh, tool)) !== canonicalJson(bound))
+          throw new ModelOutputError('revision-conflict', 'Current source scope changed', 'current-view-changed')
       }
-      const result=await runtime.readModelSource!(caller,caller.sessionId!,selector,signal)
-      if(canonicalJson(binding(result.identity))!==canonicalJson(bound))throw new ModelOutputError('revision-conflict','Current source scope changed','current-view-changed')
-      return result.source===null?null:contentSource(result.source)
-    },signal),'mattpocock_record',request)
+      return finish(await output.readContent(bound, { locator, ...(request.offset === undefined ? {} : { offset: request.offset as number }) }, async selector => {
+        // Source selection and the second identity check share the runtime permission FIFO.
+        if (isContentTool(tool) && !contentDomains[tool].includes(selector.domain))
+          throw new ModelOutputError('invalid-locator', 'Content is not available through this tool')
+        if (tool === decisionTool) {
+          if (selector.domain !== 'records') throw new ModelOutputError('invalid-locator', 'Not a decision locator')
+          const current = await runtime.readModelCurrent!(caller, caller.sessionId!, signal, 'decision')
+          verify(current)
+          const row = current.collections.decision?.rows.find(row => row.key === selector.key)
+          return row ? decisionSource(row) : null
+        }
+        if (selector.domain === 'audit') {
+          if (!auditReader) throw new ModelOutputError('unavailable', 'Audit observation is unavailable')
+          const data = await auditReader(caller, signal)
+          verify(await identity(caller, signal))
+          const row = auditSources(data).find(row => row.key === selector.key)
+          return row ? contentSource(row) : null
+        }
+        const result = await runtime.readModelSource!(caller, caller.sessionId!, selector, signal)
+        verify(result.identity)
+        return result.source === null ? null : contentSource(result.source)
+      }, signal), tool, request)
     })
+  }
+  const detail = (caller: HostCaller, request: Record<string, unknown>, signal: AbortSignal, decisionOnly = false) =>
+    readBody(decisionOnly ? decisionTool : recordTool, caller, request, signal)
+  const content = async (name: string, caller: HostCaller, request: Record<string, unknown>, signal: AbortSignal) => {
+    if (!isContentTool(name) || hasRecord() || request.action !== 'content')
+      throw new ControlsError('invalid-input', 'Use the body reader indicated by the returned locator.')
+    return readBody(name, caller, request, signal)
   }
   const requireWorktreeScope=(who:ModelIdentity)=>{
     if(who.scope.kind!=='coordinator')throw new ControlsError('access-denied','worktree registry requires actual owner coordinator')
@@ -270,13 +353,13 @@ export function createModelTools(runtime: RuntimeFacade) {
     signal.throwIfAborted()
     const who=prepared===undefined?admitted:await identity(admitted.caller,signal)
     const sources:Record<string,ModelCollection>={defaults:{rows:[{...modelSource('policy',['defaults'],String(revision),data.defaults),recordId:'defaults',durable:true,preview:{name:'defaults'}}],version:String(revision),coverage:'current'},workspace:{rows:Object.entries(object(data.workspaceOverrides)).map(([key,value])=>({...modelSource('policy',['workspace',key],String(revision),value),recordId:key,durable:true,preview:{workspaceId:key}})),version:String(revision),coverage:'current'}}
-    const extra={revision,extensionEnabled:data.extensionEnabled,completeIntent:false,reconstruction:{revision,steps:'Read all defaults and workspace pages and their record.detail content at this revision before constructing a complete save intent; restart if revision changes.'}}
+    const extra={revision,extensionEnabled:data.extensionEnabled,completeIntent:false,reconstruction:{revision,steps:'Read all defaults and workspace pages and their ' + (hasRecord() ? 'record.detail' : 'linked') + ' content at this revision before constructing a complete save intent; restart if revision changes.'}}
     if(rawQuery!==undefined)return page(who,sources[kind]!,q,'mattpocock_controls',kind,prepared,extra)
     return modelEnvelope('current',identityFields(who),{...extra,collections:Object.fromEntries(Object.entries(sources).map(([kind,c])=>[kind,{shown:0,total:c.rows.length,more:c.rows.length>0,query:{tool:'mattpocock_controls',action:'read',query:{kind,limit:20}}}]))})
   }
   const history=(who:ModelIdentity,raw:Record<string,unknown>,result:unknown,sources:readonly HistoryRow[],signal:AbortSignal)=>{
     const data=object(result)
-    const rows=list(data.rows).map(object),bound=binding(who),query=object(raw.query),isQuery=raw.action==='query'
+    const rows=list(data.rows).map(object),query=object(raw.query),isQuery=raw.action==='query'
     const identity=identityFields(who),sourceRefresh=previewFields(object(data.sourceRefresh))
     const historyIds=list(raw.historyIds),missingIds=new Set(list(data.missingHistoryIds))
     if(rows.length!==sources.length)throw new ControlsError('feature-disabled','verified history projection capability unavailable')
@@ -288,7 +371,7 @@ export function createModelTools(runtime: RuntimeFacade) {
       const source=selected.purged?null:contentSource(modelSource('history',[selected.historyId],selected.version,selected))
       const referenceCoverage=historyReferenceCoverage(selected)
       const value={historyId:row.historyId,sequence:row.sequence,kind:row.kind,recordId:row.recordId,version:row.version,purged:row.purged,sourceDomain:row.sourceDomain,...(referenceCoverage===undefined?{}:{referenceCoverage}),...previewFields({summary:row.summary??null},192),...(
-        source===null?{coverage:'purged'}:{detail:{tool:'mattpocock_record',action:'detail',locator:output.locatorPlaceholder(bound,source)}})}
+        source===null?{coverage:'purged'}:{detail:bodyLink(who,'mattpocock_history',source,true)})}
       return {value,source}
     }
     const packed=packModelRows({rows,limit:100,makeEnvelope:(emitted,index,more)=>{
@@ -305,7 +388,7 @@ export function createModelTools(runtime: RuntimeFacade) {
     return {...packed,rows:packed.rows.map((row,i)=>{
       signal.throwIfAborted()
       const source=staged[i]!.source
-      return source===null?row:{...row,detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(bound,source)}}
+      return source===null?row:{...row,detail:bodyLink(who,'mattpocock_history',source)}
     })}
   }
   const mutationOutcome=(result:unknown)=>{const outcome=runtime.modelMutationOutcome?.(result);return outcome?{historyCapture:{status:outcome.historyCapture.status,diagnostic:outcome.historyCapture.status==='failed'?'history-capture-unavailable':null}}:{}}
@@ -314,6 +397,17 @@ export function createModelTools(runtime: RuntimeFacade) {
     const row=list(object(data.snapshot).decisions).map(object).find(row=>row.workflowId===command.workflowId&&row.decisionId===command.decisionId)
     const current=row?.recommendationSupport
     return {recommendation:data.recommendation,...(current===undefined?{}:canonicalJson(current)===canonicalJson(data.recommendation)?{recommendationSupportMatchesOperation:true}:{currentRecommendationSupport:current})}
+  }
+  function decisionReceipt(who: ModelIdentity, raw: Record<string, unknown>, data: Record<string, unknown>, failure?: string) {
+    const command = object(raw.command)
+    const target = pick(command, ['workflowId', 'decisionId'])
+    const facts = { action: 'apply', operationId: command.operationId, ...target,
+      ...pick(data, ['appliedRevision', 'replayed']), ...pick(object(data.snapshot), ['revision', 'businessRevision', 'viewerRevision']),
+      ...recommendationFacts(data, command), ...mutationOutcome(data) }
+    const identity = identityFields(who, true)
+    if (failure) return modelReceipt(identity, { ...facts, projection: 'failed', effect: 'action-returned',
+      commit: data.appliedRevision === undefined ? 'not-reported' : 'confirmed', diagnostic: failure })
+    return modelReceipt(identity, facts, { read: { tool: decisionTool, action: 'read', query: { kind: 'decision', target } } })
   }
   function receipt(name:string,who:ModelIdentity,raw:Record<string,unknown>,data:Record<string,unknown>) {
     const command=object(raw.command),snapshot=object(data.snapshot),action=raw.action??name.replace('mattpocock_','')
@@ -325,14 +419,17 @@ export function createModelTools(runtime: RuntimeFacade) {
     Object.assign(facts,recommendationFacts(data,command))
     if(data.scope!==undefined)facts.sourceScope=data.scope
     if(name==='mattpocock_record')facts.read={tool:'mattpocock_record',action:'read',query:{kind:command.action==='put-workflow'?'workflow':command.action==='put-ticket'?'ticket':command.action==='put-task-reference'||command.action==='set-task-progress'?'task-reference':'decision',workflowId:command.workflowId,recordId:command.action==='put-workflow'?command.workflowId:JSON.stringify([command.workflowId,command.localTicketId??command.decisionId])}}
-    if(name==='mattpocock_window')facts.read={tool:'mattpocock_record',action:'read',query:{kind:'window-ticket',workflowId:raw.workflowId,recordId:JSON.stringify([raw.workflowId,raw.localTicketId])}}
+    if(name==='mattpocock_window'&&hasRecord())facts.read={tool:'mattpocock_record',action:'read',query:{kind:'window-ticket',workflowId:raw.workflowId,recordId:JSON.stringify([raw.workflowId,raw.localTicketId])}}
     if(name==='mattpocock_history')facts.read={tool:'mattpocock_history',action:'query',query:{limit:20}}
-    if(name==='mattpocock_delegate')facts.read={tool:'mattpocock_worktree',action:'read',query:{kind:'binding',limit:20}}
+    if(name==='mattpocock_delegate'&&selection.getStore()?.worktree!==false)facts.read={tool:'mattpocock_worktree',action:'read',query:{kind:'binding',limit:20}}
     if(name==='mattpocock_assign'){
       const assignment=list(data.assignments).map(object).find(row=>row.sessionId===raw.sessionId&&row.parentSessionId===who.sessionId&&row.instrumentInstanceId===who.instance.instrumentInstanceId)
       delete facts.revision // Shared runtime document revision is not this assignment's commit identity.
       if(!assignment)Object.assign(facts,{assignment:'unknown',sessionId:raw.sessionId})
-      else Object.assign(facts,{assignment:'granted',sessionId:assignment.sessionId,parentSessionId:assignment.parentSessionId,workflowId:assignment.workflowId,ticketCount:list(assignment.ticketIds).length,scopeFingerprint:sourceVersion(assignment),detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(binding(who),contentSource(modelSource('assignment',[assignment.sessionId],sourceVersion(assignment),assignment)))}})
+      else {
+        Object.assign(facts,{assignment:'granted',sessionId:assignment.sessionId,parentSessionId:assignment.parentSessionId,workflowId:assignment.workflowId,ticketCount:list(assignment.ticketIds).length,scopeFingerprint:sourceVersion(assignment)})
+        if (hasRecord()) facts.detail = bodyLink(who, name, contentSource(modelSource('assignment', [assignment.sessionId], sourceVersion(assignment), assignment)))
+      }
     }
     if(name==='mattpocock_worktree'){
       const value=object(data.value)
@@ -344,7 +441,7 @@ export function createModelTools(runtime: RuntimeFacade) {
         facts.source=creation.source;facts.appliedRevision=null;facts.appliedRevisionCoverage='source-does-not-report-original-commit';facts.replayed=null;facts.replayCoverage='source-does-not-report-replay'
         if(!isObservation){facts.acceptance=value.acceptance;facts.outcome=value.outcome}
         const body={...(isObservation?{observationId:data.observationId}:{bindingId:data.bindingId}),revision:data.revision,value:data.value,source:creation.source,author:creation.author,recordedAt:creation.recordedAt,...(isObservation?{provenance:{source:latest.source,author:latest.author,recordedAt:latest.recordedAt}}:{})}
-        facts.detail={tool:'mattpocock_record',action:'detail',locator:output.locator(binding(who),contentSource(modelSource(isObservation?'observation':'worktree-binding',[data.bindingId??data.observationId],String(data.revision),body)))}
+        facts.detail = bodyLink(who, name, contentSource(modelSource(isObservation ? 'observation' : 'worktree-binding', [data.bindingId ?? data.observationId], String(data.revision), body)))
       }
     }
     // Reject unexpected diagnostic shapes without serializing their arbitrary payload.
@@ -361,13 +458,15 @@ export function createModelTools(runtime: RuntimeFacade) {
   }
   const project=async(name:string,who:ModelIdentity,raw:Record<string,unknown>,result:unknown,signal:AbortSignal):Promise<unknown>=>{
     const data=object(result)
+    if (name === decisionTool && raw.action === 'apply') return decisionReceipt(who, raw, data)
     if(data.schemaVersion===2)return result
     if(name==='mattpocock_controls')return modelReceipt(identityFields(who),{action:'save',revision:data.revision,configurationRevision:data.revision,...mutationOutcome(result)})
     if(name==='mattpocock_history')return raw.action==='query'||raw.action==='detail'?history(who,raw,result,[],signal):receipt(name,who,raw,data)
     if(name==='mattpocock_resource'){
       const actual=object(data.actualCanRetire),facts=object(actual.facts)
       const durable=Object.fromEntries(Object.entries(data).filter(([key])=>key!=='actualCanRetire'))
-      return modelEnvelope('current',identityFields(who),{resourceId:data.resourceId,status:data.status,ledgerRevision:actual.ledgerRevision,checkedAt:actual.checkedAt,actualCanRetire:{allowed:actual.allowed,...previewFields({reasons:actual.reasons??[]},512),observation:{coverage:'live-current-only',read:{tool:'mattpocock_resource',request:{action:'read',resourceId:data.resourceId}}},facts:actual.facts===null?null:{identityVerified:facts.identityVerified,exists:facts.exists,headOid:facts.headOid,branchOid:facts.branchOid,digest:facts.digest,tracked:{total:list(facts.tracked).length,shown:0,coverage:'live-inspection-not-frozen'},untracked:{total:list(facts.untracked).length,shown:0,coverage:'live-inspection-not-frozen'},ignored:{total:list(facts.ignored).length,shown:0,coverage:'live-inspection-not-frozen'}}},detail:{tool:'mattpocock_record',action:'detail',locator:output.locator(binding(who),contentSource(modelSource('resource',[data.resourceId],String(actual.ledgerRevision),durable)))}})
+      return modelEnvelope('current',identityFields(who),{resourceId:data.resourceId,status:data.status,ledgerRevision:actual.ledgerRevision,checkedAt:actual.checkedAt,actualCanRetire:{allowed:actual.allowed,...previewFields({reasons:actual.reasons??[]},512),observation:{coverage:'live-current-only',read:{tool:'mattpocock_resource',request:{action:'read',resourceId:data.resourceId}}},facts:actual.facts===null?null:{identityVerified:facts.identityVerified,exists:facts.exists,headOid:facts.headOid,branchOid:facts.branchOid,digest:facts.digest,tracked:{total:list(facts.tracked).length,shown:0,coverage:'live-inspection-not-frozen'},untracked:{total:list(facts.untracked).length,shown:0,coverage:'live-inspection-not-frozen'},ignored:{total:list(facts.ignored).length,shown:0,coverage:'live-inspection-not-frozen'}}},
+        detail: bodyLink(who, name, contentSource(modelSource('resource', [data.resourceId], String(actual.ledgerRevision), durable))) })
     }
     return receipt(name,who,raw,data)
   }
@@ -387,7 +486,12 @@ export function createModelTools(runtime: RuntimeFacade) {
     return modelEnvelope('current',identityFields(who),{generatedAt:data.generatedAt,coverage,summary:{...previewFields(Object.fromEntries(Object.entries(summary).filter(([key])=>!['tickets','productFiles','supportFiles','recent'].includes(key)))),...Object.fromEntries(['productFiles','supportFiles'].map(key=>[key,{rows:list(summary[key]).slice(0,20).map(path=>previewFields({path},512)),shown:Math.min(list(summary[key]).length,20),total:list(summary[key]).length,more:list(summary[key]).length>20,coverage:'bounded current aggregate; not a frozen history'}]))},collections:{episode:{shown:0,total:episodeStatus==='current'?episodes.length:null,more:episodeStatus==='current'?episodes.length>0:null,coverage:episodeStatus,reason:episodeReason??null,source,query:episodeStatus==='current'?{tool:'mattpocock_audit',action:'read',query:{kind:'episode',limit:20}}:null},session:{shown:0,total:sessions.length,ownerSessions:summary.sessions,source:coverage.summary??{persistence:'memory-only',status:'current'},coverage:'recent-event subset only',more:sessions.length>0,query:{tool:'mattpocock_audit',action:'read',query:{kind:'session',limit:20}}}},...previewFields({note:data.note},512)})
   }
 
-  const isMutation=(name:string,raw:Record<string,unknown>)=>['mattpocock_window','mattpocock_assign','mattpocock_delegate'].includes(name)||name==='mattpocock_record'&&raw.action==='apply'||name==='mattpocock_controls'&&raw.action==='save'||name==='mattpocock_worktree'&&raw.action!=='read'||name==='mattpocock_history'&&!['query','detail'].includes(String(raw.action))
+  const isMutation = (name: string, raw: Record<string, unknown>) =>
+    ['mattpocock_window', 'mattpocock_assign', 'mattpocock_delegate'].includes(name)
+    || (name === recordTool || name === decisionTool) && raw.action === 'apply'
+    || name === 'mattpocock_controls' && raw.action === 'save'
+    || name === 'mattpocock_worktree' && !['read', 'content'].includes(String(raw.action))
+    || name === 'mattpocock_history' && !['query', 'detail', 'content'].includes(String(raw.action))
   const finish=(value:unknown,name:string,raw:Record<string,unknown>)=>{
     const dto=JSON.parse(JSON.stringify(value)) as Record<string,unknown>,maximum=isMutation(name,raw)?8192:65536
     if(dto.schemaVersion!==2||jsonBytes(dto)>maximum)throw new ModelOutputError('output-budget-exceeded','Projected model value exceeds its fixed envelope budget')
@@ -396,6 +500,7 @@ export function createModelTools(runtime: RuntimeFacade) {
   /** Action has already returned. This path never retries it or encodes another body. */
   const projectionFailure=(name:string,who:ModelIdentity,raw:Record<string,unknown>,result:unknown,error:unknown)=>{
     if(!isMutation(name,raw))throw error
+    if (name === decisionTool) return decisionReceipt(who, raw, object(result), modelDiagnosticCode(error, 'model-projection-unavailable'))
     const data=object(result),snapshot=object(data.snapshot),command=object(raw.command)
     const facts:Record<string,unknown>={action:raw.action??name.replace('mattpocock_',''),projection:'failed',effect:'action-returned',commit:data.accepted===null||data.phase==='partial'||data.sourceOutcome==='failed-or-uncertain'||data.persistence==='failed'?'unknown':data.appliedRevision!==undefined||data.revision!==undefined?'confirmed':'not-reported',diagnostic:modelDiagnosticCode(error,'model-projection-unavailable')}
     for(const key of ['appliedRevision','replayed','ignored','generation','revision','businessRevision','viewerRevision','phase','domain','derivedHistoryDeleted','derivedOutcome','derivedPurgedRows','acknowledgedSuppressionRows','sourceRecordsDeleted','sourceOutcome','sourceRemovedVersions','nativeConversationDeleted','checkpointAppliedRevision','receiptRecording','notificationRecording','recording','persistence','accepted','creation','binding','assignment','childId','messageId'])if(data[key]!==undefined)facts[key]=data[key]
@@ -408,5 +513,5 @@ export function createModelTools(runtime: RuntimeFacade) {
     if(name==='mattpocock_assign'){delete facts.revision;const target=list(data.assignments).map(object).find(row=>row.sessionId===raw.sessionId&&row.parentSessionId===who.sessionId&&row.instrumentInstanceId===who.instance.instrumentInstanceId);facts.sessionId=raw.sessionId;facts.assignment=target===undefined?'unknown':'granted';if(target)Object.assign(facts,{parentSessionId:target.parentSessionId,workflowId:target.workflowId,ticketCount:list(target.ticketIds).length})}
     return modelReceipt(identityFields(who),facts)
   }
-  return {identity,current,detail,worktrees,readPolicy,history,project,audit,finish,projectionFailure,setAuditReader(reader:typeof auditReader){auditReader=reader}}
+  return {withTools,content,identity,current,decisions,detail,worktrees,readPolicy,history,project,audit,finish,projectionFailure,setAuditReader(reader:typeof auditReader){auditReader=reader}}
 }

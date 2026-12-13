@@ -49,7 +49,7 @@ declare module '@deepseek-ai/dsh-llm' {
         };
     }
 }
-export declare function makeSnapshotMessage(text: string): UserMessage;
+export declare function makeSnapshotMessage(text: string, decisionOnly?: boolean): UserMessage;
 export declare function makeSupervisionNotice(episode: SupervisionEpisode): UserMessage;
 export declare const HOST_CAPABILITIES: {
     readonly nativeInitialChildCwd: "unsupported";
@@ -229,7 +229,7 @@ export interface RuntimeFacade {
     readInputProgress?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<InputProgress>;
     /** Operator-only audited owner read; callback must only read the audit source. */
     withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>;
-    applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>;
+    applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal, decisionTool?: boolean): Promise<unknown>;
     applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>;
     teamAction?(caller: HostCaller, request: TeamRequest, signal: AbortSignal): Promise<HostJson>;
     admitTeamMember?(caller: HostCaller, signal: AbortSignal): Promise<void>;
@@ -302,7 +302,7 @@ export interface HostPorts {
     /** @internal Open a needed automatic source before sampling its proof. No-op for an opened handle. */
     prepareConsumptionStorage?(source: ConsumptionStorage): Promise<unknown> | undefined;
     /** @internal Previously opened, synchronous source-health and row-identity proof. */
-    consumptionStorageProof?(instanceId: string, coordinator: boolean, workspaceId: string): readonly (number | null | undefined)[];
+    consumptionStorageProof?(instanceId: string, coordinator: boolean, workspaceId: string, decisionOnly?: boolean): readonly (number | null | undefined)[];
     readonly authority: ControlsAuthority;
     /** Resolve the trusted root policy without opening or creating an instrument instance. */
     readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>;
@@ -319,7 +319,7 @@ export interface HostPorts {
     /** Background startup notification retries await registration; factories must not await their flush. */
     readonly notificationObserverReady?: Promise<void>;
     gitRunnerForSession(sessionId: string, signal: AbortSignal): AuthorizedGitRunner;
-    makeSnapshotMessage(text: string): UserMessage;
+    makeSnapshotMessage(text: string, decisionOnly?: boolean): UserMessage;
     /** Program-only proof on the exact live model surface; preparation/log existence is not visibility. */
     snapshotVisible?(caller: HostCaller, actualAgent: Agent, message: UserMessage): boolean;
     /** Process-local mechanical measurements; no sessions, paths or payloads. */

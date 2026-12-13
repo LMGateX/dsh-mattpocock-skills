@@ -167,7 +167,9 @@ export interface SessionSummary {
     readonly sessionId: string;
     readonly caller: HostCaller;
     readonly instance: InstrumentInstance;
-    readonly policy: Pick<EffectivePolicy, 'configurationRevision' | 'controlWorkspaceId' | 'workspaceVerified' | 'extensionEnabled' | 'workspaceEnabled' | 'collaborationEnabled' | 'display'>;
+    readonly policy: Pick<EffectivePolicy, 'configurationRevision' | 'controlWorkspaceId' | 'workspaceVerified' | 'extensionEnabled' | 'workspaceEnabled' | 'collaborationEnabled' | 'display'> & {
+        readonly decisionOnly?: boolean;
+    };
     readonly records: null | {
         readonly businessRevision: number;
         readonly viewerRevision: number;

@@ -128,12 +128,35 @@ async function closeoutFixture(t, apply = async () => ok({}), configure = value 
   const calls = [], remote = { readSupervision: async () => ok(null), applyInstrument: async (sessionId, command) => { calls.push({ sessionId, command: copy(command) }); return apply(command) } }
   const observer = new client.SessionObserver(view.sessionId, async () => ok(copy(view)), 0); t.after(() => observer.dispose())
   const mounted = await mount(t, client.Details, { sessionId: view.sessionId, observer, remote, useTabInfo: () => ({ tab: { visible: true } }) })
-  await click(button(named(mounted.container, '待你裁决'), '阅读 / 编辑：需要保留原答复的旧事项'))
+  await click(button(named(mounted.container, '待你裁决'), view.policy.decisionOnly ? '答复此项' : '阅读 / 编辑：需要保留原答复的旧事项'))
   return { ...mounted, calls, get view() { return view }, refresh: async next => { view = next; await React.act(async () => observer.refresh()) } }
 }
 async function typeText(window, node, value) {
   await React.act(async () => { Object.getOwnPropertyDescriptor(node.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new window.Event('input', { bubbles: true })) })
 }
+
+test('decision-only sidebar limits the queue and reply, retaining recommendation controls and CAS', async t => {
+  const f = await closeoutFixture(t, undefined, view => {
+    view.policy.decisionOnly = true
+    view.records.decisions.push({ ...view.records.decisions[0], decisionId: 'hidden', value: { question: '非用户裁决', pending: true, addressee: { kind: 'agent' } } })
+    return view
+  })
+  named(f.container, '推荐支持预授权')
+  assert.doesNotMatch(f.container.textContent, /工作树|任务引用|旧票|待落实|核账|记录核对|其他裁决记录|交付监督|非用户裁决|双窗口|original-ticket/)
+  const editor = named(f.container, '裁决阅读与编辑')
+  assert.equal(f.window.document.activeElement === named(editor, '用户答复'), true)
+  await typeText(f.window, named(editor, '用户答复'), '采用甲')
+  await click(button(editor, '按明确选择记录裁决'))
+  assert.equal(f.calls.length, 1)
+  const { command } = f.calls[0]; assert.doesNotThrow(() => parseInstrumentCommand(command))
+  assert.equal(command.expectedRevision, 7); assert.equal(command.decisionId, 'legacy')
+  assert.deepEqual(command.value, { question: '需要保留原答复的旧事项', status: '任务原自定义状态', result: '采用甲', pending: false })
+  const resolved = copy(f.view); resolved.records.decisions[0].value.pending = false; await f.refresh(resolved)
+  assert.equal(button(editor, '按明确选择记录裁决').disabled, true)
+  const full = copy(f.view); delete full.policy.decisionOnly; await f.refresh(full)
+  named(f.container, '记录核对')
+  assert.equal(f.container.querySelector('[aria-label="用户答复"]'), null, 'no draft survives a mode change')
+})
 
 test('closeout can retain one necessary historical source from a lawful long reference inventory', async t => {
   const refs = Array.from({ length: 100 }, (_, index) => 'https://example.test/old-source-' + index + '/' + 'x'.repeat(1000))
@@ -485,6 +508,129 @@ test('supervision route supports unset, explicit main-route inheritance, and exp
   await select(route, '__unset__'); await click(button(container, '保存监督配置'))
   assert.deepEqual(f.calls.supervision.at(-1).intent.workspaceOverrides, {})
   assert.equal(f.calls.policy.length, 0)
+})
+
+const toolKeys = ['record', 'window', 'assign', 'delegate', 'worktree', 'resource', 'history', 'controls', 'audit', 'team']
+const allTools = value => Object.fromEntries(toolKeys.map(key => [key, value]))
+test('model tool overrides select record scope independently of display, features and workspace mode', async t => {
+  const policy = { revision: 42, extensionEnabled: true, defaults: { workspace: { enabled: true }, tools: { window: false } },
+    workspaceOverrides: { 'work-one': { tools: { audit: false }, pendingDecisions: { enabled: false }, display: { header: true } } } }
+  const f = fixture({ readPolicy: async () => ok(copy(policy)) })
+  const { container } = await mount(t, client.SettingsPage, f.props)
+  const panel = named(container, '模型工具'), summary = panel.querySelector('summary')
+  await click(summary); assert.equal(panel.open, true)
+  assert.match(summary.textContent, /已选 8 \/ 10 · 完整记录/)
+  assert.equal(panel.querySelectorAll('select').length, toolKeys.length)
+  assert.deepEqual([...panel.querySelectorAll('code')].map(row => row.textContent).sort(), toolKeys.map(key => 'mattpocock_' + key).sort())
+  assert.match(named(panel, '模型工具：团队协作').closest('label').textContent, /原生 Team.*角色权限/)
+  await select(named(panel, '模型工具：团队协作'), 'off')
+  assert.match(summary.textContent, /已选 7 \/ 10/)
+  await select(named(panel, '模型工具：团队协作'), 'inherit')
+  assert.equal(panel.querySelectorAll('option[value="decisions"]').length, 1)
+  const record = named(panel, '模型工具：协作记录'), window = named(panel, '模型工具：任务窗口')
+  assert.match(window.closest('label').textContent, /全局默认 · 禁用/)
+  await select(record, 'decisions'); await select(window, 'on')
+  assert.match(summary.textContent, /已选 9 \/ 10 · 裁决专用/)
+  assert.match(record.closest('label').textContent, /mattpocock_decision.*工作区覆盖 · 裁决专用/)
+  assert.match(panel.textContent, /不阻止其他工具读取关联数据/)
+  assert.match(panel.textContent, /新增裁决.*待裁决事项/)
+  assert.match(named(container, '保存前预览').textContent, /模型工具 · 协作记录：完整记录.*裁决专用/)
+  assert.equal(named(container, '协作管理模式').value, 'inherit')
+  assert.equal(named(container, '待裁决事项').value, 'off')
+  assert.equal(named(container, '会话标题栏').value, 'on')
+  assert.equal(f.calls.policy.length, 0)
+  await click(button(container, '保存并应用配置'))
+  assert.deepEqual(f.calls.policy[0], { revision: 42, intent: { extensionEnabled: true, defaults: policy.defaults, workspaceOverrides: {
+    'work-one': { ...policy.workspaceOverrides['work-one'], tools: { record: 'decisions', window: true, audit: false } } } } })
+  assert.equal(f.calls.refresh, 1); assert.deepEqual(f.calls.supervision, [])
+})
+
+test('bulk tool edits are scoped, preserve sparse inheritance and do not become a mode change', async t => {
+  const policy = { revision: 42, extensionEnabled: true, defaults: { workspace: { enabled: true }, tools: { record: 'decisions', resource: false } },
+    workspaceOverrides: { 'work-one': { windows: { ticketWindowSize: 3 } }, other: { tools: { assign: false } } } }
+  const f = fixture({ readPolicy: async () => ok(copy(policy)) })
+  const { container } = await mount(t, client.SettingsPage, f.props)
+  const panel = () => named(container, '模型工具'), summary = () => panel().querySelector('summary')
+  const bulk = label => click(button(panel(), label)), save = () => click(button(container, '保存并应用配置'))
+  await click(summary()); assert.match(summary().textContent, /已选 9 \/ 10 · 裁决专用/)
+  await bulk('全部清空'); assert.match(summary().textContent, /已选 0 \/ 10 · 无记录工具/)
+  assert([...panel().querySelectorAll('select')].every(row => row.value === 'off'))
+  await save(); assert.deepEqual(f.calls.policy[0].intent.workspaceOverrides['work-one'].tools, allTools(false))
+  await bulk('全部启用（含完整记录）'); assert.match(summary().textContent, /已选 10 \/ 10 · 完整记录/)
+  await save(); assert.deepEqual(f.calls.policy[1].intent.workspaceOverrides['work-one'].tools, allTools(true))
+  await bulk('恢复继承'); assert.match(summary().textContent, /已选 9 \/ 10 · 裁决专用/)
+  await save(); assert.deepEqual(f.calls.policy[2].intent.workspaceOverrides, policy.workspaceOverrides)
+  await select(named(container, '配置编辑范围'), '')
+  await bulk('恢复默认'); assert.match(summary().textContent, /已选 10 \/ 10 · 完整记录/)
+  await select(named(container, '配置编辑范围'), 'work-one')
+  assert.match(named(container, '保存前预览').textContent, /另有 1 个范围/)
+  await select(named(panel(), '模型工具：协作记录'), 'off')
+  await select(named(container, '协作管理模式'), 'on')
+  assert.equal(container.querySelector('[aria-label="模型工具"]'), null)
+  assert.match(named(container, '保存前预览').textContent, /隐藏的完整协作设置/)
+  await save()
+  assert.deepEqual(f.calls.policy[3], { revision: 45, intent: { extensionEnabled: true, defaults: { workspace: { enabled: true } },
+    workspaceOverrides: { ...policy.workspaceOverrides, 'work-one': { windows: { ticketWindowSize: 3 }, tools: { record: false }, workspace: { decisionOnly: true } } } } })
+  await select(named(container, '协作管理模式'), 'inherit')
+  assert.equal(named(panel(), '模型工具：协作记录').value, 'off')
+  assert.match(summary().textContent, /已选 9 \/ 10 · 无记录工具/)
+})
+
+test('workspace decision-only mode saves one inherited override and preserves full-mode choices', async t => {
+  const policy = { revision: 42, extensionEnabled: true, defaults: { workspace: { enabled: true }, pendingDecisions: { enabled: false } },
+    workspaceOverrides: { 'work-one': { binding: { enabled: true }, windows: { ticketWindowSize: 4 } } } }
+  const f = fixture({ readPolicy: async () => ok(copy(policy)) })
+  const { container } = await mount(t, client.SettingsPage, f.props)
+  const mode = () => named(container, '协作管理模式')
+  assert.equal(mode().value, 'inherit')
+  await select(named(container, '请求启用交付监督'), 'on')
+  await select(mode(), 'on')
+  assert.match(named(container, '生效状态').textContent, /启用 Skills 和待你裁决/)
+  assert.match(named(container, '裁决交互偏好').closest('label').textContent, /异步裁决优先.*已配置/)
+  assert.match(named(container, '输入区摘要').closest('label').textContent, /显示 · 安全初始值/)
+  assert.match(named(container, '保存前预览').textContent, /协作管理模式：完整协作.*仅待你裁决/)
+  assert.doesNotMatch(container.textContent, /工作树绑定|任务票进度|参考上限|子代理|交付监督/)
+  assert.doesNotMatch(container.textContent, /还有隐藏的完整协作设置/)
+  await select(mode(), 'off'); await select(named(container, '工作树绑定'), 'off'); await select(mode(), 'on')
+  assert.match(container.textContent, /还有隐藏的完整协作设置/)
+  await select(mode(), 'inherit'); await select(named(container, '工作树绑定'), 'on'); await select(mode(), 'on')
+  named(container, '会话推荐支持预授权'); named(container, '本浏览器提醒')
+  await click(button(container, '保存并应用配置'))
+  assert.deepEqual(f.calls.policy, [{ revision: 42, intent: { extensionEnabled: true, defaults: policy.defaults, workspaceOverrides: { 'work-one': { ...policy.workspaceOverrides['work-one'], workspace: { decisionOnly: true } } } } }])
+  assert.equal(f.calls.refresh, 1); assert.deepEqual(f.calls.supervision, [])
+  await select(mode(), 'inherit')
+  assert.equal(named(container, '工作树绑定').value, 'on')
+  assert.equal(named(container, '请求启用交付监督').value, 'on', 'independent unsaved supervision draft survives')
+  await click(button(container, '保存并应用配置'))
+  assert.deepEqual(f.calls.policy[1].intent.workspaceOverrides, policy.workspaceOverrides)
+})
+
+test('settings wait for a confirmed scope and never silently save global after a workspace list failure', async t => {
+  const first = Promise.withResolvers(); let reads = 0
+  const f = fixture({ listWorkspaces: async () => { if (++reads === 1) return first.promise; throw new Error('offline') } })
+  const { container } = await mount(t, client.SettingsPage, f.props)
+  assert.equal(container.querySelector('[aria-label="模型工具"]'), null)
+  assert.equal(container.querySelector('[aria-label="配置编辑范围"]'), null)
+  await React.act(async () => first.resolve(ok([{ id: 'work-one', title: '工作区', status: 'ok', sessionIds: [] }])))
+  assert.equal(named(container, '配置编辑范围').value, 'work-one')
+  await click(button(container, '重新读取协作配置（丢弃草稿）'))
+  assert.match(container.textContent, /无法读取工作区列表/)
+  assert.equal(container.querySelector('[aria-label="模型工具"]'), null)
+  await click(button(container, '只编辑全局默认'))
+  assert.equal(named(container, '配置编辑范围').value, '')
+  await click(button(container, '全部清空')); await click(button(container, '保存并应用配置'))
+  assert.deepEqual(f.calls.policy[0].intent, { extensionEnabled: false, defaults: { tools: allTools(false) }, workspaceOverrides: {} })
+})
+
+test('a delayed workspace list must not start supervision for a decision-only workspace', async t => {
+  const list = Promise.withResolvers(); let reads = 0
+  const f = fixture({ listWorkspaces: () => list.promise, readSupervisionConfig: async () => { reads++; return ok(null) },
+    readPolicy: async () => ok({ revision: 4, extensionEnabled: true, defaults: { workspace: { enabled: true } },
+      workspaceOverrides: { 'work-one': { workspace: { decisionOnly: true } } } }) })
+  const { container } = await mount(t, client.SettingsPage, f.props)
+  await React.act(async () => list.resolve(ok([{ id: 'work-one', title: '工作区', status: 'ok', sessionIds: [] }])))
+  assert.equal(named(container, '协作管理模式').value, 'on')
+  assert.equal(reads, 0)
 })
 
 test('decision interaction enum preserves sparse inheritance, scope drafts, sources, and original save revision', async t => {
@@ -997,7 +1143,7 @@ test('badge policy gate stays idle at the same committed revision and resumes on
   const visibility = new client.PolicyObserver(async () => ok({ revision, extensionEnabled: true, defaults: { workspace: { enabled: true }, display: { sessionList: true } }, workspaceOverrides: {} }))
   const scheduler = new client.SummaryScheduler(async request => { reads++; return ok({ rows: request.sessions.map(({ sessionId }) => ({ sessionId, status: 'current', version: 'b'.repeat(64),
     summary: { sessionId, caller: { kind: 'user', principalId: 'user:test', sessionId: null }, instance: { instrumentInstanceId: 'i', ownerSessionId: sessionId, controlWorkspaceId: 'W' },
-      policy: { configurationRevision: revision, controlWorkspaceId: 'W', workspaceVerified: true, extensionEnabled: true, workspaceEnabled: true, collaborationEnabled: true,
+      policy: { configurationRevision: revision, controlWorkspaceId: 'W', workspaceVerified: true, extensionEnabled: true, workspaceEnabled: true, collaborationEnabled: true, decisionOnly: true,
         display: { header: false, inputSummary: false, rightPanel: false, sessionList: enabled, timeline: false } },
       records: unknown ? null : { businessRevision: 1, viewerRevision: 0, summary: { countingScope: 'instance', pendingUserDecisionCount: 1 } },
       health: unknown ? [{ scope: 'records', status: 'unknown', reason: 'read failed' }] : [] } })) }) })
@@ -1012,6 +1158,7 @@ test('badge policy gate stays idle at the same committed revision and resumes on
   revision = 2; enabled = true
   await React.act(async () => visibility.refresh()); await flush()
   assert.equal(reads, 2); assert.equal(container.textContent, '1')
+  named(container, '待你裁决 1')
   unknown = true; scheduler.refresh(); await flush()
   assert.equal(container.textContent, '?', 'missing records are unknown, never a fabricated zero')
   assert.equal(fullReads, 0)
@@ -1023,7 +1170,15 @@ test('settings visual hierarchy distinguishes scope, draft, grouped controls and
   const scope = named(container, '范围与总闸')
   assert(scope.contains(named(container, '配置编辑范围')))
   assert(scope.contains(named(container, '协作管理总闸（全局）')))
-  assert.match(scope.textContent, /切换范围保留草稿，保存会提交全部策略更改/)
+  assert.match(normalText(container), /切换范围保留草稿，保存会提交全部策略更改/)
+  for (const label of ['模型工具', '功能与上限', '界面显示', '会话推荐支持预授权', '个人提醒', '进阶交付监督', '会话状态查看']) {
+    const panel = named(container, label)
+    assert.equal(panel.tagName, 'DETAILS'); assert.equal(panel.open, false)
+    assert.equal(panel.querySelector('summary').tabIndex, 0)
+  }
+  assert.doesNotMatch(normalText(container), /mattpocock_|工作树绑定|参考上限|本浏览器提醒|原始接口诊断/)
+  assert.match(normalText(container), /已选 10 \/ 10 · 完整记录 · 协作未生效/)
+  assert.equal(named(container, '保存前预览').closest('details'), null, 'primary save is reachable while panels are closed')
   for (const title of ['协作功能', '参考上限', '界面显示位置']) {
     const legend = [...container.querySelectorAll('legend')].find(node => node.textContent === title)
     assert(legend, title)
@@ -1033,7 +1188,7 @@ test('settings visual hierarchy distinguishes scope, draft, grouped controls and
   const preview = named(container, '保存前预览')
   assert.match(preview.textContent, /与已保存配置一致/)
   await click(named(container, '协作管理总闸（全局）'))
-  assert.match(preview.textContent, /待保存草稿/)
+  assert.match(preview.textContent, /有未保存更改/)
   const save = button(container, '保存并启用协作管理')
   assert.equal(save.dataset.nativeVariant, 'primary')
   assert.equal(button(preview, '放弃未保存更改').dataset.nativeVariant, 'ghost')

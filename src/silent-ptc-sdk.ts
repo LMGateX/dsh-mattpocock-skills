@@ -1,7 +1,7 @@
 // Historical DSH 0.2.3-alpha.2 `tools:sdk` projection only. The Host must
 // identify the structured section before calling this helper.
 const collaborationTools = new Set([
-  'mattpocock_assign', 'mattpocock_audit', 'mattpocock_controls', 'mattpocock_delegate',
+  'mattpocock_assign', 'mattpocock_audit', 'mattpocock_controls', 'mattpocock_decision', 'mattpocock_delegate',
   'mattpocock_history', 'mattpocock_record', 'mattpocock_resource', 'mattpocock_window', 'mattpocock_worktree',
   'mattpocock_team',
 ])
@@ -100,7 +100,7 @@ function keepMembers(body: string, members: Member[]): string {
   return kept.length ? kept.map(({ start, end }) => body.slice(start, end)).join('') + '\n' : ''
 }
 
-export type ReplayScope = 'silent' | 'direct' | 'former'
+export type ReplayScope = 'silent' | 'direct' | 'former' | { readonly names: readonly string[]; readonly prior: ReadonlySet<number> }
 
 function canonicalProjection(text: string, scope: ReplayScope): string | undefined {
   if (!text.startsWith(heading) || !text.endsWith(suffix)) return undefined
@@ -118,6 +118,7 @@ function canonicalProjection(text: string, scope: ReplayScope): string | undefin
   // A direct member retains its dedicated binding across unchanged steps.
   // Never partially shadow a mixed SDK: the no-op system replacement loses
   // section attribution, so a later withdrawal could not clean it again.
+  if (typeof scope === 'object' && owned.every(member => scope.names.includes(member.key))) return text
   const teamOnly = owned.length === 1 && owned[0]!.key === 'mattpocock_team'
   if (!owned.length || (scope === 'direct' && teamOnly) || (scope === 'former' && !teamOnly)) return text
   return text.slice(0, argsStart) + keepMembers(argsBody, args) + separator + keepMembers(outputBody, output) + suffix

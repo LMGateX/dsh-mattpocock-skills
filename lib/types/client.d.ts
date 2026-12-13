@@ -18,7 +18,7 @@ export declare const PACKAGE_NAME = "@lmgatex/dsh-mattpocock-skills";
 export declare const TAB_KIND = "mattpocock-collaboration";
 export declare const TAB_ID: string;
 export declare const ROW_KEY: string;
-export declare const OWN_TOOL_NAMES: readonly ["mattpocock_record", "mattpocock_window", "mattpocock_resource", "mattpocock_controls", "mattpocock_assign", "mattpocock_history", "mattpocock_worktree", "mattpocock_delegate", "mattpocock_audit"];
+export declare const OWN_TOOL_NAMES: readonly ["mattpocock_record", "mattpocock_window", "mattpocock_resource", "mattpocock_controls", "mattpocock_assign", "mattpocock_history", "mattpocock_worktree", "mattpocock_delegate", "mattpocock_audit", "mattpocock_decision", "mattpocock_team"];
 export declare const UNSUPPORTED_SEATS: readonly {
     key: string;
     reason: string;
@@ -201,7 +201,7 @@ export declare class SummaryScheduler {
     private publish;
     private run;
 }
-type PolicyLeafValue = boolean | number | EffectivePolicy['pendingDecisions']['interactionMode'] | undefined;
+type PolicyLeafValue = boolean | number | 'decisions' | EffectivePolicy['pendingDecisions']['interactionMode'] | undefined;
 /** Changes a draft only. undefined deletes a leaf and restores inheritance. */
 export declare function setPolicyLeaf(intent: PolicyIntent, workspaceId: string | null, field: PolicyField, value: PolicyLeafValue): PolicyIntent;
 export declare function savePolicyDraft(remote: Pick<ControlsRemote, 'savePolicy'>, draft: PolicyIntent, expectedRevision: number): Promise<PolicySnapshot>;
@@ -338,7 +338,7 @@ export declare function ObservedInputSummary(props: PropsRuntime<'conversation.i
     readonly readingControl?: InputReadingControl;
 }): ReactElement | null;
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
-export declare function decisionAnswerCommand(records: InstrumentSnapshot, decision: DecisionRecord, answer: string, status: string, pending: boolean, awaitingImplementation: boolean, operationId: string): InstrumentCommand;
+export declare function decisionAnswerCommand(records: InstrumentSnapshot, decision: DecisionRecord, answer: string, status: string, pending: boolean, awaitingImplementation: boolean | undefined, operationId: string): InstrumentCommand;
 type DetailsProps = PropsRuntime<'sidebar.right.pane.tab'> & SessionFace & {
     readonly remote: ControlsRemote;
 };
@@ -423,7 +423,8 @@ export declare function ObservedSettingsInspection(props: {
 export declare function SupervisionSettingsPanel(props: {
     readonly remote: ControlsRemote;
     readonly workspace: string | null;
-}): ReactElement;
+    readonly hidden?: boolean;
+}): ReactElement | null;
 export declare function SupervisionHistory(props: {
     readonly remote: ControlsRemote;
     readonly sessionId: string | null;

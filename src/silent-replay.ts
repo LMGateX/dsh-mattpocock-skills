@@ -5,7 +5,8 @@ import { isCollaborationToolName, stripSilentPtcSdk, type ReplayScope } from './
 
 export function hasCollaborationToolHistory(session: Session, scope: ReplayScope = 'silent'): boolean {
   const { tools, updates } = session.toolHistory()
-  const stale = ({ name }: { name: string }) => name === 'mattpocock_team' ? scope !== 'direct'
+  const stale = ({ name }: { name: string }) => typeof scope === 'object' ? isCollaborationToolName(name) && !scope.names.includes(name)
+    : name === 'mattpocock_team' ? scope !== 'direct'
     : scope !== 'former' && isCollaborationToolName(name)
   return tools.some(stale) || updates.some(update => update.additions.some(stale))
 }
@@ -127,6 +128,8 @@ export function stripOwnedCollaborationReplay(
   let systemHead = false
   const nodes = session.surface.nodes
   for (const seq of nodes) {
+    // Active mode changes only withdraw the previous surface, never the newly admitted step.
+    if (typeof scope === 'object' && !scope.prior.has(seq)) continue
     // Exact-version compatibility: Session has no non-deprecated synchronous
     // event reader for its own positional surface. Do not scan the raw log.
     const event = session.eventAt(seq)

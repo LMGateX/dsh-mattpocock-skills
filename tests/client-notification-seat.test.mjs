@@ -70,7 +70,7 @@ function put(view, id, patch = {}) {
   records.summary.pendingUserDecisionCount = records.decisions.filter(row => row.value.pending === true).length
   return next
 }
-test('notification opens persistent native-dock reading even with every display flag off, without replacing composer focus', async t => {
+for (const decisionOnly of [false, true]) test((decisionOnly ? 'decision-only ' : '') + 'notification opens persistent native-dock reading even with every display flag off, without replacing composer focus', async t => {
   const window = new Window({ url: 'http://localhost/' })
   const globals = { window, document: window.document, navigator: window.navigator, HTMLElement: window.HTMLElement, Node: window.Node, Event: window.Event, MouseEvent: window.MouseEvent, IS_REACT_ACT_ENVIRONMENT: true }
   const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
@@ -82,6 +82,7 @@ test('notification opens persistent native-dock reading even with every display 
   vm.runInThisContext('(function(window){' + built.code + '\n})')(window)
   const client = realRegistration.factory(name => { if (name === 'react') return React; if (name === PRIMITIVES_ID) return clientPrimitives(React); throw new Error(name) })
   let root, current = snapshot(), unavailable = false
+  if (decisionOnly) current.policy.decisionOnly = true
   t.after(async () => {
     try { if (root) await React.act(async () => root.unmount()); await window.happyDOM.close() } finally {
       console.error = originalError
@@ -94,7 +95,7 @@ test('notification opens persistent native-dock reading even with every display 
       const enabled = current.policy.collaborationEnabled
       return { sessionId, status: 'current', version: (enabled ? 'a' : 'b').repeat(64), summary: { sessionId, caller: current.caller, instance: current.instance,
         policy: { configurationRevision: enabled ? 1 : 2, controlWorkspaceId: current.instance.controlWorkspaceId, workspaceVerified: true,
-          extensionEnabled: true, workspaceEnabled: true, collaborationEnabled: enabled, display: current.policy.display },
+          extensionEnabled: true, workspaceEnabled: true, collaborationEnabled: enabled, ...(decisionOnly ? { decisionOnly } : {}), display: current.policy.display },
         records: enabled ? { businessRevision: 0, viewerRevision: 0, summary: { countingScope: 'instance', pendingUserDecisionCount: 0 } } : null, health: [] } }
     }) } }))
   const seat = entries.find(row => row.component === client.DecisionNotificationSeat), reader = entries.find(row => row.component === client.DecisionNotificationReader)
@@ -110,8 +111,10 @@ test('notification opens persistent native-dock reading even with every display 
   const click = async text => { const node = [...container.querySelectorAll('button')].find(row => row.textContent === text); assert.ok(node, 'missing button ' + text); await React.act(async () => node.click()) }
   const region = () => container.querySelector('[aria-label="通知裁决阅读"]')
   const composer = container.querySelector('textarea'); composer.focus(); composer.value = 'native answer draft'
-  await refresh(put(current, 'A')); await click('打开裁决详情')
+  await refresh(put(current, 'A', { ticketIds: ['legacy'], awaitingImplementation: true })); await click('打开裁决详情')
   assert.ok(region()); assert.match(region().textContent, /Question A/)
+  if (decisionOnly) assert.doesNotMatch(region().textContent, /待落实|关联任务|记录核对|旧票/)
+  else assert.match(region().textContent, /关联任务/)
   assert.equal(window.document.activeElement, composer); assert.equal(composer.value, 'native answer draft')
   await click('关闭提醒'); assert.ok(region(), 'transient dismissal never closes deliberate reading')
   await refresh(put(current, 'B')); assert.match(region().textContent, /Question A/); assert(!region().textContent.includes('Question B'))

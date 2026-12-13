@@ -4,6 +4,10 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+## alpha.20：工作区协作工具选择
+
+验证配置继承、裁决专用与完整工具组合、紧凑及展开摘要、旧调用撤权、原生 Team 和 Native/PTC 切换后的冷续接。沿用 alpha.19 的精确宿主、原件与下载归档、双渠道隔离及本机安装核验门禁。
+
 ## alpha.19：原生冷续接与 Team 报告
 
 按[修复边界](<DESIGN.md#team-cold-replay>)复核静默重放、成员离队和模式切换。以真实循环产出的 V4 日志冷读和模型请求双重验证，覆盖无步骤、直属工具保留、过期报告拒绝和新报告成功；沿用下述预发布和本机回验门禁，不操作生产会话。

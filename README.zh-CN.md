@@ -1,5 +1,11 @@
 # DSH Matt Pocock Skills
 
+**0.24.0-alpha.20 · 仅适用于 DSH 0.3.0-alpha.1**
+
+**自选协作工具：** 在「完整协作」下展开「模型工具」，可按工作区选择十项工具。协作记录支持完整记录、裁决专用或禁用；业务功能和界面显示分别配置。
+
+**只需要待你裁决？** 在插件设置中启用本工作区协作管理，选择「协作管理模式 → 仅待你裁决」。保留 Skills、输入区裁决摘要和答复，不注入其他协作工具。参见[使用说明](<CONTROLS.md>)。
+
 **0.24.0-alpha.19 — Team v2，仅适用于 DSH 0.3.0-alpha.1。** 修复[冷续接时暴露的历史乱序](<docs/TEAM_COLD_REPLAY.md>)，不修写入过异常事件的旧日志。升级后先重新读取 `status` 再提交报告。 共享任务和首条委派都派整票。Lead 单列助手预算，负责人自行下派、整合、修复和复验，再把整票候选交回 Lead 集成。见[可复制的项目规则](<CONTROLS.md#team-project-rules>)与[派单复盘](<docs/TEAM_MODE_V2_PLAN.md#team-v2-dispatch-review>)。仍在使用 DSH 0.2.3-alpha.4 的用户请保留 [alpha.14 插件](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.14)。
 
 这是一个源码公开、可复现的 DeepSeek Harness Profile Bundle，用于加载 [LMGateX/mattpocock-skills-distribution](https://github.com/LMGateX/mattpocock-skills-distribution) 中定义的 Skills Channel。

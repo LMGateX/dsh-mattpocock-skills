@@ -154,7 +154,7 @@ export interface SessionSummary {
   readonly sessionId: string
   readonly caller: HostCaller
   readonly instance: InstrumentInstance
-  readonly policy: Pick<EffectivePolicy, 'configurationRevision' | 'controlWorkspaceId' | 'workspaceVerified' | 'extensionEnabled' | 'workspaceEnabled' | 'collaborationEnabled' | 'display'>
+  readonly policy: Pick<EffectivePolicy, 'configurationRevision' | 'controlWorkspaceId' | 'workspaceVerified' | 'extensionEnabled' | 'workspaceEnabled' | 'collaborationEnabled' | 'display'> & { readonly decisionOnly?: boolean }
   readonly records: null | {
     readonly businessRevision: number
     readonly viewerRevision: number
@@ -191,12 +191,13 @@ function parseSummaryIdentity(raw: Record<string, unknown>): Pick<SessionSummary
   const caller: HostCaller = { kind: c.kind, principalId: id(c.principalId, 'summary principal'), sessionId: c.kind === 'user' ? null : sessionId }
   const i = record(raw.instance, 'summary instance', ['instrumentInstanceId', 'ownerSessionId', 'controlWorkspaceId'])
   const instance = { instrumentInstanceId: id(i.instrumentInstanceId, 'summary instanceId'), ownerSessionId: id(i.ownerSessionId, 'summary owner'), controlWorkspaceId: id(i.controlWorkspaceId, 'summary workspace') }
-  const p = record(raw.policy, 'summary policy', ['configurationRevision', 'controlWorkspaceId', 'workspaceVerified', 'extensionEnabled', 'workspaceEnabled', 'collaborationEnabled', 'display'])
+  const p = record(raw.policy, 'summary policy', ['configurationRevision', 'controlWorkspaceId', 'workspaceVerified', 'extensionEnabled', 'workspaceEnabled', 'collaborationEnabled', 'decisionOnly', 'display'])
   if (p.controlWorkspaceId !== instance.controlWorkspaceId) invalid('summary policy and instance workspace disagree')
   const d = record(p.display, 'summary display', DISPLAY_NAMES)
   const display = Object.fromEntries(DISPLAY_NAMES.map(key => [key, boolean(d[key], 'summary display ' + key)])) as unknown as EffectivePolicy['display']
   const policy = { configurationRevision: revision(p.configurationRevision, 'summary policy revision'), controlWorkspaceId: instance.controlWorkspaceId,
-    workspaceVerified: boolean(p.workspaceVerified, 'summary workspace verified'), extensionEnabled: boolean(p.extensionEnabled, 'summary extension enabled'), workspaceEnabled: boolean(p.workspaceEnabled, 'summary workspace enabled'), collaborationEnabled: boolean(p.collaborationEnabled, 'summary collaboration enabled'), display }
+    workspaceVerified: boolean(p.workspaceVerified, 'summary workspace verified'), extensionEnabled: boolean(p.extensionEnabled, 'summary extension enabled'), workspaceEnabled: boolean(p.workspaceEnabled, 'summary workspace enabled'), collaborationEnabled: boolean(p.collaborationEnabled, 'summary collaboration enabled'),
+    ...(p.decisionOnly === undefined ? {} : { decisionOnly: boolean(p.decisionOnly, 'summary decision-only mode') }), display }
   if (policy.collaborationEnabled && (!policy.workspaceVerified || !policy.extensionEnabled || !policy.workspaceEnabled)) invalid('summary collaboration and workspace policy disagree')
   return { sessionId, caller, instance, policy }
 }
@@ -353,8 +354,10 @@ export function parseInputProgress(value: unknown): InputProgress {
     if ((h.scope !== 'records' && h.scope !== 'windows') || h.status !== 'unknown') invalid('invalid progress coverage')
     return { scope: h.scope, status: h.status, reason: id(h.reason, 'progress unknown reason') } as const
   })
+  const decisions = identity.policy.decisionOnly === true
+  if (decisions && (windows !== null || team !== undefined || identity.sessionId !== identity.instance.ownerSessionId || records?.workflows.length)) invalid('unexpected decision-only progress data')
   if ((records === null ? 1 : 0) !== health.filter(h => h.scope === 'records').length
-    || (windows === null ? 1 : 0) !== health.filter(h => h.scope === 'windows').length) invalid('inconsistent progress coverage')
+    || (!decisions && windows === null ? 1 : 0) !== health.filter(h => h.scope === 'windows').length) invalid('inconsistent progress coverage')
   if ((team?.role === 'member' || team?.role === 'unknown') && (records !== null || windows !== null || ownerDecisionPolicy !== undefined)) invalid('unexpected team instrument data')
   const result: InputProgress = { ...identity, policyGrants, scope, records, windows, ...(ownerDecisionPolicy === undefined ? {} : { ownerDecisionPolicy }), health, ...(team === undefined ? {} : { team }) }
   // Exact JSON payload bytes, not a cap on transport framing or cold storage validation.

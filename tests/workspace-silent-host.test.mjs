@@ -382,6 +382,51 @@ for (const { executor, held } of requestProbes) test(
   await runtime.savePolicy(operator, enabled, 2, signal())
   await follow('ordinary re-enabled input')
   assertEnabled(requests.at(-1))
+  if (!held) {
+    await runtime.savePolicy(operator, { ...enabled, workspaceOverrides: { W: { workspace: { decisionOnly: true } } } }, 3, signal())
+    for (const text of ['decision-only', 'decision-only again']) {
+      await follow(text)
+      const current = requests.at(-1)
+      assertUnrelated(current, text)
+      const { nativeTools, historyTools, snapshot } = ownedContent(current)
+      assert.equal(snapshot, true)
+      assert.deepEqual(nativeTools, executor === 'native' ? ['mattpocock_decision'] : [])
+      assert.ok(historyTools.every(name => name === 'mattpocock_decision'))
+      const messages = JSON.stringify(current.messages)
+      assert.doesNotMatch(messages, /mattpocock_(?!decision)|collaboration-instrument/)
+      if (executor === 'ptc') assert.match(messages, /mattpocock_decision:/)
+    }
+    await runtime.savePolicy(operator, enabled, 4, signal())
+    await follow('back to full')
+    assertEnabled(requests.at(-1))
+    assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /mattpocock_decision/)
+    const off = { record: false, controls: false, history: false, worktree: false, resource: false, assign: false, window: false, delegate: false, audit: false, team: false }
+    let revision = 5
+    for (const [selection, names, quick = false] of [
+      [{ record: true, history: true }, ['history', 'record']],
+      [{ record: true }, ['record']],
+      [{ record: 'decisions', worktree: true }, ['decision', 'worktree']],
+      [{}, ['decision'], true],
+      [{ worktree: true }, ['worktree']],
+      [{}, []],
+    ]) {
+      const text = 'custom tools ' + revision
+      const patch = quick ? { workspace: { decisionOnly: true } } : { tools: { ...off, ...selection } }
+      await runtime.savePolicy(operator, { ...enabled, workspaceOverrides: { W: patch } }, revision++, signal())
+      await follow(text)
+      const current = requests.at(-1)
+      assertUnrelated(current, text)
+      const expected = names.map(name => 'mattpocock_' + name)
+      const { nativeTools, historyTools, snapshot } = ownedContent(current)
+      const bindings = current.messages.filter(m => m.role === 'system').flatMap(m => [...JSON.stringify(m.content).matchAll(/(mattpocock_[a-z]+):/g)].map(match => match[1]))
+      assert.deepEqual(executor === 'native' ? nativeTools : [...new Set(bindings)].sort(), expected, text)
+      assert.ok(historyTools.every(name => expected.includes(name)), text)
+      assert.equal(snapshot, quick || !!selection.record, text)
+      const prompts = current.messages.filter(m => m.role === 'user').map(m => JSON.stringify(m.content)).join(' ')
+      for (const ref of prompts.matchAll(/mattpocock_[a-z]+/g)) assert.ok(expected.includes(ref[0]), text + ': stale guidance ' + ref[0])
+    }
+    assert.deepEqual(prompts(await coldReplay(agent.session)), prompts(requests.at(-1).messages), 'custom tool transitions remain cold-readable')
+  }
   if (held) {
     // Also cross the earlier boundary: the root and system prompt have already
     // captured the ON declarations, while native agent/pre-step has not begun.

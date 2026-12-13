@@ -12,7 +12,8 @@ export function teamDeliveryText(team: Extract<TeamSummary, { role: 'lead' }>): 
   return delivery === undefined ? teamMemberCountText(team) : '整票负责人 ' + (delivery.owners ?? '未知')
     + ' · 待核 ' + (delivery.review ?? '未知') + ' · 等待 ' + (delivery.waiting ?? '未知') + ' · 待集成 ' + (delivery.candidates ?? '未知')
 }
-export function teamInputHint(team: TeamSummary | undefined): string | null {
+export function teamInputHint(team: TeamSummary | undefined, decisionOnly = false): string | null {
+  if (decisionOnly && (team?.role === 'member' || team?.role === 'unknown')) return '当前会话无法查看裁决。'
   if (team?.role === 'member') return '团队成员：请使用原生共享任务和消息，票窗口与裁决在主会话处理。'
   return team?.role === 'unknown' ? '团队角色未知；不显示旧窗口或裁决。' : null
 }
@@ -99,8 +100,9 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
     h('p', { role: 'status' }, props.status.state === 'loading' ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'),
     props.status.state === 'unavailable' ? h('button', { type: 'button', 'aria-label': '查看完整协作摘要', style: props.buttonStyle, onClick: props.showFull }, '查看完整协作摘要') : null))
   const { value } = props.status
-  const hint = teamInputHint(value.team)
+  const hint = teamInputHint(value.team, value.policy.decisionOnly)
   if (hint !== null) return section(h('p', { role: 'status' }, hint))
+  const decisionOnly = value.policy.decisionOnly === true
   const data = value.records, summary = data?.summary, windows = value.windows
   const count = (n: number | undefined): string => n === undefined ? '未知' : String(n)
   const pick = (choice: InputProgressChoice, text: string, label = props.labels[choice].entrance): ReactElement =>
@@ -123,17 +125,17 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
   const policy = value.ownerDecisionPolicy, pending = summary?.pendingUserDecisionCount
   return section(h('div', { style: { width: '100%' } },
     h('div', { 'aria-label': '常驻协作提醒' },
-      summary === undefined ? h('p', { role: 'status' }, '任务引用与旧票报告未知') :
+      decisionOnly ? null : summary === undefined ? h('p', { role: 'status' }, '任务引用与旧票报告未知') :
         h('span', null, '任务引用 ' + summary.totalTaskReferences + ' · 旧票 ' + summary.totalTickets + '（业务报告） · ' + (summary.countingScope === 'assignment' ? '当前分配范围统计' : '当前实例统计')),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
         pending === 0 ? pick('pending', '裁决设置', '裁决设置') : pick('pending', '待你裁决 ' + count(pending)),
-        windowEntry('T'), value.team?.role === 'lead' ? pick('M', teamDeliveryText(value.team)) : windowEntry('S'),
+        decisionOnly ? null : windowEntry('T'), decisionOnly ? null : value.team?.role === 'lead' ? pick('M', teamDeliveryText(value.team)) : windowEntry('S'),
         policy?.status === 'active' ? h('span', { 'data-recommendation-policy': 'active',
           title: '推荐支持预授权已启用' + (policy.expiresAt === null ? ' · 持续生效' : ''),
           'aria-label': '推荐支持预授权已启用' + (policy.expiresAt === null ? '（持续生效）' : ''),
           style: { color: 'var(--dsw-alias-state-success-primary)' } }, '推荐支持 启用') : null,
-        pending === 0 && data?.needsRecordCheck ? pick('awaiting', '记录核对', '直接查看记录核对') : null)),
-    h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%' } },
+        !decisionOnly && pending === 0 && data?.needsRecordCheck ? pick('awaiting', '记录核对', '直接查看记录核对') : null)),
+    decisionOnly ? null : h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%' } },
       ...visible.flatMap(row => {
         const lines = row.axes.map(axis => {
           const counts = axis.statuses.filter(item => item.count !== 0).map(item => item.label + ' ' + item.count)

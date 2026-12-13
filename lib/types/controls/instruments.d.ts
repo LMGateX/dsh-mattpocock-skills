@@ -129,6 +129,7 @@ export type InstrumentModelCurrent = InstrumentCurrentCut & ({
     readonly taskReferences: InstrumentCurrentSnapshot['taskReferences'];
 } | {
     readonly selection: 'decision';
+    readonly capabilities: InstrumentSnapshot['capabilities'];
     readonly decisions: InstrumentCurrentSnapshot['decisions'];
 } | {
     readonly selection: 'status-count';
@@ -182,14 +183,14 @@ export declare class SessionInstruments {
     private currentCut;
     /** @internal Same authenticated, current source cut as readCurrent; projects only the selected collection. */
     readModelCurrent(principal: string, sessionId: string, selection: InstrumentModelCurrentSelection, signal?: AbortSignal): Promise<InstrumentModelCurrent>;
-    readCurrent(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentCurrentSnapshot>;
+    readCurrent(principal: string, sessionId: string, signal?: AbortSignal, decisionsOnly?: boolean): Promise<InstrumentCurrentSnapshot>;
     readSummary(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentSummary>;
     /** @internal Projection of one freshly authorized read cut. The Runtime owns both
      * authorization barriers; this source method has no Remote or model tool entry point. */
     readSummaryAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal?: AbortSignal): Promise<InstrumentSummary>;
     /** @internal Fresh authorized cut supplied and revalidated by the UI Runtime read.
      * Do not build registration proofs, decision views, policy support, or retained row histories. */
-    readInputProgressAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal: AbortSignal): Promise<InputProgressRecords>;
+    readInputProgressAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal: AbortSignal, decisionOnly?: boolean): Promise<InputProgressRecords>;
     apply(principal: string, sessionId: string, input: InstrumentCommand, signal?: AbortSignal, commit?: (write: () => Promise<boolean>) => Promise<boolean>): Promise<InstrumentApplyResult>;
     compact(principal: string, sessionId: string, input: InstrumentCompactInput, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<InstrumentCleanupResult>;
     purgeHistory(principal: string, sessionId: string, input: InstrumentPurgeHistoryInput, signal?: AbortSignal, progress?: CleanupWriteProgress): Promise<InstrumentCleanupResult>;

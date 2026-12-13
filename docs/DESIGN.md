@@ -1,5 +1,9 @@
 # DSH Matt Pocock Skills — Accepted Design
 
+## 0.24.0-alpha.20：工作区协作工具选择（2026-12-13）
+
+在 alpha.19 的 Team v2 和原生 V4 冷续接修复上增加「仅待你裁决」和完整协作的十项工具选择，遵循[工作区策略契约](<WORKSPACE_SILENT_MODE.md>)。保留 Skills 分发、已有功能和数据、原生 Team 角色限制及逐票语义。撤下历史提示仍只能在真实步骤开始后执行。用户授权通过完整验证后非强制推送、GitHub 预发布，并用回验过的同一归档更新本机 Web Profile；不启用工作区协作、不迁移数据、不重启服务、不发布 npm。
+
 > 公开资料边界：带日期的原始研究、工具/测试日志和本机快照仅在本地保留，不随公开仓库分发，也不充当可公开复核的原始证明。当前状态及历史证据范围见 [公开验证说明](<VERIFICATION.md>)。SDK 包相对路径仅定位当时核验的安装产物，不保留本机路径或旧行号。
 
 - **Status:** Accepted; core adapter and historical Phase 4 verified; historical Phase 5 remains failed. The owner now authorizes the 0.4.2 push, GitHub Release and local plugin installation after release gates; npm publication, automatic feature enablement and interruption of the current service are not included.

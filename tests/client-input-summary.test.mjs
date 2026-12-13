@@ -134,6 +134,32 @@ function decision(id, value = {}, workflowId = 'decision-flow') {
   return { decisionId: id, workflowId, revision: 3, creator: author, view: { read: false, hidden: false }, history: [{ revision: 3, recordedAt: 1234, author, references: ['evidence-ref'], value }],
     value: { question: '事项-' + id, status: '任务自定状态', ...value } }
 }
+test('decision-only dock replaces full disclosures, hides legacy queues and preserves closing focus', async t => {
+  const view = snapshot(); view.records.summary.pendingUserDecisionCount = 1
+  view.records.decisions = [decision('user', { pending: true, addressee: { kind: 'user' }, ticketIds: ['old-ticket'], awaitingImplementation: true }),
+    decision('legacy', { awaitingImplementation: true }), decision('agent', { pending: true, addressee: { kind: 'agent' } })]
+  const f = await mount(t, view)
+  await click(entry(f.container, 'S')); region(f.container, 'S')
+  view.policy.decisionOnly = true; await f.refresh(view)
+  const noManagement = () => {
+    assert.equal(f.container.querySelector('[aria-label="协作详情导航"], [aria-label="工作流进度"]'), null)
+    assert.doesNotMatch(f.container.textContent, /任务引用|旧票|关联任务|old-ticket|待落实|记录核对|事项-legacy|事项-agent|T 2|S 70/)
+  }
+  noManagement(); assert.equal(f.container.querySelector('[role="region"]').hidden, true)
+  const trigger = entry(f.container, 'pending'); await click(trigger)
+  assert.match(region(f.container, 'pending').textContent, /事项-user/)
+  named(f.container, '推荐支持预授权'); noManagement()
+  assert.match(f.container.textContent, /在右栏查看并答复/)
+  trigger.focus(); view.records.summary.pendingUserDecisionCount = 0; view.records.decisions[0].value.pending = false
+  await f.refresh(view); noManagement()
+  assert.doesNotMatch(f.container.textContent, /在右栏查看并答复/)
+  assert.equal(f.window.document.activeElement === named(f.container, '裁决设置'), true)
+  const close = named(f.container, '关闭详情'); close.focus(); await click(close)
+  assert.equal(f.window.document.activeElement === named(f.container, '裁决设置'), true)
+  delete view.policy.decisionOnly; await f.refresh(view)
+  entry(f.container, 'T'); entry(f.container, 'S'); named(f.container, '直接查看记录核对')
+})
+
 test('decision raw technical history is materialized only on explicit disclosure and stays lossless', async t => {
   const view = snapshot(), row = decision('technical', { pending: true, addressee: { kind: 'user' } })
   row.history[0].references = ['long-history-source-marker']

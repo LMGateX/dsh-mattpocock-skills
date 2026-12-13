@@ -28,6 +28,8 @@ export declare function parseTeamRequest(value: unknown): TeamRequest;
 export declare const RECORD_QUERY_KINDS: readonly ["workflow", "ticket", "task-reference", "decision", "status-count", "window-ticket", "window-execution", "worktree-binding", "worktree-observation", "resource", "native-execution", "pending-release", "native-stop", "capability", "health"];
 export type RecordQueryKind = (typeof RECORD_QUERY_KINDS)[number];
 declare const recordInputDiagnostics: {
+    readonly 'decision-query': "request.query accepts only kind (omit or use decision), workflowId, recordId, target, limit and cursor; omit query to list decisions.";
+    readonly 'decision-target': "request.query.target must contain only workflowId and decisionId.";
     readonly 'query-shape': "request.query must be an object with kind and optional workflowId, recordId, target, limit and cursor. Omit query entirely to read the overview.";
     readonly 'query-kind': string;
     readonly workflowId: "request.query.workflowId must be a string.";
@@ -56,8 +58,10 @@ interface RecordPageQuery {
 }
 /** Shapes and compatibility defaults only; callers must still authorize every actual read. */
 export declare function parseRecordReadQuery(value: unknown): RecordPageQuery | undefined;
+export declare function parseDecisionReadQuery(value: unknown): RecordPageQuery;
 export declare const recordToolParameters: ParameterSchemaSpec;
+export declare const decisionToolParameters: ParameterSchemaSpec;
 /** Only static, recognized action and field names can enter model diagnostics. */
-export declare function recordCommandShape(command: unknown): string;
+export declare function recordCommandShape(command: unknown, decisionOnly?: boolean): string;
 export declare function modelToolDescription(name: string, purpose: string): string;
 export {};

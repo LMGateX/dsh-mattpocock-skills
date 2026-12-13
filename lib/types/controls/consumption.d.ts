@@ -21,6 +21,8 @@ export interface ConsumptionIdentity {
     readonly scopeFingerprint?: string;
     /** Source revision/effective expiry bucket; never a permission credential. */
     readonly sourceToken?: string;
+    /** Host-verified presentation mode, also available when the snapshot read fails. */
+    readonly decisionOnly?: boolean;
 }
 export interface ConsumptionSnapshot {
     readonly team?: import('./remote-contract.js').TeamSummary;
@@ -129,7 +131,7 @@ export interface ConsumptionOptions {
     readonly bindProgram?: (program: ConsumptionProgramPort) => void;
 }
 export interface ConsumptionResult {
-    /** null means unchanged successful facts; diagnostics are always explicit text. */
+    /** null means unchanged facts or no eligible recipient. */
     readonly text: string | null;
     /** Program-only equality for recipient actions, never an authorization or delivery receipt. */
     readonly actionKey?: string;

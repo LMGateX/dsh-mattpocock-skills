@@ -30,6 +30,8 @@ export type RecordQueryKind = (typeof RECORD_QUERY_KINDS)[number]
 
 const queryKindRepair = 'request.query.kind must be one of: ' + RECORD_QUERY_KINDS.join(', ') + '. Omit query in {request:{action:"read"}} for the overview and its windows summary; use window-ticket or window-execution for detail rows. policy.detail is a response field, not a query kind: use its returned locator in {request:{action:"detail",locator}}.'
 const recordInputDiagnostics = {
+  'decision-query': 'request.query accepts only kind (omit or use decision), workflowId, recordId, target, limit and cursor; omit query to list decisions.',
+  'decision-target': 'request.query.target must contain only workflowId and decisionId.',
   'query-shape': 'request.query must be an object with kind and optional workflowId, recordId, target, limit and cursor. Omit query entirely to read the overview.',
   'query-kind': queryKindRepair,
   workflowId: 'request.query.workflowId must be a string.',
@@ -70,11 +72,19 @@ interface RecordPageQuery {
 
 /** Shapes and compatibility defaults only; callers must still authorize every actual read. */
 export function parseRecordReadQuery(value: unknown): RecordPageQuery | undefined {
-  if (value === undefined) return undefined
+  return value === undefined ? undefined : parsePageQuery(value, false)
+}
+
+export function parseDecisionReadQuery(value: unknown): RecordPageQuery {
+  return parsePageQuery(value === undefined ? {} : value, true)
+}
+
+function parsePageQuery(value: unknown, decisionOnly: boolean): RecordPageQuery {
   let q: Record<string, unknown>
   try { q = record(value, 'record query', ['kind', ...queryStringFields, 'limit', 'target']) }
-  catch (error) { if (error instanceof ControlsError) throw new RecordRequestError('query-shape'); throw error }
-  const kind = q.kind
+  catch (error) { if (error instanceof ControlsError) throw new RecordRequestError(decisionOnly ? 'decision-query' : 'query-shape'); throw error }
+  const kind = decisionOnly && q.kind === undefined ? 'decision' : q.kind
+  if (decisionOnly && kind !== 'decision') throw new RecordRequestError('decision-query')
   if (!isRecordQueryKind(kind)) throw new RecordRequestError('query-kind')
   const limit = q.limit ?? 20
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RecordRequestError('limit')
@@ -91,7 +101,7 @@ export function parseRecordReadQuery(value: unknown): RecordPageQuery | undefine
     if (local === undefined) throw new RecordRequestError('target-kind')
     let target: Record<string, unknown>
     try { target = record(q.target, 'record query target', ['workflowId', ...(local === null ? [] : [local])]) }
-    catch (error) { if (error instanceof ControlsError) throw new RecordRequestError('target-shape'); throw error }
+    catch (error) { if (error instanceof ControlsError) throw new RecordRequestError(decisionOnly ? 'decision-target' : 'target-shape'); throw error }
     const targetText = (key: 'workflowId' | NonNullable<typeof local>) => {
       const input = target[key]
       if (typeof input !== 'string' || !input || input.includes('\0')) throw new RecordRequestError(`target-${key}`)
@@ -133,6 +143,15 @@ const workflowAxis = closed({
   axisKey: required(text), label: required(text), counting: required(enumeration(['exclusive', 'overlapping'])), statuses: required(listOf(workflowStatus)),
 })
 const progressBlocker = closed({ reason: required(text), owner: required(text), resumeWhen: required(text) })
+const decisionValueSchema = (full: boolean) => closed({
+  question: required(text), status: required(text), pending: bool,
+  ...(full ? { awaitingImplementation: bool, ticketIds: listOf(text) } : {}),
+  context: textOrNull, options: listOf(closed({ key: required(text), label: required(text) })),
+  recommendation: { ...textOrNull, description: 'Even without preauthorization, if you recommend exactly one real option, set its exact options.key (e.g. "B"), not the label or prose. Use unique keys that do not match another option’s label. Put the reason in context or impact. On create, omit if there is no single recommended option; on update, omit to preserve or use null to clear. This is not adoption or authorization.' },
+  impact: textOrNull,
+  addressee: closed({ kind: required(enumeration(['user', 'agent', 'unspecified'])), principalId: textOrNull, label: textOrNull }),
+  result: choice(text, decisionResult, nil),
+})
 
 // All branches are disjoint by their required action. The DSL cannot constrain
 // arbitrary axis-name map entries; the instrument parser still checks their values.
@@ -147,14 +166,7 @@ const recordCommandValues = {
     title: required(text), statuses: required({ type: 'object', additionalProperties: true, description: 'Map of axis keys to arrays of status keys.' }),
     externalRef: textOrNull, summary: textOrNull, disposition: textOrNull, suspicionMode: enumeration(['auto', 'off']),
   }),
-  'put-decision': closed({
-    question: required(text), status: required(text), pending: bool, awaitingImplementation: bool, ticketIds: listOf(text),
-    context: textOrNull, options: listOf(closed({ key: required(text), label: required(text) })),
-    recommendation: { ...textOrNull, description: 'Even without preauthorization, if you recommend exactly one real option, set its exact options.key (e.g. "B"), not the label or prose. Use unique keys that do not match another option’s label. Put the reason in context or impact. On create, omit if there is no single recommended option; on update, omit to preserve or use null to clear. This is not adoption or authorization.' },
-    impact: textOrNull,
-    addressee: closed({ kind: required(enumeration(['user', 'agent', 'unspecified'])), principalId: textOrNull, label: textOrNull }),
-    result: choice(text, decisionResult, nil),
-  }),
+  'put-decision': decisionValueSchema(true),
   'set-decision-view': closed({ read: required(bool), hidden: required(bool) }),
   'adopt-decision-recommendation': closed({ optionKey: required(text), decisionRevision: required(integer), policyEpochId: required(text), policyRevision: required(integer) }),
 } as const
@@ -168,9 +180,9 @@ function commandTarget(action: RecordCommandAction) {
 const commandFields = {
   operationId: required(text), expectedRevision: required(integer), workflowId: required(text), references: choice(listOf(text), nil),
 }
-function commandSchema(action: RecordCommandAction) {
+function commandSchema(action: RecordCommandAction, value: ValueSchemaSpec = recordCommandValues[action]) {
   const target = commandTarget(action)
-  return closed({ action: required(literal(action)), ...commandFields, ...(target === undefined ? {} : { [target]: required(text) }), value: required(recordCommandValues[action]) })
+  return closed({ action: required(literal(action)), ...commandFields, ...(target === undefined ? {} : { [target]: required(text) }), value: required(value) })
 }
 const paging = { cursor: text, limit: choice(integer, nil) }
 function targetedQuery(field: RecordTargetField | null) {
@@ -200,13 +212,29 @@ export const recordToolParameters: ParameterSchemaSpec = {
   )),
 }
 
+const decisionActions = ['put-decision', 'set-decision-view', 'adopt-decision-recommendation'] as const
+const decisionQuery = { kind: literal('decision'), ...paging }
+export const decisionToolParameters: ParameterSchemaSpec = {
+  request: required(choice(
+    closed({ action: required(literal('read')), query: choice(
+      closed({ ...decisionQuery, workflowId: text, recordId: text }),
+      closed({ ...decisionQuery, target: required(closed({ workflowId: required(text), decisionId: required(text) })) }),
+    ) }),
+    closed({ action: required(literal('detail')), locator: required(text), offset: choice(integer, nil) }),
+    closed({ action: required(literal('apply')), command: required(choice(
+      commandSchema('put-decision', decisionValueSchema(false)), commandSchema('set-decision-view'), commandSchema('adopt-decision-recommendation'),
+    )) }),
+  )),
+}
+
 /** Only static, recognized action and field names can enter model diagnostics. */
-export function recordCommandShape(command: unknown): string {
+export function recordCommandShape(command: unknown, decisionOnly = false): string {
   let raw: Record<string, unknown>
   try { raw = record(command, 'record command') }
   catch (error) { if (error instanceof ControlsError) return 'request.command must be an object with action, operationId, expectedRevision, workflowId and value.'; throw error }
-  if (typeof raw.action !== 'string' || !Object.hasOwn(recordCommandValues, raw.action))
-    return 'request.command.action must be one of: ' + Object.keys(recordCommandValues).join(', ') + '.'
+  const actions: readonly string[] = decisionOnly ? decisionActions : Object.keys(recordCommandValues)
+  if (typeof raw.action !== 'string' || !actions.includes(raw.action))
+    return 'request.command.action must be one of: ' + actions.join(', ') + '.'
   const action = raw.action as RecordCommandAction, target = commandTarget(action)
   for (const field of ['operationId', 'workflowId', ...(target === undefined ? [] : [target])] as const) {
     try { id(raw[field], field) } catch (error) {
@@ -222,7 +250,8 @@ export function recordCommandShape(command: unknown): string {
     return 'request.command.references must be an array of at most 256 nonempty text strings (or omitted/null for no declarations).'
   const keys = ['action', 'value', ...Object.keys(commandFields), ...(target === undefined ? [] : [target])]
   if (Object.keys(raw).some(key => !keys.includes(key))) return 'request.command accepts only these fields for ' + action + ': ' + keys.join(', ') + '.'
-  return 'request.command.value must match the ' + action + ' object shape: ' + recordApplyContracts[action].valueShape + '.'
+  const shape = decisionOnly && action === 'put-decision' ? decisionValueShape(false) : recordApplyContracts[action].valueShape
+  return 'request.command.value must match the ' + action + ' object shape: ' + shape + '.'
 }
 
 /** Fixed model guidance: no caller, policy state or authorization is captured here. */
@@ -241,6 +270,7 @@ const query = 'query?: {kind?: string, recordId?: string, limit?: number, cursor
 const queryLimit = 'limit is 1..100 (default 20).'
 const command = 'operationId: string, expectedRevision: number, workflowId: string, references?: string[] | null'
 const result = 'DecisionResult = {answer: string, selectedOptionKey?: string, source?: {kind: string, sessionId?: string, messageId?: string, text?: string, position?: string}, included?: string | string[], excluded?: string | string[]}'
+const decisionValueShape = (full: boolean) => '{question: string, status: string, pending?: boolean, ' + (full ? 'awaitingImplementation?: boolean, ticketIds?: string[], ' : '') + 'context?: string|null, options?: {key:string,label:string}[], recommendation?: string|null, impact?: string|null, addressee?:{kind:"user"|"agent"|"unspecified",principalId?:string|null,label?:string|null}, result?: string|DecisionResult|null}'
 const recordApplyContracts: Record<RecordCommandAction, Omit<ActionContract, 'shape'> & { readonly valueShape: string }> = {
   'put-workflow': { valueShape: '{title: string, axes: {axisKey: string, label: string, counting:"exclusive"|"overlapping", statuses: {statusKey: string, label: string, meaning?: string|null, summaryPriority?: number, terminal?: boolean}[]}[]}',
     rules: 'terminal is a boolean, not a status name or completion receipt. A workflow value replaces its title and axes; [] is allowed for a workflow used only as a reference group.' },
@@ -250,7 +280,7 @@ const recordApplyContracts: Record<RecordCommandAction, Omit<ActionContract, 'sh
     rules: 'Requires taskReferenceProgress and an authorized reference; first mark needs ticket progress ON. Mark real transitions only. blocked means whole-ticket stoppage under task agreements (fields 1..256 characters); delivered means whole-ticket acceptance. A report is not source status or T release.' },
   'put-ticket': { valueShape: '{title: string, statuses:{[axisKey:string]:string[]}, externalRef?:string|null, summary?:string|null, disposition?:string|null, suspicionMode?:"auto"|"off"}',
     rules: 'Legacy ticket title/statuses are required, optional fields preserve existing values when omitted; nullable text clears with null. Do not create a duplicate business ticket to work around missing task-reference capability.' },
-  'put-decision': { valueShape: '{question: string, status: string, pending?: boolean, awaitingImplementation?: boolean, ticketIds?: string[], context?: string|null, options?: {key:string,label:string}[], recommendation?: string|null, impact?: string|null, addressee?:{kind:"user"|"agent"|"unspecified",principalId?:string|null,label?:string|null}, result?: string|DecisionResult|null}',
+  'put-decision': { valueShape: decisionValueShape(true),
     rules: 'To mark a recommended option, see the recommendation field guidance. put-decision value.result: string | DecisionResult | null. Check capabilities.structuredDecisionResults=true before sending an object; absent or unknown capability means use supported nonempty string text, not arbitrary JSON. ' + result + '. Text is nonempty and NUL-free, arrays have at most 64 entries, the whole JSON result at most 65536 UTF-16 characters (including JSON escapes); unknown keys are rejected. Optional result/source members, when supplied, cannot be null. selectedOptionKey and source sessionId/messageId use opaque IDs (1..256 characters, no leading/trailing whitespace or control characters); source.kind is nonempty free text, not an enum.',
     example: { action: 'apply', command: { operationId: 'record-real-reply', expectedRevision: 3, workflowId: 'flow', action: 'put-decision', decisionId: 'question-1', references: ['user-message:reply-1'], value: { question: 'Which path?', status: 'resolved', pending: false, result: { answer: 'Use read-only input', source: { kind: 'user-message', messageId: 'reply-1' }, included: ['read-only runtime'], excluded: ['installation'] } } } } },
   'set-decision-view': { valueShape: '{read: boolean, hidden: boolean}', rules: 'Both booleans are required. This changes only the authenticated principal view; it does not resolve a question or clear obligations.' },
@@ -270,8 +300,26 @@ const contracts: Readonly<Record<string, ToolContract>> = {
         rules: 'Save is complete sparse intent replacement, not a patch. Always include all three intent keys. A read marked completeIntent:false cannot be saved directly: read all defaults/workspace pages and exact bodies at the same policy revision, restarting on a change, before constructing the full intent.' },
     ],
     rules: [
-      'PolicyPatch groups contain optional leaves: workspace/skills/binding/lifecycle/ticketProgress {enabled?: boolean}; display {header?: boolean, inputSummary?: boolean, rightPanel?: boolean, sessionList?: boolean, timeline?: boolean}; pendingDecisions {enabled?: boolean, interactionMode?: "native-question" | "async-decision"}; windows {enabled?: boolean, ticketWindowSize?: number, runningSubagentLimit?: number}. Capacities are positive safe integers.',
+      'PolicyPatch groups contain optional leaves: tools {record?: boolean|"decisions", window?: boolean, assign?: boolean, delegate?: boolean, worktree?: boolean, resource?: boolean, history?: boolean, controls?: boolean, audit?: boolean, team?: boolean}; workspace {enabled?: boolean, decisionOnly?: boolean}; skills/binding/lifecycle/ticketProgress {enabled?: boolean}; display {header?: boolean, inputSummary?: boolean, rightPanel?: boolean, sessionList?: boolean, timeline?: boolean}; pendingDecisions {enabled?: boolean, interactionMode?: "native-question" | "async-decision"}; windows {enabled?: boolean, ticketWindowSize?: number, runningSubagentLimit?: number}. Capacities are positive safe integers.',
+      'Tools default on; record can instead expose only user decisions. This selects model tools, not UI or data access. Delegate and audit need separate enablement; team requires native Team and the authorized role.',
       'Omitted sparse leaves inherit defaults then safe-initial values; false explicitly disables instead of inheriting. To restore inheritance remove that override leaf from the full replacement intent; null is not an inheritance marker and is rejected. Empty groups/defaults/overrides are valid; removing other leaves is also a real change, not an implicit merge. Never save a partial view or self-grant policy access.',
+    ],
+  },
+  mattpocock_decision: {
+    actions: [
+      { shape: '{action:"read", query?: {kind?: "decision", workflowId?: string, recordId?: string, target?: {workflowId: string, decisionId: string}, limit?: number | null, cursor?: string}}',
+        rules: queryLimit + ' Use target or workflowId/recordId, not both. Keep filters unchanged for pagination.', example: { action: 'read' } },
+      { shape: '{action:"detail", locator: string, offset?: number | null}' },
+      { shape: '{action:"apply", command: {' + command + ', decisionId: string, action: string, value: object}}',
+        rules: 'Use workflowId="decisions" for new questions; keep both IDs on updates. Use revisions.business for put/adopt, revisions.viewer for set-decision-view as expectedRevision. Never guess missing revisions. Reuse operationId only for the same request.' },
+      ...decisionActions.map(action => ({
+        shape: action + ' value: ' + (action === 'put-decision' ? decisionValueShape(false) : recordApplyContracts[action].valueShape),
+        rules: recordApplyContracts[action].rules ?? '',
+      })),
+    ],
+    rules: [
+      'Omitted optional decision fields are preserved. A supplied result replaces the whole prior result; null clears it. Preserve real answers, sources and conditions. A reported selection is not authorization. Supply all intended references on put; adoption adds to existing references.',
+      'Adoption requires capabilities.decisionRecommendationAdoption=true and active ownerDecisionPolicy. On creation, recommendation must equal a unique options.key for support. A candidate is not adoption; only an adopted receipt records selection on that same decision.',
     ],
   },
   mattpocock_record: {
@@ -293,7 +341,7 @@ const contracts: Readonly<Record<string, ToolContract>> = {
       { shape: '{action:"reserve", operationId: string, workflowId: string, localTicketId: string}', example: { action: 'reserve', operationId: 'reserve-task-1', workflowId: 'flow', localTicketId: 'task-1' } },
       { shape: '{action:"release"|"reacquire", operationId: string, workflowId: string, localTicketId: string, generation: number}', rules: 'generation is the existing positive safe-integer generation returned for this handle, not guessed. Reserve omits it; a stale generation is ignored rather than applying to a newer occupancy.' },
     ],
-    rules: ['No read action. Use mattpocock_record current window-ticket/window-execution/pending-release queries when permitted, not coordinator-only history for an assigned child. Reuse operationId only for the same request; release is separate from source completion and never implicitly reacquires. A successful release is a window effect, not permission to park a partially completed ticket or proof that its dependencies are satisfied.'],
+    rules: ['No read action. If enabled, use mattpocock_record current window-ticket/window-execution/pending-release queries when permitted, not coordinator-only history for an assigned child. Reuse operationId only for the same request; release is separate from source completion and never implicitly reacquires. A successful release is a window effect, not permission to park a partially completed ticket or proof that its dependencies are satisfied.'],
   },
   mattpocock_resource: {
     actions: [{ shape: '{action:"read", resourceId: string}', example: { action: 'read', resourceId: 'existing-resource-id' } }],
@@ -313,7 +361,7 @@ const contracts: Readonly<Record<string, ToolContract>> = {
       { shape: '{action:"compact-source", domain:"records"|"windows"|"worktrees", request:{operationId:string,expectedRevision:number}}' },
       { shape: '{action:"purge-source", domain:"records"|"windows"|"worktrees", request:{operationId:string,expectedRevision:number,throughRevision:number,targets?:SourceTarget[],bindingIds?:string[]}}', rules: 'worktrees requires bindingIds (not targets); records/windows require targets (not bindingIds), with 1..100 unique selections. Records SourceTarget is {kind:"workflow",workflowId:string}, {kind:"ticket"|"task-reference",workflowId:string,localTicketId:string}, or {kind:"decision",workflowId:string,decisionId:string}. Windows SourceTarget is {kind:"ticket",workflowId:string,localTicketId:string}, {kind:"execution",executionId:string}, or {kind:"knowledge"}. Use the domain-specific returned sourceRevisions, never history revision as source CAS. These are explicit source cleanup operations, not Git deletion or business completion.' },
     ],
-    rules: ['History is coordinator-only; source cleanup additionally requires the actual owner. Assigned children use authorized mattpocock_record current queries instead; no history fallback or ACL widening. Reads may capture retained instrument history, not native conversation logs.'],
+    rules: ['History is coordinator-only; source cleanup additionally requires the actual owner. Assigned children use authorized mattpocock_record current queries if enabled; no history fallback or ACL widening. Reads may capture retained instrument history, not native conversation logs.'],
   },
   mattpocock_worktree: {
     actions: [
@@ -337,14 +385,16 @@ const contracts: Readonly<Record<string, ToolContract>> = {
 }
 
 function outputGuidance(name: string): string {
+  const detailTool = name === 'mattpocock_decision' ? name : 'mattpocock_record'
   const receiptOnly = ['mattpocock_window', 'mattpocock_assign', 'mattpocock_delegate'].includes(name)
   const readOnly = ['mattpocock_resource', 'mattpocock_audit'].includes(name)
   return [
     'Output schemaVersion:2, representationVersion:2; never result.snapshot. Errors/receipts <=8KiB UTF-8 JSON.',
     !readOnly && 'CAS: use current domain revision; appliedRevision is the original receipt watermark.',
-    receiptOnly ? 'Returns a bounded receipt.' : 'Reads <=64KiB. Exact small objects/arrays stay structured; separate previews are not complete edit values. Follow next:{tool,request} exactly; null does not prove unknown coverage complete.',
-    !receiptOnly && 'Body locator is not an authorization credential; use mattpocock_record {action:"detail",locator,offset?}.',
-    name === 'mattpocock_record' && 'Detail data is canonical JSON in UTF-8 string chunks (contentType/encoding identify it). sourceVersion/contentHash identify content, not business CAS. Preserve order; offsets/nextOffset are UTF-8 byte positions at code-point boundaries. Follow next unchanged; after done and complete reassembly verify totalBytes/contentHash before parsing. Reopen after source/scope changes; never stitch versions or bypass authorization.',
+    receiptOnly ? 'Returns a bounded receipt.' : 'Reads <=64KiB. Previews are not edit values. Follow next:{tool,request}; null may mean unknown coverage.',
+    !receiptOnly && 'Locator is not an authorization credential. Use ' + detailTool + ' {action:"detail",locator,offset?}' +
+      (name === detailTool ? '.' : ' if enabled; otherwise use this tool {action:"content",locator,offset?}. Join UTF-8 chunks before JSON parsing.'),
+    name === detailTool && 'Detail data is canonical JSON in UTF-8 string chunks (contentType/encoding identify it). sourceVersion/contentHash identify content, not business CAS. Preserve order; offsets/nextOffset are UTF-8 byte positions at code-point boundaries. Follow next unchanged; after done and complete reassembly verify totalBytes/contentHash before parsing. Reopen after source/scope changes; never stitch versions or bypass authorization.',
   ].filter(Boolean).join(' ')
 }
 
@@ -352,8 +402,8 @@ export function modelToolDescription(name: string, purpose: string): string {
   const contract = contracts[name]
   if (!contract) throw new Error('Unknown model tool contract: ' + name)
   const actions = contract.actions.map(action => [action.shape, action.rules, action.example === undefined ? undefined : 'Example request: ' + JSON.stringify(action.example)].filter(Boolean).join(' '))
-  const parameterNote = name === 'mattpocock_record'
-    ? 'The plugin also checks ranges, selector pairing, and current permissions.'
-    : 'request:json (not nested schema); unknown keys rejected.'
+  const parameterNote = name === 'mattpocock_record' || name === 'mattpocock_decision'
+    ? 'Ranges, selectors and permissions checked.'
+    : 'request:json; strict parser rejects unknown keys.'
   return [purpose, parameterNote, 'Action contract:', contract.shared, ...actions, ...contract.rules ?? [], outputGuidance(name)].filter(Boolean).join(' ')
 }

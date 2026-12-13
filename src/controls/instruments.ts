@@ -84,7 +84,7 @@ export type InstrumentModelCurrent = InstrumentCurrentCut & (
   | { readonly selection: 'workflow'; readonly workflows: InstrumentCurrentSnapshot['workflows'] }
   | { readonly selection: 'ticket'; readonly tickets: InstrumentCurrentSnapshot['tickets'] }
   | { readonly selection: 'task-reference'; readonly taskReferences: InstrumentCurrentSnapshot['taskReferences'] }
-  | { readonly selection: 'decision'; readonly decisions: InstrumentCurrentSnapshot['decisions'] }
+  | { readonly selection: 'decision'; readonly capabilities: InstrumentSnapshot['capabilities']; readonly decisions: InstrumentCurrentSnapshot['decisions'] }
   | { readonly selection: 'status-count'; readonly statusCounts: InstrumentCurrentSnapshot['summary']['statusCounts'] }
   | ({ readonly selection: 'pending-release' } & Pick<InstrumentCurrentSnapshot, 'workflows' | 'tickets'>)
 )
@@ -395,7 +395,7 @@ export class SessionInstruments {
     const document = await this.load(context.controls.instance, signal)
     const policy = await this.policyState(context.controls.instance)
     signal?.throwIfAborted()
-    return this.supportSnapshot(this.snapshot(document, context.access, parsedFilter),context.controls,policy)
+    return this.supportSnapshot(this.snapshot(document, context.access, parsedFilter, context.controls.policy.decisionOnly),context.controls,policy)
   }
 
   private readonly observedRecords = new WeakMap<InstrumentDocument, { readonly key: string; readonly value: WeakRef<InstrumentSnapshot> }>()
@@ -407,10 +407,10 @@ export class SessionInstruments {
     const policy = await this.policyState(controls.instance, signal)
     signal.throwIfAborted()
     const now = this.now(), feature = controls.policy.features.pendingDecisions.status === 'configured'
-    const key = JSON.stringify([access, policy, policy === undefined ? null : evaluateOwnerDecisionPolicy(policy, feature, now)])
+    const key = JSON.stringify([controls.policy.decisionOnly, access, policy, policy === undefined ? null : evaluateOwnerDecisionPolicy(policy, feature, now)])
     const entry = this.observedRecords.get(document), cached = entry?.key === key ? entry.value.deref() : undefined
     if (cached !== undefined) return cached
-    const snapshot = this.snapshot(document, access, {})
+    const snapshot = this.snapshot(document, access, {}, controls.policy.decisionOnly)
     const value = freeze({ ...snapshot, decisions: snapshot.decisions.map(row => ({ ...row, recommendationSupport: evaluateRecommendationSupport(row, policy, feature, now) })) })
     this.observedRecords.set(document, { key, value: new WeakRef(value) })
     return value
@@ -449,15 +449,18 @@ export class SessionInstruments {
       case 'decision': {
         const policy = await this.policyState(cut.instance, signal)
         signal?.throwIfAborted()
-        return freeze({ ...cut, selection, decisions: this.supportDecisions(current.decisions(), current.controls, policy) })
+        return freeze({ ...cut, selection, capabilities: { ...RECORD_CAPABILITIES, decisionRecommendationAdoption:this.decisionPolicy!==undefined }, decisions: this.supportDecisions(current.decisions(), current.controls, policy) })
       }
     }
   }
 
-  async readCurrent(principal: string, sessionId: string, signal?: AbortSignal): Promise<InstrumentCurrentSnapshot> {
+  async readCurrent(principal: string, sessionId: string, signal?: AbortSignal, decisionsOnly = false): Promise<InstrumentCurrentSnapshot> {
     const current = await this.currentCut(principal, sessionId, signal)
     const { access, controls, cut } = current
-    const workflows = current.workflows(), tickets = current.tickets(), taskReferences = current.taskReferences(), decisions = current.decisions()
+    const workflows = decisionsOnly || controls.policy.decisionOnly ? [] : current.workflows()
+    const tickets = decisionsOnly || controls.policy.decisionOnly ? [] : current.tickets()
+    const taskReferences = decisionsOnly || controls.policy.decisionOnly ? [] : current.taskReferences()
+    const decisions = current.decisions()
     const statusCounts = statusCountsFor(workflows, tickets)
     const snapshot:InstrumentCurrentSnapshot=freeze({ ...cut,
       focusedWorkflowId: null, capabilities: { ...RECORD_CAPABILITIES, decisionRecommendationAdoption:this.decisionPolicy!==undefined }, workflows, tickets, taskReferences, decisions,
@@ -490,7 +493,13 @@ export class SessionInstruments {
 
   /** @internal Fresh authorized cut supplied and revalidated by the UI Runtime read.
    * Do not build registration proofs, decision views, policy support, or retained row histories. */
-  async readInputProgressAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal: AbortSignal): Promise<InputProgressRecords> {
+  async readInputProgressAtCut(instance: InstrumentInstance, access: InstrumentAccess, signal: AbortSignal, decisionOnly = false): Promise<InputProgressRecords> {
+    if (decisionOnly) {
+      const { summary } = await this.readSummaryAtCut(instance, access, signal)
+      signal.throwIfAborted()
+      return freeze({ workflows: [], needsRecordCheck: false,
+        summary: { ...summary, totalTickets: 0, totalTaskReferences: 0, awaitingImplementationCount: 0 } })
+    }
     const document = await this.load(instance, signal)
     signal.throwIfAborted()
     const state = currentIndex(document), { scope } = access
@@ -541,24 +550,44 @@ export class SessionInstruments {
   async apply(principal: string, sessionId: string, input: InstrumentCommand, signal?: AbortSignal,
     commit: (write: () => Promise<boolean>) => Promise<boolean> = write => write()): Promise<InstrumentApplyResult> {
     signal?.throwIfAborted()
-    const command = parseInstrumentCommand(input) // detach before any awaited host access
+    const original = parseInstrumentCommand(input) // detach before any awaited host access
     const prepare = async <T>(work: Promise<T>): Promise<T> => {
       try {const value=await work;signal?.throwIfAborted();return value}
       catch(error){signal?.throwIfAborted();throw error}
     }
     for (let attempt = 0; attempt < 32; attempt += 1) {
       signal?.throwIfAborted()
+      let command = original
       let context = await prepare(this.context(principal, sessionId, 'write', signal))
       const current = await prepare(this.load(context.controls.instance, signal))
       const state = projectInstrumentDocument(current)
       this.checkChange(state, command, context.access)
+      // Storage requires a declared workflow. Only the first owner question may create
+      // this empty namespace; it is not a ticket or a model-facing setup operation.
+      // Keep both one-revision CAS receipts. An interrupted/retried request may advance
+      // its expected revision only across its own exact initialization, never another edit.
+      if((context.controls.policy.decisionOnly || context.controls.policy.tools?.record==='decisions') && command.action==='put-decision' && context.access.scope.kind==='coordinator'){
+        const {workflowId,decisionId}=command
+        const existing=state.decisions.some(row=>row.workflowId===workflowId&&row.decisionId===decisionId)
+        if(!existing&&command.workflowId!=='decisions')invalid('new questions require workflowId=decisions')
+        if(!existing)this.checkFeature(context.controls,state,command)
+        const operationId='decision-init:'+digest(command,context.access.author)
+        const initialized=current.events.some(event=>event.command.operationId===operationId)
+          || current.schemaVersion!==1&&current.dedup.some(receipt=>receipt.operationId===operationId)
+        if(initialized||!state.workflows.some(row=>row.workflowId===command.workflowId)){
+          await this.apply(principal,sessionId,{action:'put-workflow',operationId,expectedRevision:command.expectedRevision,
+            workflowId:command.workflowId,value:{title:'待你裁决',axes:[]}},signal,commit)
+          command={...command,expectedRevision:increment(command.expectedRevision)}
+          if(!initialized)continue
+        }
+      }
       const receipt=current.schemaVersion!==1 ? current.dedup.find(d=>d.operationId===command.operationId) : undefined
       if(receipt) {
         if(receipt.kind!=='command' || receipt.digest!==digest(command,context.access.author)) throw new ControlsError('operation-conflict','operationId already belongs to another author or payload')
         const policy=await this.policyState(context.controls.instance,signal)
         signal?.throwIfAborted()
         if(this.decisionPolicy) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
-        const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{}),context.controls,policy)
+        const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{},context.controls.policy.decisionOnly),context.controls,policy)
         return this.applyResult(command,receipt.appliedRevision,true,snapshot,receipt.command?.decisionPolicy)
       }
       const prior = current.events.find(event => event.command.operationId === command.operationId)
@@ -567,7 +596,7 @@ export class SessionInstruments {
         const policy=await this.policyState(context.controls.instance,signal)
         signal?.throwIfAborted()
         if(this.decisionPolicy) context=await prepare(this.refreshWriteContext(principal,sessionId,context,state,command,signal))
-        const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{}),context.controls,policy)
+        const snapshot=this.supportSnapshot(this.snapshot(current,context.access,{},context.controls.policy.decisionOnly),context.controls,policy)
         return this.applyResult(command,prior.revision,true,snapshot,prior.decisionPolicy)
       }
       const targetRevision = command.action === 'set-decision-view' ? this.viewerRevision(state, principal) : state.businessRevision
@@ -603,7 +632,7 @@ export class SessionInstruments {
       let next = parseInstrumentDocument(candidate)
       // Finish all validation/projection work BEFORE the final trusted clock gate.
       // The storage CAS validates/detaches its input inside the CAS invocation.
-      this.snapshot(next,context.access,{})
+      this.snapshot(next,context.access,{},context.controls.policy.decisionOnly)
       if(decisionPolicy) {
         const authorizedAt=revision(this.now(),'final authorization time')
         if(!policy || evaluateOwnerDecisionPolicy(policy,context.controls.policy.features.pendingDecisions.status==='configured',authorizedAt).status!=='active') {
@@ -620,7 +649,7 @@ export class SessionInstruments {
       signal?.throwIfAborted()
       // Do not race an issued CAS against cancellation: its true result owns the receipt.
       if (await commit(() => this.storage.compareAndSwap(current.instrumentInstanceId, current.revision, next))) {
-        const snapshot=this.snapshot(parseInstrumentDocument(next),context.access,{})
+        const snapshot=this.snapshot(parseInstrumentDocument(next),context.access,{},context.controls.policy.decisionOnly)
         return this.applyResult(command,next.revision,false,this.supportSnapshot(snapshot,context.controls,policy),decisionPolicy)
       }
       signal?.throwIfAborted()
@@ -774,14 +803,14 @@ export class SessionInstruments {
       ...(raw.afterRevision === undefined ? {} : { afterRevision: revision(raw.afterRevision, 'afterRevision') }) }
   }
 
-  private snapshot(document: InstrumentDocument, access: InstrumentAccess, filter: InstrumentFilter): InstrumentSnapshot {
+  private snapshot(document: InstrumentDocument, access: InstrumentAccess, filter: InstrumentFilter, decisionOnly = false): InstrumentSnapshot {
     const state = projectInstrumentDocument(document)
     if ((filter.afterRevision ?? 0) > document.revision) invalid('change cursor exceeds this instance revision')
     const withinWorkflow = (workflowId: string): boolean => access.scope.kind === 'coordinator' || access.scope.workflowId === workflowId
     const withinTicket = (workflowId: string, ticketId: string): boolean => withinWorkflow(workflowId) && (access.scope.kind === 'coordinator' || access.scope.ticketIds.includes(ticketId))
-    const workflows = state.workflows.filter(row => withinWorkflow(row.workflowId))
-    const tickets = state.tickets.filter(row => withinTicket(row.workflowId, row.localTicketId))
-    const taskReferences = state.taskReferences.filter(row => withinTicket(row.workflowId, row.localTicketId))
+    const workflows = decisionOnly ? [] : state.workflows.filter(row => withinWorkflow(row.workflowId))
+    const tickets = decisionOnly ? [] : state.tickets.filter(row => withinTicket(row.workflowId, row.localTicketId))
+    const taskReferences = decisionOnly ? [] : state.taskReferences.filter(row => withinTicket(row.workflowId, row.localTicketId))
     const referenceKey = (workflowId: string, localTicketId: string): string => JSON.stringify([workflowId, localTicketId])
     const sourceProvenance = taskReferences.some(row => row.value.progress !== undefined)
       ? new Map(currentIndex(document).taskReferences.map(row => [referenceKey(row.workflowId, row.localTicketId), row.provenance])) : null
@@ -796,12 +825,12 @@ export class SessionInstruments {
     // Source revisions are unique within this document. Index the merged value at
     // that exact revision, never the raw optional patch or the latest association.
     const versions = new Map<number, { readonly value: DecisionValue; readonly creator: string }>()
-    for (const row of state.decisions) for (const change of row.history) versions.set(change.revision, { value: change.value, creator: creatorOf(row) })
+    if (!decisionOnly) for (const row of state.decisions) for (const change of row.history) versions.set(change.revision, { value: change.value, creator: creatorOf(row) })
     const decisions = state.decisions.filter(row => decisionAllowed(access, row.workflowId, row.value, creatorOf(row)))
       .map(row => ({ ...row, registration: registrationFor(document, access, row.workflowId, row.decisionId), updatedAt: row.history.at(-1)!.recordedAt, history: row.history.filter(change => decisionAllowed(access, row.workflowId, change.value, creatorOf(row))),
         view: views.get(keyOf(row.workflowId, row.decisionId)) ?? { read: false, hidden: false } }))
     const visibleDecisions = new Set(decisions.map(row => keyOf(row.workflowId, row.decisionId)))
-    const changes = document.events.filter(event => {
+    const changes = decisionOnly ? [] : document.events.filter(event => {
       if (event.revision <= (filter.afterRevision ?? 0)) return false
       const command = event.command
       if (!withinWorkflow(command.workflowId)) return false

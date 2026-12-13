@@ -5,6 +5,8 @@ export interface ModelBinding {
     callerSessionId: string;
     principal: string;
     scopeFingerprint: string;
+    /** The authenticated binding prevents reuse between distinct body readers. */
+    detailTool?: 'mattpocock_decision' | 'mattpocock_controls' | 'mattpocock_history' | 'mattpocock_worktree' | 'mattpocock_resource' | 'mattpocock_audit';
 }
 export type ModelSourceDomain = 'records' | 'windows' | 'assignment' | 'worktree-binding' | 'observation' | 'policy' | 'resource' | 'audit' | 'history';
 export interface ModelSource {

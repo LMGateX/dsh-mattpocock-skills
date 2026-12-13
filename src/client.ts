@@ -19,8 +19,8 @@ import { countTaskMarkers, readTaskMarker, taskMarkerLabel, workflowReferenceSum
 import { OwnerDecisionPolicyPanel, installRecommendationPolicy, DecisionRecommendationProvenance } from './client-recommendation-policy.js'
 import type { RecommendationRemote } from './controls/recommendation-contract.js'
 import { BrowserNotificationPreferencesPanel, DecisionNotifications, notificationScope } from './client-notifications.js'
-import { parsePolicyIntent, parsePolicySnapshot, protectSkillsTransition, resolvePolicy, FEATURE_NAMES, DISPLAY_NAMES } from './controls/policy.js'
-import type { EffectivePolicy, PolicyField, PolicyIntent, PolicySnapshot } from './controls/policy.js'
+import { parsePolicyIntent, parsePolicySnapshot, protectSkillsTransition, resolvePolicy, FEATURE_NAMES, DISPLAY_NAMES, TOOL_NAMES } from './controls/policy.js'
+import type { EffectivePolicy, PolicyField, PolicyIntent, PolicySnapshot, ToolName } from './controls/policy.js'
 import { ownSupervisionLeaf, parseSupervisionConfigSnapshot, resolveSupervisionSettings, setSupervisionLeaf, supervisionIntentOf } from './controls/supervision-config.js'
 import type { SupervisionConfigIntent, SupervisionConfigSnapshot, SupervisionField, SupervisionSettings } from './controls/supervision-config.js'
 import { parseSupervisionDocument } from './controls/supervision-audit.js'
@@ -40,7 +40,7 @@ export const PACKAGE_NAME = '@lmgatex/dsh-mattpocock-skills'
 export const TAB_KIND = 'mattpocock-collaboration'
 export const TAB_ID = PACKAGE_NAME + ':collaboration'
 export const ROW_KEY = PACKAGE_NAME + '#dsh-mattpocock-skills'
-export const OWN_TOOL_NAMES = ['mattpocock_record', 'mattpocock_window', 'mattpocock_resource', 'mattpocock_controls', 'mattpocock_assign', 'mattpocock_history', 'mattpocock_worktree', 'mattpocock_delegate', 'mattpocock_audit'] as const
+export const OWN_TOOL_NAMES = ['mattpocock_record', 'mattpocock_window', 'mattpocock_resource', 'mattpocock_controls', 'mattpocock_assign', 'mattpocock_history', 'mattpocock_worktree', 'mattpocock_delegate', 'mattpocock_audit', 'mattpocock_decision', 'mattpocock_team'] as const
 export const UNSUPPORTED_SEATS = Object.freeze([
   { key: 'secondary-header', reason: 'No additive full-width secondary session header slot.' },
   { key: 'persistent-session-list-badge', reason: 'Native leading decoration is idle-only; hover detail is hover-only.' },
@@ -76,6 +76,7 @@ export function decodeSession(value: unknown, sessionId: string): ClientSessionS
   if (team?.role === 'lead' && sessionId !== instance.ownerSessionId || team?.role === 'member' && sessionId === instance.ownerSessionId) throw new Error('Team role and session identity disagree')
   const policy = object(raw.policy)
   if (policy.controlWorkspaceId !== instance.controlWorkspaceId) throw new Error('Policy and instance workspace disagree')
+  if (policy.decisionOnly !== undefined && typeof policy.decisionOnly !== 'boolean') throw new Error('Collaboration mode is unavailable')
   const display = object(policy.display); object(policy.features); const capacities = object(policy.windows)
   for (const key of DISPLAY_NAMES) if (typeof display[key] !== 'boolean') throw new Error('Display policy is unavailable')
   for (const key of ['ticketWindowSize', 'runningSubagentLimit']) { const value = capacities[key]; if (value !== null && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)) throw new Error('Window capacity is unavailable') }
@@ -747,16 +748,23 @@ export class SummaryScheduler {
   }
 }
 
-type PolicyLeafValue = boolean | number | EffectivePolicy['pendingDecisions']['interactionMode'] | undefined
+type PolicyLeafValue = boolean | number | 'decisions' | EffectivePolicy['pendingDecisions']['interactionMode'] | undefined
 /** Changes a draft only. undefined deletes a leaf and restores inheritance. */
 export function setPolicyLeaf(intent: PolicyIntent, workspaceId: string | null, field: PolicyField, value: PolicyLeafValue): PolicyIntent {
-  const [group, key] = field.split('.')
-  if (group === undefined || key === undefined) throw new Error('Invalid policy field')
+  return setPolicyLeaves(intent, workspaceId, [[field, value]])
+}
+type PolicyChange = readonly [PolicyField, PolicyLeafValue]
+/** Apply a shortcut to one scope atomically, without rebuilding unrelated overrides per tool. */
+function setPolicyLeaves(intent: PolicyIntent, workspaceId: string | null, changes: readonly PolicyChange[]): PolicyIntent {
   const current = workspaceId === null ? intent.defaults : intent.workspaceOverrides[workspaceId] ?? {}
   const patch = object(structuredClone(current))
-  const leaf = { ...(patch[group] === undefined ? {} : object(patch[group])) }
-  if (value === undefined) delete leaf[key]; else leaf[key] = value
-  if (Object.keys(leaf).length) patch[group] = leaf; else delete patch[group]
+  for (const [field, value] of changes) {
+    const [group, key] = field.split('.')
+    if (group === undefined || key === undefined) throw new Error('Invalid policy field')
+    const leaf = { ...(patch[group] === undefined ? {} : object(patch[group])) }
+    if (value === undefined) delete leaf[key]; else leaf[key] = value
+    if (Object.keys(leaf).length) patch[group] = leaf; else delete patch[group]
+  }
   const overrides = { ...intent.workspaceOverrides }
   if (workspaceId !== null) { if (Object.keys(patch).length) Object.defineProperty(overrides, workspaceId, { value: patch, enumerable: true, configurable: true }); else delete overrides[workspaceId] }
   return parsePolicyIntent({ extensionEnabled: intent.extensionEnabled, defaults: workspaceId === null ? patch : intent.defaults, workspaceOverrides: overrides })
@@ -782,7 +790,12 @@ export function policyDraftImpact(saved: PolicySnapshot, draft: PolicyIntent, wo
   add('extensionEnabled', old.extensionEnabled, next.extensionEnabled)
   add('skills.enabled', { value: old.skillsEnabled, source: old.sources['skills.enabled'] }, { value: next.skillsEnabled, source: next.sources['skills.enabled'] })
   add('workspace.enabled', { value: old.workspaceEnabled, source: old.sources['workspace.enabled'] }, { value: next.workspaceEnabled, source: next.sources['workspace.enabled'] })
+  add('workspace.decisionOnly', { value: old.decisionOnly, source: old.sources['workspace.decisionOnly'] }, { value: next.decisionOnly, source: next.sources['workspace.decisionOnly'] })
   add('collaborationEnabled', old.collaborationEnabled, next.collaborationEnabled)
+  for (const name of TOOL_NAMES) {
+    const field = toolField(name)
+    add(field, { value: old.tools[name], source: old.sources[field] }, { value: next.tools[name], source: next.sources[field] })
+  }
   for (const feature of FEATURE_NAMES) add(feature + '.enabled', { value: old.features[feature], source: old.sources[(feature + '.enabled') as PolicyField] }, { value: next.features[feature], source: next.sources[(feature + '.enabled') as PolicyField] })
   for (const key of ['ticketWindowSize', 'runningSubagentLimit'] as const) add('windows.' + key, { value: old.windows[key], source: old.sources[('windows.' + key) as PolicyField] }, { value: next.windows[key], source: next.sources[('windows.' + key) as PolicyField] })
   add('pendingDecisions.interactionMode', { value: old.pendingDecisions.interactionMode, source: old.sources['pendingDecisions.interactionMode'] }, { value: next.pendingDecisions.interactionMode, source: next.sources['pendingDecisions.interactionMode'] })
@@ -943,9 +956,13 @@ export function ResourceProjection(props: { readonly view: ClientSessionSnapshot
   return h('section', { 'aria-label': '资源授权投影' }, diagnostic(summary.label), pretty(props.view.resources))
 }
 export function compactInstrumentSummary(view: ClientSessionSnapshot): { readonly parts: readonly string[]; readonly detail: string } {
-  const hint = teamInputHint(view.team)
+  const hint = teamInputHint(view.team, view.policy.decisionOnly)
   if (hint !== null) return { parts: [hint], detail: hint }
   const records = inputRecords(view)
+  if (view.policy.decisionOnly) {
+    const detail = '待你裁决 ' + countText(records?.summary.pendingUserDecisionCount)
+    return { parts: [detail], detail }
+  }
   const statuses = records?.summary.statusCounts.flatMap(axis => axis.statuses.map(status => ({
     key: axis.workflowId + '/' + axis.axisKey + '/' + status.statusKey,
     priority: status.summaryPriority ?? Number.MAX_SAFE_INTEGER,
@@ -986,8 +1003,8 @@ export function ObservedHeaderEntry(props: PropsRuntime<'conversation.session.he
   }
   const summary = compactInstrumentSummary(view)
   const style = { display: 'inline-flex', alignItems: 'center', gap: '6px', maxWidth: 'min(36vw, 320px)', minWidth: 0, overflow: 'hidden', fontSize: '11px' }
-  const hint = teamInputHint(view.team)
-  const content = [h('span', { key: 'identity', style: { flexShrink: 0 } }, '协作'), ...summary.parts.map((part, index) => h('span', { key: index, style: { minWidth: 0, maxWidth: index === 1 ? '220px' : '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, part)), hint === null && needsRecordCheck(inputRecords(view)) ? h('span', { key: 'record-check', style: { color: 'var(--dsw-alias-label-secondary, #61666b)', fontWeight: 400, flexShrink: 0 } }, '记录核对') : null]
+  const hint = teamInputHint(view.team, view.policy.decisionOnly)
+  const content = [view.policy.decisionOnly ? null : h('span', { key: 'identity', style: { flexShrink: 0 } }, '协作'), ...summary.parts.map((part, index) => h('span', { key: index, style: { minWidth: 0, maxWidth: index === 1 ? '220px' : '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, part)), hint === null && !view.policy.decisionOnly && needsRecordCheck(inputRecords(view)) ? h('span', { key: 'record-check', style: { color: 'var(--dsw-alias-label-secondary, #61666b)', fontWeight: 400, flexShrink: 0 } }, '记录核对') : null]
   if (hint !== null) return h('span', { title: hint, style }, ...content)
   return view.policy.display.rightPanel && permits('rightPanel') ? h('button', { type: 'button', onClick: open, title: summary.detail, 'aria-label': summary.detail, style }, ...content)
     : h('span', { title: summary.detail + ' · 右侧详情入口已关闭', 'aria-label': summary.detail, style }, ...content)
@@ -1387,7 +1404,7 @@ function DecisionOptions(props: { readonly decision: DecisionRecord; readonly re
     message === null ? null : diagnostic(message))
 }
 /** Semantic details supports multi-line previews and native keyboard/touch disclosure without truncating the full question. */
-function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; readonly records: InstrumentSnapshot; readonly open?: boolean | undefined; readonly updated?: boolean; readonly edit?: (() => void) | undefined; readonly onOpen?: (open: boolean) => void; readonly template?: DecisionTemplateAccess | undefined }): ReactElement {
+function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; readonly decisionOnly: boolean; readonly records: InstrumentSnapshot; readonly open?: boolean | undefined; readonly updated?: boolean; readonly edit?: (() => void) | undefined; readonly onOpen?: (open: boolean) => void; readonly template?: DecisionTemplateAccess | undefined }): ReactElement {
   const row = props.decision, value = row.value
   const recommended = markedDecisionOption(value), options = value.options?.length ?? 0
   const recommendationNote = recommended !== undefined || options === 0 ? null
@@ -1399,7 +1416,7 @@ function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; rea
   return h('details', { 'data-decision-item': decisionRecordKey(row), open: props.open, onToggle: (event: SyntheticEvent<HTMLDetailsElement>) => { if (event.target === event.currentTarget) props.onOpen?.(event.currentTarget.open) }, style: { borderTop: decisionBorder, padding: '10px 0', minWidth: 0, color: 'var(--dsw-alias-label-primary, CanvasText)', overflowWrap: 'anywhere' } },
     h('summary', { style: { cursor: 'pointer', lineHeight: 1.6 } },
       h('span', { style: { fontWeight: 600 } }, preview),
-      h('span', { style: { display: 'block', color: decisionSecondary, fontSize: '12px' } }, workflow + ' · ' + value.status + ' · ', decisionTime('首次登记', row.registration?.recordedAt, '创建时间未知'), ' · ', decisionTime('业务更新', row.updatedAt, '业务更新时间未知'), props.updated ? ' · 已更新 / 已解决：此事项已不在原分类' : null)),
+      h('span', { style: { display: 'block', color: decisionSecondary, fontSize: '12px' } }, (props.decisionOnly ? '' : workflow + ' · ') + value.status + ' · ', decisionTime('首次登记', row.registration?.recordedAt, '创建时间未知'), ' · ', decisionTime('业务更新', row.updatedAt, '业务更新时间未知'), props.updated ? ' · 已更新 / 已解决：此事项已不在原分类' : null)),
     h('div', { style: { padding: '4px 0 0 12px', lineHeight: 1.65, minWidth: 0 } },
       h('p', { style: { ...decisionBodyStyle, fontWeight: 600 } }, value.question),
       h(DecisionRecommendationProvenance, { row }),
@@ -1407,13 +1424,13 @@ function DecisionReadingItem(props: { readonly decision: DecisionReadingRow; rea
       value.recommendation ? h('p', { style: decisionBodyStyle }, '建议：' + value.recommendation) : null,
       recommendationNote === null ? null : h('small', { style: { color: decisionSecondary } }, recommendationNote),
       value.impact ? h('p', { style: decisionBodyStyle }, '影响：' + value.impact) : null,
-      value.ticketIds?.length ? h('p', { style: decisionBodyStyle }, '关联任务（引用 / 旧票报告）：' + value.ticketIds.map(id => ticketIdentity(props.records, row.workflowId, id)).join('；')) : null,
+      !props.decisionOnly && value.ticketIds?.length ? h('p', { style: decisionBodyStyle }, '关联任务（引用 / 旧票报告）：' + value.ticketIds.map(id => ticketIdentity(props.records, row.workflowId, id)).join('；')) : null,
       decisionLongText('背景', value.context), decisionLongText('已记录结果', decisionResultText(value.result)),
       h('details', { style: { borderTop: decisionBorder, padding: '8px 0' } }, h('summary', null, '标识与来源'),
         h('p', { style: decisionBodyStyle }, '工作流：' + row.workflowId + ' · 事项：' + row.decisionId + ' · 裁决者：' + decisionAddresseeText(row)),
         source === undefined ? h('p', null, '当前版本来源未知') : h('p', { style: decisionBodyStyle }, '来源（authored）：' + source.author.kind + ' / ' + source.author.principalId + ' · 修订 ' + source.revision + (source.references.length ? ' · 引用：' + source.references.join('；') : ''))),
-      h(DecisionTechnicalDetails, { value: row }),
-      props.edit ? h(Button, { variant: 'ghost', onClick: props.edit, size: 'sm', style: { marginTop: '8px', maxWidth: '100%', height: 'auto', whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' } }, '阅读 / 编辑：' + preview) : null))
+      props.decisionOnly ? null : h(DecisionTechnicalDetails, { value: row }),
+      props.edit && !(props.decisionOnly && props.updated) ? h(Button, { variant: 'ghost', onClick: props.edit, size: 'sm', style: { marginTop: '8px', maxWidth: '100%', height: 'auto', whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' } }, props.decisionOnly ? '答复此项' : '阅读 / 编辑：' + preview) : null))
 }
 /** Mount with an authorization identity key. Open items retain their original region on classification changes. */
 function DecisionQueues(props: { readonly view: ClientSessionSnapshot; readonly edit?: (row: DecisionRecord) => void; readonly template?: DecisionTemplateAccess }): ReactElement {
@@ -1424,14 +1441,14 @@ function DecisionQueues(props: { readonly view: ClientSessionSnapshot; readonly 
   const matches = { pending: isPendingUserDecision, check: (row: DecisionRecord) => isAwaitingImplementation(row) || isNonUserPending(row), other: (row: DecisionRecord) => !isPendingUserDecision(row) && !isAwaitingImplementation(row) && !isNonUserPending(row) }
   const rows = (group: keyof typeof matches): readonly DecisionRecord[] => all.filter(row => matches[group](row) || opened[group]!.includes(decisionRecordKey(row)))
   const items = (group: keyof typeof matches): readonly ReactElement[] => rows(group).map(row => h('article', { key: decisionRecordKey(row), 'data-decision-key': props.view.sessionId + ':' + row.workflowId + ':' + row.decisionId },
-    h(DecisionReadingItem, { decision: row, records, template: props.template, updated: !matches[group](row), edit: props.edit === undefined ? undefined : () => props.edit!(row),
+    h(DecisionReadingItem, { decision: row, records, decisionOnly: props.view.policy.decisionOnly, template: props.template, updated: !matches[group](row), edit: props.edit === undefined ? undefined : () => props.edit!(row),
       onOpen: (open: boolean) => setOpened(current => { const key = decisionRecordKey(row), keys = current[group]!; return { ...current, [group]: open ? [...new Set([...keys, key])] : keys.filter(item => item !== key) } }) })))
   return h('div', { style: { minWidth: 0, textAlign: 'left' } },
     h('section', { 'aria-label': '待你裁决' }, h('h4', { style: { fontSize: '14px', margin: '12px 0 6px' } }, '待你裁决 ' + countText(records.summary.pendingUserDecisionCount)),
       decisionSummaryMismatch('待你裁决', records.summary.pendingUserDecisionCount, all.filter(isPendingUserDecision).length),
       rows('pending').length ? items('pending') : h('p', { style: { fontSize: '12px', color: decisionSecondary } }, '本次授权账本未返回待你裁决事项；不从空明细重算摘要计数。')),
-    h('section', { 'aria-label': '记录核对' }, h('h4', { style: { fontSize: '14px', margin: '12px 0 6px' } }, '记录核对'), recordCheckFacts(records), items('check')),
-    h('details', { 'aria-label': '其他裁决记录' }, h('summary', { style: { fontSize: '13px', color: decisionSecondary, cursor: 'pointer' } }, '其他裁决记录（不是待你裁决） · ' + all.filter(matches.other).length + ' 条'), items('other')))
+    props.view.policy.decisionOnly ? null : h('section', { 'aria-label': '记录核对' }, h('h4', { style: { fontSize: '14px', margin: '12px 0 6px' } }, '记录核对'), recordCheckFacts(records), items('check')),
+    props.view.policy.decisionOnly ? null : h('details', { 'aria-label': '其他裁决记录' }, h('summary', { style: { fontSize: '13px', color: decisionSecondary, cursor: 'pointer' } }, '其他裁决记录（不是待你裁决） · ' + all.filter(matches.other).length + ' 条'), items('other')))
 }
 function decisionReadingIdentity(view: ClientSessionSnapshot): string {
   const scope = view.records?.scope
@@ -1458,7 +1475,7 @@ function inputDecisionDetails(view: ClientSessionSnapshot, category: 'pending' |
     category === 'awaiting' ? recordCheckFacts(records) : decisionSummaryMismatch('待你裁决', records.summary.pendingUserDecisionCount, uniqueDecisionRecords(records.decisions).filter(isPendingUserDecision).length),
     decisions.map(decision => {
       const key = decisionRecordKey(decision)
-      return h(DecisionReadingItem, { key, decision, records, template, open: disclosure?.expanded.includes(key),
+      return h(DecisionReadingItem, { key, decision, records, decisionOnly: view.policy.decisionOnly, template, open: disclosure?.expanded.includes(key),
         ...(disclosure === undefined ? {} : { onOpen: (open: boolean) => disclosure.toggle(key, open) }),
         updated: category === 'pending' ? !isPendingUserDecision(decision) : !(isAwaitingImplementation(decision) || isNonUserPending(decision)) })
     }))
@@ -1466,9 +1483,10 @@ function inputDecisionDetails(view: ClientSessionSnapshot, category: 'pending' |
 // One explicit navigation selection per plugin activation; no business content, polling or Session retention.
 interface NotificationReadingValue { readonly sessionId: string | null; readonly scope: string | null; readonly key: string | null; readonly identity: string | null; readonly summaryIdentity: string | null }
 interface NotificationReading { readonly getSnapshot: () => NotificationReadingValue; readonly subscribe: (listener: () => void) => () => void; readonly select: (view: ClientSessionSnapshot | null, key: string | null) => void }
-function summaryReadingIdentity(view: Pick<ClientSessionSnapshot, 'sessionId' | 'instance' | 'caller'>): string {
+function summaryReadingIdentity(view: Pick<SessionSummary, 'sessionId' | 'instance' | 'caller' | 'policy'>): string {
   const i = view.instance, c = view.caller
-  return JSON.stringify([view.sessionId, i.instrumentInstanceId, i.ownerSessionId, i.controlWorkspaceId, c.kind, c.principalId, c.sessionId])
+  // A lightweight mode change invalidates older full views, open panels and draft actions.
+  return JSON.stringify([view.sessionId, i.instrumentInstanceId, i.ownerSessionId, i.controlWorkspaceId, c.kind, c.principalId, c.sessionId, view.policy.decisionOnly === true])
 }
 function notificationReadingIdentity(view: ClientSessionSnapshot): string {
   return JSON.stringify([summaryReadingIdentity(view), view.policyGrants.revision])
@@ -1623,11 +1641,12 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   // Render-time fencing prevents even one stale frame on a new Session/instance or an unreadable/gated view.
   // Healthy refresh keeps selection/DOM. Only removal of a focused trigger or explicit close repairs focus.
   const identity = JSON.stringify([key, props.sessionId, observer.sessionId, shown, view === null ? null : decisionReadingIdentity(view), view?.policy.extensionEnabled, view?.policy.workspaceEnabled,
-    view !== null && inputWindows(view) !== null, view?.team?.role ?? null])
+    view !== null && !view.policy.decisionOnly && inputWindows(view) !== null, view?.team?.role ?? null])
   const [localReading, setLocalReading] = useState<InputReadingPosition | null>(null)
   const { reading, setReading } = props.readingControl ?? { reading: localReading, setReading: setLocalReading }
   const [regionPrefix] = useState(() => props.readingControl?.regionId ?? 'mattpocock-input-details-' + ++nextInputDisclosureId)
   const records = view === null ? null : inputRecords(view)
+  const decisionOnly = view?.policy.decisionOnly === true
   const pending = records?.summary.pendingUserDecisionCount
   const policy = view?.ownerDecisionPolicy
   const policyActive = policy?.status === 'active'
@@ -1707,7 +1726,7 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     removedFocus.current = null; closeFocus.current = null
     if (!shown || view === null || props.summaryAvailable === false) return
     const category = closing?.identity === identity ? closing.category : null
-    const target = category === null
+    const target = decisionOnly && (category !== null || removed === identity && pending === 0) ? '[data-input-entrance="pending"]' : category === null
       ? removed === identity && pending === 0 ? selected === 'pending' || selected === 'awaiting' ? '[aria-label="切换到裁决"]' : '[data-input-entrance="T"]' : null
       : '[data-input-entrance="' + (category === 'pending' && pending === 0 || category === 'awaiting' ? 'T' : category) + '"]'
     if (target !== null) root.current?.querySelector<HTMLElement>(target)?.focus({ preventScroll: true })
@@ -1730,10 +1749,10 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
     recoveringOpening ? h('div', { style: { display: 'flex', gap: 12 } },
       h('button', { type: 'button', style: inputTextButtonStyle, disabled: retrying || props.inputPending === true, onClick: retryOpening }, '重试读取详情'),
       h('button', { type: 'button', style: inputTextButtonStyle, onClick: () => { if (mayActOnOpening()) clearOpening?.() } }, '取消打开详情')) : null)
-  const teamHint = teamInputHint(view.team)
+  const teamHint = teamInputHint(view.team, decisionOnly)
   if (teamHint !== null) return h('section', { ref: root, tabIndex: -1, 'aria-label': '协作进度摘要', style: inputSummaryStyle },
     h('p', { role: 'status' }, teamHint), props.readingControl?.returnToCompact ? h('button', { type: 'button', onClick: props.readingControl.returnToCompact, style: inputTextButtonStyle }, '返回轻量摘要') : null)
-  const workflowProjection = records === null ? null : inputSummaryWorkflows(records)
+  const workflowProjection = decisionOnly || records === null ? null : inputSummaryWorkflows(records)
   const workflows = workflowProjection?.workflows ?? []
   // Collapsing without an enabled details entrance would make the omitted rows unreachable.
   const identityOfView = summaryReadingIdentity(view)
@@ -1765,14 +1784,14 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
   }
   return h('section', { ref: root, tabIndex: -1, 'aria-label': '协作进度摘要', style: inputSummaryStyle },
     h('div', { 'aria-label': '常驻协作提醒', style: { flexShrink: 0, width: '100%' } },
-      records === null ? diagnostic('任务引用与旧票报告未知') : h('span', null, '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + countText(records.summary.totalTickets) + '（业务报告） · ' + countingScopeText(records.summary.countingScope)),
+      decisionOnly ? null : records === null ? diagnostic('任务引用与旧票报告未知') : h('span', null, '任务引用 ' + taskReferenceCount(records) + ' · 旧票 ' + countText(records.summary.totalTickets) + '（业务报告） · ' + countingScopeText(records.summary.countingScope)),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
-        pending === 0 ? h('button', { type: 'button', 'aria-label': '裁决设置', 'aria-expanded': selected === 'pending', 'aria-controls': regionPrefix, style: { ...inputTextButtonStyle, color: decisionSecondary }, onClick: () => selected === 'pending' ? close() : select('pending') }, '裁决设置') : entrance('pending', '待你裁决 ' + countText(pending)),
-        windowEntrance('T'), team === undefined ? windowEntrance('S') : entrance('M', teamDeliveryText(team)),
+        pending === 0 ? h('button', { type: 'button', 'data-input-entrance': decisionOnly ? 'pending' : undefined, 'aria-label': '裁决设置', 'aria-expanded': selected === 'pending', 'aria-controls': regionPrefix, style: { ...inputTextButtonStyle, color: decisionSecondary }, onClick: () => selected === 'pending' ? close() : select('pending') }, '裁决设置') : entrance('pending', '待你裁决 ' + countText(pending)),
+        decisionOnly ? null : windowEntrance('T'), decisionOnly ? null : team === undefined ? windowEntrance('S') : entrance('M', teamDeliveryText(team)),
         policyActive ? h('span', { key: 'recommendation-policy', 'data-recommendation-policy': 'active', title: '推荐支持预授权已启用' + (policy?.expiresAt === null ? ' · 持续生效' : ''), 'aria-label': '推荐支持预授权已启用' + (policy?.expiresAt === null ? '（持续生效）' : ''), style: { color: 'var(--dsw-alias-state-success-primary, #2f855a)', fontWeight: 600, whiteSpace: 'nowrap' } }, '推荐支持 启用') : null,
-        pending === 0 && needsRecordCheck(records) ? entrance('awaiting', '记录核对', true) : null,
+        !decisionOnly && pending === 0 && needsRecordCheck(records) ? entrance('awaiting', '记录核对', true) : null,
         props.readingControl?.returnToCompact ? h('button', { type: 'button', style: inputTextButtonStyle, onClick: props.readingControl.returnToCompact }, '返回轻量摘要') : null)),
-    h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%', minHeight: 0 } },
+    decisionOnly ? null : h('div', { 'aria-label': '工作流进度', style: { maxHeight: '96px', overflowY: 'auto', width: '100%', minHeight: 0 } },
       workflowProjection?.markerCoverageIncomplete ? diagnostic('任务标记未知：当前授权引用覆盖不完整。') : null,
       ...visible.flatMap(workflow => workflow.markerCounts === null || workflow.referenceCount !== null && workflow.referenceCount > 0
         ? [workflowReferenceSummaryLine(workflow.workflowId, workflow.referenceCount, countText(workflow.ticketCount), workflow.markerCounts),
@@ -1793,14 +1812,15 @@ export function ObservedInputSummary(props: PropsRuntime<'conversation.input.doc
       hidden: selected === null, style: { width: '100%', minWidth: 0, maxHeight: 'min(320px, 35vh)', overflowY: 'auto', textAlign: 'left' },
     }, selected === null ? null : h('div', null,
       h('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', borderBottom: decisionBorder, padding: '4px 0' } },
-        h('nav', { 'aria-label': '协作详情导航', style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
+        decisionOnly && rightPanel && typeof pending === 'number' && pending > 0 ? h('button', { type: 'button', onClick: openDetails, style: inputTextButtonStyle }, '在右栏查看并答复') : null,
+        decisionOnly ? null : h('nav', { 'aria-label': '协作详情导航', style: { display: 'flex', flexWrap: 'wrap', gap: '12px' } },
           (['pending', 'T', team === undefined ? 'S' : 'M'] as const).map(category => {
             const active = selected === category || category === 'pending' && selected === 'awaiting'
             const label = category === 'pending' ? '裁决' : category === 'M' ? '成员' : category
             return h('button', { key: category, type: 'button', 'aria-label': '切换到' + label, 'aria-pressed': active,
               style: { ...inputTextButtonStyle, color: INPUT_DISCLOSURES[category].color, fontWeight: active ? 700 : 400 }, onClick: () => select(category) }, (active ? '✓ ' : '') + label)
           })),
-        (selected === 'pending' || selected === 'awaiting') && needsRecordCheck(records) ? entrance('awaiting', '记录核对') : null,
+        !decisionOnly && (selected === 'pending' || selected === 'awaiting') && needsRecordCheck(records) ? entrance('awaiting', '记录核对') : null,
         h('span', { style: { flex: 1 } }),
         h(Button, { variant: 'ghost', 'aria-label': '关闭详情', onClick: close }, '关闭详情')),
       selected === 'T' ? inputTicketDetails(view) : selected === 'S' || selected === 'M' ? h('div', null,
@@ -1841,11 +1861,11 @@ function TeamMembers({ team }: { readonly team: NonNullable<Extract<ClientSessio
 
 /** Explicit user answer; the Host RPC derives the real author, never the command. */
 export function decisionAnswerCommand(records: InstrumentSnapshot, decision: DecisionRecord, answer: string, status: string,
-  pending: boolean, awaitingImplementation: boolean, operationId: string): InstrumentCommand {
+  pending: boolean, awaitingImplementation: boolean | undefined, operationId: string): InstrumentCommand {
   if (!answer.trim() || !status.trim()) throw new Error('Answer and user-selected status are required')
   return { operationId, expectedRevision: records.businessRevision, workflowId: decision.workflowId,
     action: 'put-decision', decisionId: decision.decisionId,
-    value: { question: decision.value.question, status, result: answer, pending, awaitingImplementation } }
+    value: { question: decision.value.question, status, result: answer, pending, ...(awaitingImplementation === undefined ? {} : { awaitingImplementation }) } }
 }
 
 /** Compatibility disposition is an authored context append, never a synthetic user answer. */
@@ -1877,7 +1897,7 @@ function decisionCloseoutCommand(records: InstrumentSnapshot, decision: Decision
       ...(changes.pending === 'keep' ? {} : { pending: changes.pending === 'true' }),
       ...(changes.awaiting === 'keep' ? {} : { awaitingImplementation: changes.awaiting === 'true' }) } }
 }
-function DecisionEditor(props: { readonly decision: DecisionRecord; readonly records: InstrumentSnapshot;
+function DecisionEditor(props: { readonly decision: DecisionRecord; readonly decisionOnly: boolean; readonly records: InstrumentSnapshot;
   readonly sessionId: string; readonly remote: ControlsRemote; readonly refresh: () => Promise<void> }): ReactElement {
   const [base, setBase] = useState({ records: props.records, decision: props.decision })
   const [answer, setAnswer] = useState('')
@@ -1889,20 +1909,22 @@ function DecisionEditor(props: { readonly decision: DecisionRecord; readonly rec
   const [closeoutPending, setCloseoutPending] = useState<DecisionFlagEdit>('keep')
   const [closeoutAwaiting, setCloseoutAwaiting] = useState<DecisionFlagEdit>('keep')
   const [status, setStatus] = useState(props.decision.value.status)
-  const [pending, setPending] = useState(props.decision.value.pending ?? false)
+  const [pending, setPending] = useState(props.decisionOnly ? false : props.decision.value.pending ?? false)
   const [awaiting, setAwaiting] = useState(props.decision.value.awaitingImplementation ?? false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const closeoutContext = decisionCloseoutContext(base.decision, closeoutNote, closeoutSources)
   const closeoutContextError = decisionCloseoutContextError(closeoutContext)
+  const noLongerPending = props.decisionOnly && !isPendingUserDecision(props.decision)
   const save = async (): Promise<void> => {
+    if (noLongerPending) return
     setBusy(true); setMessage(null)
     try {
       const command = intent === 'closeout' ? decisionCloseoutCommand(base.records, base.decision, closeoutNote, closeoutReferences, closeoutSources,
         { status: closeoutStatus, pending: closeoutPending, awaiting: closeoutAwaiting }, crypto.randomUUID())
-        : decisionAnswerCommand(base.records, base.decision, answer, status, pending, awaiting, crypto.randomUUID())
+        : decisionAnswerCommand(base.records, base.decision, answer, status, pending, props.decisionOnly ? undefined : awaiting, crypto.randomUUID())
       remoteValue(await props.remote.applyInstrument(props.sessionId, command))
-      setMessage(intent === 'closeout' ? '已登记核账处置（作者声明）；未替代用户答复或证明任务完成。' : '已记录你的裁决；待落实标记按你的明确选择保存。')
+      setMessage(intent === 'closeout' ? '已登记核账处置（作者声明）；未替代用户答复或证明任务完成。' : props.decisionOnly ? '已记录你的裁决。' : '已记录你的裁决；待落实标记按你的明确选择保存。')
       await props.refresh()
     } catch (error) { setMessage(errorText(error)) } finally { setBusy(false) }
   }
@@ -1912,11 +1934,11 @@ function DecisionEditor(props: { readonly decision: DecisionRecord; readonly rec
   return h('article', { style: { borderBottom: '1px solid currentColor', padding: '12px 0' } },
     h('h4', null, props.decision.value.question),
     h(DecisionRecommendationProvenance, { row: props.decision }),
-    h('p', null, props.decision.workflowId + ' · ' + props.decision.value.status + (props.decision.value.pending ? ' · 未解决' : '') + (props.decision.value.awaitingImplementation ? ' · 原待落实标记' : '')),
+    props.decisionOnly ? null : h('p', null, props.decision.workflowId + ' · ' + props.decision.value.status + (props.decision.value.pending ? ' · 未解决' : '') + (props.decision.value.awaitingImplementation ? ' · 原待落实标记' : '')),
     decisionLongText('背景', props.decision.value.context),
     props.decision.value.recommendation ? h('p', null, '建议：' + props.decision.value.recommendation) : null,
     props.decision.value.impact ? h('p', null, '影响：' + props.decision.value.impact) : null,
-    h('label', { style: { display: 'block', margin: '10px 0' } }, '保存意图', h('select', { 'aria-label': '保存意图', value: intent, disabled: busy, onChange: (event: ChangeEvent<HTMLSelectElement>) => { setIntent(event.target.value as 'answer' | 'closeout'); setMessage(null) } },
+    props.decisionOnly ? null : h('label', { style: { display: 'block', margin: '10px 0' } }, '保存意图', h('select', { 'aria-label': '保存意图', value: intent, disabled: busy, onChange: (event: ChangeEvent<HTMLSelectElement>) => { setIntent(event.target.value as 'answer' | 'closeout'); setMessage(null) } },
       h('option', { value: 'answer' }, '记录用户答复'), h('option', { value: 'closeout' }, '登记核账处置'))),
     intent === 'answer' ? props.decision.value.options?.map(option => h(Button, { key: option.key, type: 'button', disabled: busy, onClick: () => setAnswer(option.label) }, option.label)) : null,
     decisionLongText('已记录结果', decisionResultText(props.decision.value.result)),
@@ -1933,15 +1955,15 @@ function DecisionEditor(props: { readonly decision: DecisionRecord; readonly rec
         '拼接后背景 ' + closeoutContext.length + ' / ' + DECISION_CONTEXT_TEXT_LIMIT + ' 字符；原背景 ' + (base.decision.value.context?.length ?? 0) + ' 字符原样保留。' + (closeoutContextError ?? '')),
       h(Button, { disabled: busy || !closeoutNote.trim() || closeoutContextError !== null, onClick: () => { void save() } }, '登记核账处置'))
     : h('div', null,
-      h('label', null, '你的裁决', h('textarea', { 'aria-label': '用户答复', value: answer, disabled: busy, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => setAnswer(event.target.value) })),
-      h('label', null, '保存状态（任务自定义）', h('input', { value: status, disabled: busy, onChange: (event: ChangeEvent<HTMLInputElement>) => setStatus(event.target.value) })),
-      h('label', null, h('input', { type: 'checkbox', checked: pending, disabled: busy, onChange: (event: ChangeEvent<HTMLInputElement>) => setPending(event.target.checked) }), '仍 pending'),
-      h('label', null, h('input', { type: 'checkbox', checked: awaiting, disabled: busy, onChange: (event: ChangeEvent<HTMLInputElement>) => setAwaiting(event.target.checked) }), '保留原待落实标记（不代表已经用户裁决）'),
-      h(Button, { disabled: busy || !answer.trim() || !status.trim(), onClick: () => { void save() } }, '按明确选择记录裁决')),
-    h('button', { type: 'button', disabled: busy, onClick: () => { setBase({ records: props.records, decision: props.decision }); setAnswer(''); setIntent('answer'); setCloseoutNote(''); setCloseoutReferences(''); setCloseoutSources(decisionSourceTranscription(props.decision)); setCloseoutStatus(''); setCloseoutPending('keep'); setCloseoutAwaiting('keep'); setStatus(props.decision.value.status); setPending(props.decision.value.pending ?? false); setAwaiting(props.decision.value.awaitingImplementation ?? false); setMessage(null) } }, '重新读取事项（丢弃草稿）'),
+      h('label', null, '你的裁决', h('textarea', { 'aria-label': '用户答复', autoFocus: props.decisionOnly, value: answer, disabled: busy, onChange: (event: ChangeEvent<HTMLTextAreaElement>) => setAnswer(event.target.value) })),
+      h('label', null, props.decisionOnly ? '裁决状态' : '保存状态（任务自定义）', h('input', { value: status, disabled: busy, onChange: (event: ChangeEvent<HTMLInputElement>) => setStatus(event.target.value) })),
+      h('label', null, h('input', { type: 'checkbox', checked: pending, disabled: busy, onChange: (event: ChangeEvent<HTMLInputElement>) => setPending(event.target.checked) }), props.decisionOnly ? '保存后仍待你裁决' : '仍 pending'),
+      props.decisionOnly ? null : h('label', null, h('input', { type: 'checkbox', checked: awaiting, disabled: busy, onChange: (event: ChangeEvent<HTMLInputElement>) => setAwaiting(event.target.checked) }), '保留原待落实标记（不代表已经用户裁决）'),
+      h(Button, { disabled: busy || noLongerPending || !answer.trim() || !status.trim(), onClick: () => { void save() } }, '按明确选择记录裁决')),
+    h('button', { type: 'button', disabled: busy, onClick: () => { setBase({ records: props.records, decision: props.decision }); setAnswer(''); setIntent('answer'); setCloseoutNote(''); setCloseoutReferences(''); setCloseoutSources(decisionSourceTranscription(props.decision)); setCloseoutStatus(''); setCloseoutPending('keep'); setCloseoutAwaiting('keep'); setStatus(props.decision.value.status); setPending(props.decisionOnly ? false : props.decision.value.pending ?? false); setAwaiting(props.decision.value.awaitingImplementation ?? false); setMessage(null) } }, '重新读取事项（丢弃草稿）'),
     diagnostic('草稿业务修订 ' + base.records.businessRevision + '；背景刷新不会升级保存修订。'),
     message === null ? null : diagnostic(message),
-    h(DecisionTechnicalDetails, { label: '来源历史（不是当前状态）', value: props.decision.history }))
+    props.decisionOnly ? null : h(DecisionTechnicalDetails, { label: '来源历史（不是当前状态）', value: props.decision.history }))
 }
 
 type DetailsProps = PropsRuntime<'sidebar.right.pane.tab'> & SessionFace & { readonly remote: ControlsRemote }
@@ -1963,7 +1985,7 @@ export function Details(props: DetailsProps & { readonly summaryIdentity?: strin
   if (current?.policy.collaborationEnabled !== true) return null
   const view = current
   if (!view.policy.display.rightPanel) return h('section', { style: panelStyle }, diagnostic('右侧显示已关闭；账本和模型消费不受影响。'))
-  const hint = teamInputHint(view.team)
+  const hint = teamInputHint(view.team, view.policy.decisionOnly)
   if (hint !== null) return h('section', { style: panelStyle, 'aria-label': '协作详情' }, diagnostic(hint))
   const records = inputRecords(view)
   const decisions = records === null || !Array.isArray(records.decisions) ? [] : uniqueDecisionRecords(records.decisions)
@@ -1976,8 +1998,12 @@ export function Details(props: DetailsProps & { readonly summaryIdentity?: strin
   const reader = selectedDecision === undefined || records === null ? null : h('section', { key: 'decision-reader', 'aria-label': '裁决阅读与编辑' },
     h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } }, h('h4', { style: { fontSize: '14px', margin: 0 } }, '裁决阅读与编辑'),
       h(Button, { variant: 'ghost', size: 'sm', onClick: () => setReading({ identity: readIdentity, key: null }) }, '关闭阅读')),
-    diagnostic('当前分类：' + (isPendingUserDecision(selectedDecision) ? '待你裁决' : isAwaitingImplementation(selectedDecision) || isNonUserPending(selectedDecision) ? '记录核对（已更新）' : '其他 / 已解决（已更新）') + '；分类变化不关闭阅读。'),
-    h(DecisionEditor, { key: readIdentity + ':' + decisionRecordKey(selectedDecision), decision: selectedDecision, records, sessionId: props.sessionId, remote: props.remote, refresh: observer.refresh }))
+    view.policy.decisionOnly ? isPendingUserDecision(selectedDecision) ? null : diagnostic('此事项已不再待你裁决。') : diagnostic('当前分类：' + (isPendingUserDecision(selectedDecision) ? '待你裁决' : isAwaitingImplementation(selectedDecision) || isNonUserPending(selectedDecision) ? '记录核对（已更新）' : '其他 / 已解决（已更新）') + '；分类变化不关闭阅读。'),
+    h(DecisionEditor, { key: readIdentity + ':' + decisionRecordKey(selectedDecision), decision: selectedDecision, decisionOnly: view.policy.decisionOnly, records, sessionId: props.sessionId, remote: props.remote, refresh: observer.refresh }))
+  const queue = h(DecisionQueues, { key: readIdentity, view, template: decisionTemplateAccess({ ...props, observer }, view, 'rightPanel'), edit: (decision: DecisionRecord) => setReading({ identity: readIdentity, key: decisionRecordKey(decision) }) })
+  if (view.policy.decisionOnly) return h('section', { key: readIdentity, style: panelStyle, 'aria-label': '裁决详情' },
+    h(Button, { type: 'button', variant: 'ghost', onClick: () => { void observer.refresh() } }, '刷新裁决'),
+    queue, reader, h(OwnerDecisionPolicyPanel, { view, observer, source: props.recommendationPolicy, display: 'rightPanel' }))
   return h('section', { key: readIdentity, style: panelStyle, 'aria-label': '协作详情' },
     h('h3', null, '协作 · ' + view.instance.ownerSessionId),
     h(OwnerDecisionPolicyPanel, { view, observer, source: props.recommendationPolicy, display: 'rightPanel' }),
@@ -1990,7 +2016,7 @@ export function Details(props: DetailsProps & { readonly summaryIdentity?: strin
       records.workflows.map(workflow => h('section', { key: workflow.workflowId }, h('h4', null, workflow.value.title),
         workflow.value.axes.map(axis => h('div', { key: axis.axisKey }, h('p', null, axis.label + ' · ' + axis.counting), axis.statuses.map(status => h('span', { key: status.statusKey, title: status.meaning ?? undefined }, status.label + ' ')))),
         records.tickets.filter(ticket => ticket.workflowId === workflow.workflowId).map(ticket => h('article', { key: ticket.localTicketId }, h('strong', null, ticket.value.title), pretty(ticket.value))))),
-      h(DecisionQueues, { key: readIdentity, view, template: decisionTemplateAccess({ ...props, observer }, view, 'rightPanel'), edit: (decision: DecisionRecord) => setReading({ identity: readIdentity, key: decisionRecordKey(decision) }) })),
+      queue),
     reader,
     view.team?.role === 'lead' ? h('div', null, h('h4', null, 'T 票窗口与负责中成员'), inputTicketDetails(view), h(TeamMembers, { team: view.team }),
       h('details', null, h('summary', null, 'S 在跑诊断与窗口技术数据'), h(WindowProjection, { view })))
@@ -2011,7 +2037,7 @@ export function CollaborationTabTitle(props: PropsRuntime<'sidebar.right.pane.ta
   const tab = props.useTabInfo().tab
   const silent = observation.status === 'ready' && observation.value.sessionId === props.sessionId && observation.value.policy.collaborationEnabled === false
   useEffect(() => { if (silent && !tab.signal.aborted) tab.actions.close() }, [silent, tab.actions, tab.signal])
-  return permitsCollaboration(observation, props.sessionId) ? h('span', null, '协作') : null
+  return permitsCollaboration(observation, props.sessionId) ? h('span', null, observation.value.policy.decisionOnly ? '待你裁决' : '协作') : null
 }
 
 function bindingRows(view: ClientSessionSnapshot): readonly WorktreeBindingCurrent[] | null {
@@ -2378,7 +2404,8 @@ function BadgeContent(props: { readonly observer: SummaryObserver; readonly poli
   useEffect(() => active ? props.observer.retain() : undefined, [props.observer, active])
   if (observation.status !== 'ready' || observation.value.policy.collaborationEnabled !== true || !observation.value.policy.display.sessionList) return null
   const count = observation.value.records?.summary.pendingUserDecisionCount
-  return count === undefined ? h('span', { title: '协作提醒未知' }, '?') : count === 0 ? null : h('span', { title: '待用户裁决 ' + count, 'aria-label': '待用户裁决 ' + count, style: { display: 'inline-block', maxWidth: '16px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, String(count))
+  const label = observation.value.policy.decisionOnly ? '待你裁决' : '待用户裁决'
+  return count === undefined ? h('span', { title: observation.value.policy.decisionOnly ? '待你裁决未知' : '协作提醒未知' }, '?') : count === 0 ? null : h('span', { title: label + ' ' + count, 'aria-label': label + ' ' + count, style: { display: 'inline-block', maxWidth: '16px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, String(count))
 }
 
 export function decodeWorkspaces(value: unknown): readonly WorkspaceChoice[] {
@@ -2404,9 +2431,14 @@ export function ObservedSettingsInspection(props: { readonly sessionId: string; 
   const { observer, key } = useStableObservation(props.observer)
   const observation = useObservation(observer)
   if (observer.sessionId !== props.sessionId || (observation.status === 'ready' && observation.value.sessionId !== props.sessionId)) return diagnostic('会话选择与观察归属不一致；状态未知。')
+  const supervision = props.remote ? h(SupervisionHistory, { remote: props.remote, sessionId: props.sessionId }) : null
   if (observation.status !== 'ready') return h('section', { key, 'aria-label': '设置页会话仪器', style: { maxHeight: '50vh', overflow: 'auto' } }, diagnostic(props.sessionId + ' · 仪器状态未知：' + (observation.error ?? '读取中')),
-    h('button', { type: 'button', onClick: () => { void observer.refresh() } }, '重新读取所选会话'))
+    h('button', { type: 'button', onClick: () => { void observer.refresh() } }, '重新读取所选会话'), observation.error === null ? null : supervision)
   const view = observation.value
+  const hint = teamInputHint(view.team, view.policy.decisionOnly)
+  if (hint !== null) return diagnostic(hint)
+  if (view.policy.decisionOnly) return h('section', { key: JSON.stringify([key, decisionReadingIdentity(view)]), 'aria-label': '设置页裁决记录', style: { maxHeight: '50vh', overflow: 'auto' } },
+    h(Button, { type: 'button', variant: 'ghost', onClick: () => { void observer.refresh() } }, '刷新所选会话'), h(DecisionQueues, { view }))
   return h('section', { key: JSON.stringify([key, decisionReadingIdentity(view)]), 'aria-label': '设置页会话仪器', style: { maxHeight: '50vh', overflow: 'auto' } },
     h('h4', null, '所选会话 ' + props.sessionId + ' · 当前投影与显式登记'),
     diagnostic('实例 ' + view.instance.instrumentInstanceId + ' · 主会话 ' + view.instance.ownerSessionId + ' · 真实调用者 ' + view.caller.kind + ':' + view.caller.principalId),
@@ -2419,7 +2451,7 @@ export function ObservedSettingsInspection(props: { readonly sessionId: string; 
     props.remote ? h(WorktreeBindingsPanel, { key: props.sessionId + ':bindings', view, remote: props.remote, refresh: observer.refresh }) : null,
     h('details', null, h('summary', null, '旧资源记录（仅只读）'), ResourceProjection({ view })),
     props.remote ? h(HistoryPanel, { key: props.sessionId + ':history', sessionId: props.sessionId, instance: view.instance, remote: props.remote, refresh: observer.refresh }) : null,
-    h('h4', null, '能力、健康观测与有效策略'), diagnostic('能力与健康标签是宿主观测，不是操作许可或业务裁决。'), pretty({ capabilities: view.capabilities, health: view.health, policy: view.policy }))
+    h('h4', null, '能力、健康观测与有效策略'), diagnostic('能力与健康标签是宿主观测，不是操作许可或业务裁决。'), pretty({ capabilities: view.capabilities, health: view.health, policy: view.policy }), supervision)
 }
 // Settings-only composition: public primitives keep their native control/focus styling.
 const settingsBorder = '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))'
@@ -2442,11 +2474,31 @@ function settingsState(text: string, tone: 'accent' | 'warning' | 'muted' = 'mut
   return h('span', { style: { fontWeight: 600, color: tone === 'warning' ? settingsWarning : tone === 'accent' ? settingsAccent : settingsSecondary } }, text)
 }
 const FEATURE_LABELS = { binding: '工作树绑定', lifecycle: '子代理生命周期观测', windows: '任务与子代理参考窗口', ticketProgress: '任务票进度', pendingDecisions: '待裁决事项' } satisfies Record<typeof FEATURE_NAMES[number], string>
+const TOOL_LABELS = {
+  record: ['协作记录', '读写任务与裁决，提供完整协作摘要。'],
+  window: ['任务窗口', '为任务占用、释放或重新申请参考名额。'],
+  assign: ['任务分配', '指定子代理可以查看和处理的任务。'],
+  delegate: ['托管委派', '创建受管子代理，需在插件中另行开启。'],
+  worktree: ['工作树登记', '查看或更新绑定和观测记录。'],
+  resource: ['资源查询', '只读查询指定的旧资源。'],
+  history: ['历史记录', '查询或按权限清理协作历史。'],
+  controls: ['协作配置', '按已有权限读取或保存协作设置。'],
+  audit: ['监督记录', '读取监督结果，需另外开启交付监督。'],
+  team: ['团队协作', '查询整票分工、关联任务或报告进展。需启用原生 Team，仍受角色权限限制。'],
+} satisfies Record<ToolName, [string, string]>
+const TOOL_GROUPS = [
+  { title: '记录与查阅', names: ['record', 'history', 'resource'] },
+  { title: '任务与委派', names: ['window', 'assign', 'delegate', 'team'] },
+  { title: '工作区与监督', names: ['worktree', 'controls', 'audit'] },
+] as const satisfies readonly { title: string; names: readonly ToolName[] }[]
+function toolField(name: ToolName): `tools.${ToolName}` { return `tools.${name}` }
+const FULL_MODE_FIELDS: readonly PolicyField[] = ['binding.enabled', 'lifecycle.enabled', 'windows.enabled', 'windows.ticketWindowSize', 'windows.runningSubagentLimit', 'ticketProgress.enabled', 'pendingDecisions.enabled', ...TOOL_NAMES.map(toolField)]
 const DISPLAY_LABELS = { header: '会话标题栏', inputSummary: '输入区摘要', rightPanel: '右侧协作面板', sessionList: '会话列表提醒', timeline: '工具记录标注' } satisfies Record<typeof DISPLAY_NAMES[number], string>
 const CAPACITY_LABELS = { ticketWindowSize: '任务票参考上限（T）', runningSubagentLimit: '运行中子代理参考上限（S）' }
 const SOURCE_LABELS = { workspace: '工作区覆盖', global: '全局默认', 'safe-initial': '安全初始值' } satisfies Record<EffectivePolicy['sources'][PolicyField], string>
 const POLICY_FIELD_LABELS: Readonly<Record<PolicyField | 'extensionEnabled' | 'collaborationEnabled', string>> = {
-  extensionEnabled: '协作管理总闸（全局）', collaborationEnabled: '实际生效的协作管理', 'workspace.enabled': '本工作区协作管理', 'skills.enabled': '本工作区技能分发', 'binding.enabled': FEATURE_LABELS.binding, 'lifecycle.enabled': FEATURE_LABELS.lifecycle,
+  ...Object.fromEntries(TOOL_NAMES.map(name => [toolField(name), '模型工具 · ' + TOOL_LABELS[name][0]])) as Record<`tools.${ToolName}`, string>,
+  extensionEnabled: '协作管理总闸（全局）', collaborationEnabled: '实际生效的协作管理', 'workspace.enabled': '本工作区协作管理', 'workspace.decisionOnly': '协作管理模式', 'skills.enabled': '本工作区技能分发', 'binding.enabled': FEATURE_LABELS.binding, 'lifecycle.enabled': FEATURE_LABELS.lifecycle,
   'windows.enabled': FEATURE_LABELS.windows, 'ticketProgress.enabled': FEATURE_LABELS.ticketProgress, 'pendingDecisions.enabled': FEATURE_LABELS.pendingDecisions, 'pendingDecisions.interactionMode': '裁决交互偏好',
   'windows.ticketWindowSize': CAPACITY_LABELS.ticketWindowSize, 'windows.runningSubagentLimit': CAPACITY_LABELS.runningSubagentLimit,
   'display.header': DISPLAY_LABELS.header, 'display.inputSummary': DISPLAY_LABELS.inputSummary, 'display.rightPanel': DISPLAY_LABELS.rightPanel,
@@ -2454,21 +2506,80 @@ const POLICY_FIELD_LABELS: Readonly<Record<PolicyField | 'extensionEnabled' | 'c
 }
 function policyFeatureText(value: EffectivePolicy['features'][typeof FEATURE_NAMES[number]]): string {
   const state = ({ configured: '已配置（仅意图）', disabled: '未启用', unsupported: '条件不满足' } satisfies Record<typeof value.status, string>)[value.status]
-  const reasons = { 'extension-disabled': '全局总闸已关闭', 'workspace-disabled': '本工作区协作管理已关闭', 'skills-disabled': 'Matt Pocock Skills 已停用', 'feature-disabled': '此功能已关闭', 'workspace-unverified': '工作区未核验', 'window-capacity-unset': '参考上限未配置' } satisfies Record<Exclude<typeof value.reason, null>, string>
+  const reasons = { 'extension-disabled': '全局总闸已关闭', 'workspace-disabled': '本工作区协作管理已关闭', 'skills-disabled': 'Matt Pocock Skills 已停用', 'decision-only': '仅待你裁决模式', 'feature-disabled': '此功能已关闭', 'workspace-unverified': '工作区未核验', 'window-capacity-unset': '参考上限未配置' } satisfies Record<Exclude<typeof value.reason, null>, string>
   return state + (value.reason === null ? '' : ' · ' + reasons[value.reason])
 }
-function policyImpactText(value: unknown): string {
+function policyImpactText(value: unknown, field?: string): string {
+  if (field === 'workspace.decisionOnly' && typeof value === 'boolean') return value ? '仅待你裁决' : '完整协作'
+  if (value === 'decisions') return '裁决专用'
+  if (field === 'tools.record' && value === true) return '完整记录'
   if (typeof value === 'boolean') return value ? '启用' : '禁用'
   if (value === null) return '未配置'
   if (typeof value === 'number') return String(value)
   if (value === 'native-question') return '原生提问优先'
   if (value === 'async-decision') return '异步裁决优先'
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    const row = value as { readonly value: boolean | number | null | EffectivePolicy['features'][typeof FEATURE_NAMES[number]]; readonly source: EffectivePolicy['sources'][PolicyField] }
-    const label = row.value !== null && typeof row.value === 'object' ? policyFeatureText(row.value) : policyImpactText(row.value)
+    const row = value as { readonly value: PolicyLeafValue | null | EffectivePolicy['features'][typeof FEATURE_NAMES[number]]; readonly source: EffectivePolicy['sources'][PolicyField] }
+    const label = row.value !== null && typeof row.value === 'object' ? policyFeatureText(row.value) : policyImpactText(row.value, field)
     return label + '（' + (SOURCE_LABELS[row.source] ?? '未知来源') + '）'
   }
   return '未知（详见原始诊断）'
+}
+const settingsPane = { ...settingsGroup, padding: '0 16px' }
+const settingsStack = { display: 'grid', gap: '12px', minWidth: 0 }
+const settingsCaption = { color: settingsSecondary, fontSize: '12px', fontWeight: 400 }
+function settingsSummary(title: string, caption: string): ReactElement {
+  return h('summary', { tabIndex: 0, style: { cursor: 'pointer', padding: '13px 0', color: settingsAccent } },
+    h('span', { style: { display: 'inline-flex', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', width: 'calc(100% - 1.5em)', gap: '4px 12px', verticalAlign: 'middle' } },
+      h('strong', { style: { fontSize: '15px', fontWeight: 600, color: 'var(--dsw-alias-label-primary, CanvasText)' } }, title),
+      h('span', { style: settingsCaption }, caption)))
+}
+function ModelToolsSettings(props: { readonly preview: EffectivePolicy; readonly draft: PolicyIntent; readonly workspace: string | null; readonly busy: boolean; readonly update: (changes: readonly PolicyChange[]) => void }): ReactElement {
+  const { preview, draft, workspace, busy, update } = props
+  const tools = preview.tools
+  const count = TOOL_NAMES.filter(name => tools[name] !== false).length
+  const recordLabel = tools.record === 'decisions' ? '裁决专用' : tools.record ? '完整记录' : '无记录工具'
+  const reset = workspace === null ? '恢复默认' : '恢复继承'
+  const all = (value: boolean | undefined): void => update(TOOL_NAMES.map(name => [toolField(name), value]))
+  const row = (name: ToolName): ReactElement => {
+    const field = toolField(name), explicit = ownLeaf(draft, workspace, field)
+    const [label, hint] = TOOL_LABELS[name]
+    const selected = explicit === undefined ? 'inherit' : explicit === 'decisions' ? 'decisions' : explicit ? 'on' : 'off'
+    const tool = name === 'record' && tools.record === 'decisions' ? 'decision' : name
+    const description = name !== 'record' ? hint : tools.record === 'decisions'
+      ? '仅向主会话提供裁决工具与裁决摘要，不改变协作模式或其他工具。'
+      : tools.record ? hint : '不提供记录工具或自动摘要，不影响其他工具。'
+    return h('label', { key: name, style: { ...settingsField, alignItems: 'baseline', justifyContent: 'space-between' } },
+      h('span', { style: { flex: '1 1 220px', minWidth: 0 } },
+        h('strong', { style: { fontWeight: 600 } }, label),
+        h('code', { style: { ...settingsCaption, marginLeft: '8px' } }, 'mattpocock_' + tool),
+        h('span', { style: { ...settingsHint, display: 'block', margin: '2px 0 0' } }, description),
+        name === 'record' && tools.record === 'decisions' && !preview.features.pendingDecisions.requested
+          ? h('span', { style: { ...settingsCaption, color: settingsWarning } }, '新增裁决需在「功能与上限」中启用「待裁决事项」。') : null),
+      h('span', { style: { display: 'flex', gap: '6px 12px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', marginLeft: 'auto', minWidth: 0 } },
+        h('span', { style: settingsCaption }, SOURCE_LABELS[preview.sources[field]] + ' · ', settingsState(policyImpactText(tools[name], field), tools[name] ? 'accent' : 'muted')),
+        h('select', { style: settingsSelect, 'aria-label': '模型工具：' + label, value: selected, disabled: busy,
+          onChange: (event: ChangeEvent<HTMLSelectElement>) => {
+            const choice = event.target.value
+            update([[field, choice === 'inherit' ? undefined : choice === 'decisions' ? 'decisions' : choice === 'on']])
+          } },
+          h('option', { value: 'inherit' }, workspace === null ? '使用默认' : '继承全局'),
+          h('option', { value: 'on' }, name === 'record' ? '完整记录' : '启用'),
+          name === 'record' ? h('option', { value: 'decisions' }, '裁决专用') : null,
+          h('option', { value: 'off' }, '禁用'))))
+  }
+  return h('details', { 'aria-label': '模型工具', style: settingsPane },
+    settingsSummary('模型工具', '已选 ' + count + ' / ' + TOOL_NAMES.length + ' · ' + recordLabel + (preview.collaborationEnabled ? '' : ' · 协作未生效')),
+    h('div', { style: { paddingBottom: '12px' } },
+      h('p', { style: settingsHint }, '只决定提供给模型的工具，实际可用性仍取决于权限和额外开关。禁用工具不关闭观测或界面，也不阻止其他工具读取关联数据。'),
+      h('div', { style: { ...settingsActions, marginTop: 0, alignItems: 'center' } },
+        h(Button, { type: 'button', size: 'sm', variant: 'outline', disabled: busy, onClick: () => all(true) }, '全部启用（含完整记录）'),
+        h(Button, { type: 'button', size: 'sm', variant: 'outline', disabled: busy, onClick: () => all(false) }, '全部清空'),
+        h(Button, { type: 'button', size: 'sm', variant: 'ghost', disabled: busy, onClick: () => all(undefined) }, reset),
+        h('span', { style: settingsCaption }, workspace === null ? '仅修改全局默认，初始全部选中' : '仅修改本工作区的工具选择')),
+      TOOL_GROUPS.map(({ title, names }) => h('section', { key: title, 'aria-label': title },
+        h('h4', { style: { color: settingsAccent, margin: '16px 0 0', fontSize: '13px', fontWeight: 600 } }, title),
+        names.map(row)))))
 }
 function unsupportedSeatsDetails(): ReactElement {
   return h('details', null, h('summary', null, '显示限制（宿主暂未提供对应接口）'),
@@ -2483,13 +2594,16 @@ const SUPERVISION_DELIVERY_LABELS = { card: '仅卡片', 'card+agent-check': '�
 const SUPERVISION_SUSPICION_LABELS = { auto: '自动', off: '关闭程序嫌疑（定期审计仍运行）' } satisfies Record<SupervisionSettings['suspicionMode'], string>
 function supervisionNumber(value: unknown): number | undefined { return typeof value === 'number' ? value : undefined }
 
-export function SupervisionSettingsPanel(props: { readonly remote: ControlsRemote; readonly workspace: string | null }): ReactElement {
+export function SupervisionSettingsPanel(props: { readonly remote: ControlsRemote; readonly workspace: string | null; readonly hidden?: boolean }): ReactElement | null {
   const [saved, setSaved] = useState<SupervisionConfigSnapshot | null>(null)
   const [draft, setDraft] = useState<SupervisionConfigIntent | null>(null)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
+  // Defer the initial read, but retain independent unsaved settings across mode/scope changes.
+  const requested = !props.hidden || saved !== null
   useEffect(() => {
+    if (!requested) return
     let active = true
     setMessage(null)
     void Promise.resolve().then(() => props.remote.readSupervisionConfig()).then(result => {
@@ -2498,7 +2612,8 @@ export function SupervisionSettingsPanel(props: { readonly remote: ControlsRemot
       setSaved(snapshot); setDraft(supervisionIntentOf(snapshot))
     }).catch(error => { if (active) setMessage('交付监督配置不可用：' + errorText(error)) })
     return () => { active = false }
-  }, [props.remote, reload])
+  }, [props.remote, reload, requested])
+  if (props.hidden) return null
   if (saved === null || draft === null) return h('section', { 'aria-label': '交付监督配置', style: settingsCard },
     settingsHeading('交付监督', '进阶设置 · 独立于协作策略保存'), diagnostic('读取交付监督配置…'), message === null ? null : diagnostic(message),
     h(Button, { type: 'button', onClick: () => setReload(value => value + 1) }, '重新读取监督配置'))
@@ -2667,12 +2782,13 @@ function RecommendationSettings(props: RecommendationPolicyFace & { readonly wor
   const [target, setTarget] = useState<string | null>(null)
   const choices = settingsSessionChoices(props.workspaces, null)
   const selected = target !== null && choices.ids.includes(target) ? target : null
-  return h('section', { 'aria-label': '会话推荐支持预授权', style: settingsCard }, h('h3', null, '推荐支持预授权（实例范围，独立保存）'),
-    h('p', null, '请选择既有会话，由服务端核验其真实 owner-instance；不从当前侧栏、第一项或工作目录推断归属。'),
-    h('label', null, '目标会话 ', h('select', { 'aria-label': '选择预授权会话', value: selected ?? '', style: settingsSelect, onChange: (event: ChangeEvent<HTMLSelectElement>) => setTarget(event.target.value || null) },
-      h('option', { value: '' }, '请选择会话（默认无选择）'), ...choices.ids.map(id => h('option', { key: id, value: id }, id)))),
-    props.unknown || choices.unknown ? diagnostic('会话导航未知或不完整；不猜 owner，也不当作没有会话。') : null,
-    selected === null ? diagnostic('未选择会话，尚未读取或配置预授权。') : h(RecommendationSettingsTarget, { key: selected, sessionId: selected, observer: props.observe(selected), source: props.recommendationPolicy }))
+  return h('details', { 'aria-label': '会话推荐支持预授权', style: settingsPane },
+    settingsSummary('推荐支持预授权', '按主会话授权 · 单独保存'),
+    h('p', { style: settingsHint }, '选择已有会话，查看或设置该主会话及其获准子会话的推荐偏好。'),
+    h('label', { style: settingsField }, '目标会话 ', h('select', { 'aria-label': '选择预授权会话', value: selected ?? '', style: settingsSelect, onChange: (event: ChangeEvent<HTMLSelectElement>) => setTarget(event.target.value || null) },
+      h('option', { value: '' }, '请选择会话'), ...choices.ids.map(id => h('option', { key: id, value: id }, id)))),
+    props.unknown || choices.unknown ? diagnostic('会话列表暂不完整。') : null,
+    selected === null ? diagnostic('未选择会话，尚未读取预授权。') : h(RecommendationSettingsTarget, { key: selected, sessionId: selected, observer: props.observe(selected), source: props.recommendationPolicy }))
 }
 function RecommendationSettingsTarget(props: { readonly sessionId: string; readonly observer: SessionObservation; readonly source?: RecommendationPolicySource | undefined }): ReactElement {
   const { observer, key } = useStableObservation(props.observer)
@@ -2684,7 +2800,8 @@ export function SettingsPage(props: PluginConfigViewProps & RecommendationPolicy
   const [saved, setSaved] = useState<PolicySnapshot | null>(null)
   const [draft, setDraft] = useState<PolicyIntent | null>(null)
   const [workspaces, setWorkspaces] = useState<readonly WorkspaceChoice[]>([])
-  const [navigationUnknown, setNavigationUnknown] = useState(true)
+  const [navigation, setNavigation] = useState<'loading' | 'ready' | 'failed' | 'global-only'>('loading')
+  const [readingPolicy, setReadingPolicy] = useState(true)
   const [workspace, setWorkspace] = useState<string | null>(null)
   const [inspection, setInspection] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -2693,23 +2810,22 @@ export function SettingsPage(props: PluginConfigViewProps & RecommendationPolicy
   useEffect(() => {
     if (props.view === 'summary') return
     let active = true
-    setNavigationUnknown(true)
+    setNavigation('loading'); setReadingPolicy(true)
     void props.remote.listWorkspaces().then(list => {
       const rows = decodeWorkspaces(remoteValue(list)); if (!active) return
-      setWorkspaces(rows); setWorkspace(rows[0]?.workspaceId ?? null); setInspection(null); setNavigationUnknown(false)
-    }).catch(() => { if (active) { setWorkspaces([]); setNavigationUnknown(true) } })
+      setWorkspaces(rows); setWorkspace(rows[0]?.workspaceId ?? null); setInspection(null); setNavigation('ready')
+    }).catch(() => { if (active) { setWorkspaces([]); setWorkspace(null); setInspection(null); setNavigation('failed') } })
     void props.remote.readPolicy().then(policy => {
       const snapshot = parsePolicySnapshot(remoteValue(policy)); if (!active) return
       setSaved(snapshot); setDraft(intentOf(snapshot)); setMessage(null)
     }).catch(error => { if (active) setMessage('协作配置不可用：' + errorText(error)) })
+      .finally(() => { if (active) setReadingPolicy(false) })
     return () => { active = false }
   }, [props.remote, props.view, reload])
-  if (props.view === 'summary') return h('span', null, '协作管理、交付监督与会话仪器；配置分别保存。')
-  const pageStyle = { display: 'grid', gap: '28px', minWidth: 0, width: '100%', maxWidth: '1040px', margin: '0 auto', color: 'var(--dsw-alias-label-primary, CanvasText)', fontSize: '14px', lineHeight: 1.6, overflowWrap: 'anywhere' as const }
-  const recommendationSettings = h(RecommendationSettings, { key: 'recommendation-settings', workspaces, unknown: navigationUnknown, observe: props.observe, recommendationPolicy: props.recommendationPolicy })
+  if (props.view === 'summary') return h('span', null, 'Skills、模型工具、协作管理与个人提醒。')
+  const pageStyle = { display: 'grid', gap: '12px', minWidth: 0, width: '100%', maxWidth: '1040px', margin: '0 auto', color: 'var(--dsw-alias-label-primary, CanvasText)', fontSize: '14px', lineHeight: 1.6, overflowWrap: 'anywhere' as const }
+  const recommendationSettings = h(RecommendationSettings, { key: 'recommendation-settings', workspaces, unknown: navigation !== 'ready', observe: props.observe, recommendationPolicy: props.recommendationPolicy })
   if (saved === null || draft === null) return h('section', { 'aria-label': '插件配置', style: pageStyle }, recommendationSettings,
-    h('details', { key: 'supervision-settings', 'aria-label': '进阶交付监督', style: settingsCard }, h('summary', { tabIndex: 0, style: { cursor: 'pointer', fontSize: '16px', fontWeight: 600 } }, '进阶交付监督（独立保存）'),
-      h(SupervisionSettingsPanel, { remote: props.remote, workspace: null })),
     h('section', { 'aria-label': '工作区协作管理', style: settingsCard }, h('h3', null, '协作管理'), diagnostic(message ?? '读取已保存的协作配置…'), h(Button, { type: 'button', onClick: () => setReload(value => value + 1) }, '重新读取协作配置')))
   const selected = workspaces.find(row => row.workspaceId === workspace)
   const sessionChoices = settingsSessionChoices(workspaces, workspace)
@@ -2722,62 +2838,61 @@ export function SettingsPage(props: PluginConfigViewProps & RecommendationPolicy
   const committed = resolvePolicy({ ...saved, workspaceOverrides: workspace === null ? {} : saved.workspaceOverrides }, scope, verified)
   const skillsReopening = preview.skillsEnabled && !committed.skillsEnabled
   const impact = policyDraftImpact(saved, draft, workspace, verified)
-  const change = (field: PolicyField, value: PolicyLeafValue): void => {
-    try { setDraft(setPolicyLeaf(draft, workspace, field, value)); setMessage(null) } catch (error) { setMessage('配置值无效：' + errorText(error)) }
+  const changes = preview.decisionOnly ? impact.changes.filter(({ field }) => !FULL_MODE_FIELDS.some(key => key === field)) : impact.changes
+  const hiddenChanges = preview.decisionOnly && FULL_MODE_FIELDS.some(field => ownLeaf(draft, workspace, field) !== ownLeaf(savedIntent, workspace, field))
+  // Never allow a temporary global fallback to receive a workspace's edits.
+  const scopeReady = !readingPolicy && (navigation === 'ready' || navigation === 'global-only')
+  const hideSupervision = preview.decisionOnly || !scopeReady
+  const update = (changes: readonly PolicyChange[]): void => {
+    try { setDraft(setPolicyLeaves(draft, workspace, changes)); setMessage(null) } catch (error) { setMessage('配置值无效：' + errorText(error)) }
   }
+  const change = (field: PolicyField, value: PolicyLeafValue): void => update([[field, value]])
   const save = async (): Promise<void> => {
     setBusy(true); setMessage(null)
     try {
       const snapshot = await savePolicyDraft(props.remote, protectedDraft, saved.revision)
       setSaved(snapshot); setDraft(intentOf(snapshot)); props.refreshAll()
-      setMessage('已保存并应用配置（修订 ' + snapshot.revision + '）；全局协作总闸' + (snapshot.extensionEnabled ? '已开启' : '已关闭') + '。各工作区的生效状态还取决于本工作区策略与核验结果。')
-    } catch (error) { setMessage('保存结果未确认：' + errorText(error) + '。请重新读取协作配置核对，草稿未作为成功回执。') } finally { setBusy(false) }
+      setMessage('已保存并应用配置（修订 ' + snapshot.revision + '）。')
+    } catch (error) { setMessage('保存结果未确认：' + errorText(error) + '。草稿已保留，请核对已保存配置。') } finally { setBusy(false) }
   }
   const globalScope = workspace === null
-  const inheritLabel = globalScope ? '未设置（用安全初始值）' : '继承全局'
+  const inheritLabel = globalScope ? '使用默认' : '继承全局'
   const scopeWord = globalScope ? '所有工作区默认' : '本工作区'
-  const gateReason = (value: { readonly reason: string | null }): boolean => value.reason === 'extension-disabled' || value.reason === 'workspace-disabled' || value.reason === 'skills-disabled'
-  const booleanField = (field: PolicyField, label: string, effective: string, alert = false): ReactElement => {
+  const booleanField = (field: PolicyField, label: string, effective: string): ReactElement => {
     const explicit = ownLeaf(draft, workspace, field)
     return h('label', { key: field, style: { ...settingsField, justifyContent: 'space-between' } }, h('span', { style: { flex: '1 1 170px', fontWeight: 550 } }, label),
       h('select', { style: settingsSelect, 'aria-label': label, value: explicit === undefined ? 'inherit' : explicit ? 'on' : 'off', disabled: busy,
         onChange: (event: ChangeEvent<HTMLSelectElement>) => change(field, event.target.value === 'inherit' ? undefined : event.target.value === 'on') },
         h('option', { value: 'inherit' }, inheritLabel), h('option', { value: 'on' }, '启用'), h('option', { value: 'off' }, '禁用')),
-      h('small', { style: { flexBasis: '100%', color: settingsSecondary, fontSize: '12px' } },
-        settingsState((alert ? '总闸未开 · ' : '') + '草稿有效值：' + effective, alert ? 'warning' : 'muted'),
-        h('span', { style: { display: 'block', marginTop: '2px' } }, '来源：' + SOURCE_LABELS[preview.sources[field]])))
+      h('small', { style: { ...settingsCaption, flexBasis: '100%' } }, effective + ' · ' + SOURCE_LABELS[preview.sources[field]]))
   }
   const gateField = (field: PolicyField, label: string, open: boolean, effectiveText: string, disabled = false): ReactElement => {
     const explicit = ownLeaf(protectedDraft, workspace, field)
-    return h('div', { key: field, style: settingsField },
-      h('span', { style: { fontWeight: 600, flex: '1 1 180px' } }, label),
+    return h('div', { key: field, style: { ...settingsField, padding: '8px 0', borderBottom: 0 } },
+      h('span', { style: { fontWeight: 600, flex: '1 1 134px' } }, label),
       h('select', { style: settingsSelect, 'aria-label': label, value: explicit === undefined ? 'inherit' : explicit ? 'on' : 'off', disabled: busy || disabled,
         onChange: (event: ChangeEvent<HTMLSelectElement>) => change(field, event.target.value === 'inherit' ? undefined : event.target.value === 'on') },
-        h('option', { value: 'inherit' }, inheritLabel), h('option', { value: 'on' }, '启用'), h('option', { value: 'off' }, '禁用')),
-      settingsState(effectiveText, open ? 'accent' : 'muted'),
-      h('small', { style: { flexBasis: '100%', color: settingsSecondary } }, '来源：' + SOURCE_LABELS[preview.sources[field]]))
+        h('option', { value: 'inherit' }, inheritLabel), h('option', { value: 'on' }, field === 'workspace.decisionOnly' ? '仅待你裁决' : '启用'), h('option', { value: 'off' }, field === 'workspace.decisionOnly' ? '完整协作' : '禁用')),
+      h('small', { style: { ...settingsCaption, flexBasis: '100%' } }, settingsState(effectiveText, open ? 'accent' : 'muted'), ' · ' + SOURCE_LABELS[preview.sources[field]]))
   }
-  const gatePanel = h('section', { 'aria-label': '范围与总闸', style: { ...settingsGroup, background: 'var(--dsw-alias-bg-module-platform, Canvas)', marginBottom: '20px' } },
-    h('h4', { style: { margin: '0 0 12px', fontSize: '15px', fontWeight: 650 } }, '编辑范围与总闸'),
-    h('p', { style: settingsHint }, '总闸为全局设置；其余字段按所选范围编辑。切换范围保留草稿，保存会提交全部策略更改。'),
-    h('label', { style: { ...settingsField, paddingTop: 0 } }, h('span', { style: { fontWeight: 600, flex: '1 1 170px' } }, '配置编辑范围'),
-      h('select', { 'aria-label': '配置编辑范围', value: workspace ?? '', disabled: busy, style: { ...settingsSelect, flex: '1 1 240px' }, onChange: (event: ChangeEvent<HTMLSelectElement>) => { setWorkspace(event.target.value || null); setInspection(null) } },
-        ...workspaces.map(row => h('option', { key: row.workspaceId, value: row.workspaceId }, row.label + (row.verified ? '' : '（未核验）'))), h('option', { value: '' }, '全局默认'))),
-    h('div', { style: { ...settingsField, gap: '12px', borderBottom: 0 } },
-      h(Checkbox, { label: '协作管理总闸（全局）', checked: draft.extensionEnabled, disabled: busy, onChange: (checked: boolean) => { setDraft({ ...draft, extensionEnabled: checked }); setMessage(null) } }),
-      settingsState(draft.extensionEnabled ? '草稿：已开启' : '草稿：已关闭', draft.extensionEnabled ? 'accent' : 'warning')),
-    h('p', { style: settingsHint }, '协作需要开启 Skills、全局总闸及工作区协作管理；全局总闸不影响技能分发。'),
-    h('p', { 'aria-label': '生效状态', role: 'status' }, '草稿生效状态：' + (!preview.skillsEnabled ? '停用 Matt Pocock' : preview.collaborationEnabled ? '启用 Skills 和协作管理' : '仅启用 Skills')),
-    gateField('skills.enabled', scopeWord + '技能分发', preview.skillsEnabled, preview.skillsEnabled ? '启用' : '禁用'),
-    gateField('workspace.enabled', scopeWord + '协作管理', preview.collaborationEnabled, preview.collaborationEnabled ? '已生效' : '未生效', !preview.skillsEnabled || skillsReopening),
-    skillsReopening ? diagnostic('请先保存以重新开启 Skills；之后可单独开启协作管理。') : !preview.skillsEnabled ? diagnostic('停用 Skills 时协作不会生效。') : !verified ? diagnostic('工作区未核验；协作不会生效。') : null,
-    h('p', { style: { ...settingsHint, marginBottom: 0 } }, globalScope
-      ? '当前编辑的是「全局默认」：选「未设置（用安全初始值）」表示没有默认值，该叶子回落到安全初始值（本工作区协作管理＝关闭，技能分发＝开启）。'
-      : '选「继承全局」表示删除本工作区的覆盖，回落到上面的全局默认；参考上限留空同理。'))
-  const gateRow = h('div', { style: { color: settingsWarning, borderLeft: !draft.extensionEnabled ? '3px solid ' + settingsWarning : undefined, paddingLeft: '12px', marginBottom: '20px' } },
-    !draft.extensionEnabled ? diagnostic('全局总闸当前为关闭：不会显示会话协作入口或生效协作功能；参考上限与显示偏好仍可保存，技能分发不受影响。') : null)
-  const featureField = (name: typeof FEATURE_NAMES[number]): ReactElement => booleanField((name + '.enabled') as PolicyField, FEATURE_LABELS[name], policyFeatureText(preview.features[name]), gateReason(preview.features[name]))
-  const interactionField = 'pendingDecisions.interactionMode' as PolicyField
+  const gatePanel = h('section', { 'aria-label': '范围与总闸', style: { ...settingsGroup, background: 'var(--dsw-alias-bg-module-platform, Canvas)' } },
+    h('div', { style: { ...settingsField, paddingTop: 0, justifyContent: 'space-between' } },
+      h('label', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px 12px', alignItems: 'center', fontWeight: 600, minWidth: 0 } }, '配置编辑范围',
+        h('select', { 'aria-label': '配置编辑范围', value: workspace ?? '', disabled: busy, style: settingsSelect, onChange: (event: ChangeEvent<HTMLSelectElement>) => { setWorkspace(event.target.value || null); setInspection(null) } },
+          ...workspaces.map(row => h('option', { key: row.workspaceId, value: row.workspaceId }, row.label + (row.verified ? '' : '（未核验）'))), h('option', { value: '' }, '全局默认'))),
+      h('span', { 'aria-label': '生效状态', role: 'status', style: { fontSize: '13px' } }, '保存后：', settingsState(!preview.skillsEnabled ? '停用 Matt Pocock' : !preview.collaborationEnabled ? '仅启用 Skills' : preview.decisionOnly ? '启用 Skills 和待你裁决' : '启用 Skills 和协作管理', preview.collaborationEnabled ? 'accent' : 'muted'))),
+    h('div', { style: { ...settingsGrid, gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: '0 32px', alignItems: 'center', margin: '6px 0' } },
+      gateField('skills.enabled', scopeWord + '技能分发', preview.skillsEnabled, preview.skillsEnabled ? '启用' : '禁用'),
+      h('div', { style: { minWidth: 0, padding: '8px 0' } },
+        h(Checkbox, { label: '协作管理总闸（全局）', checked: draft.extensionEnabled, disabled: busy, onChange: (checked: boolean) => { setDraft({ ...draft, extensionEnabled: checked }); setMessage(null) } }),
+        h('p', { style: { ...settingsCaption, margin: '6px 0 0' } }, '影响所有工作区，不影响技能分发。')),
+      gateField('workspace.enabled', scopeWord + '协作管理', preview.collaborationEnabled, preview.collaborationEnabled ? '已生效' : preview.workspaceEnabled ? '已启用，暂未生效' : '未生效', !preview.skillsEnabled || skillsReopening),
+      gateField('workspace.decisionOnly', '协作管理模式', preview.decisionOnly, preview.decisionOnly ? '仅待你裁决' : '完整协作')),
+    h('div', { style: { ...settingsHint, borderTop: settingsBorder, paddingTop: '10px', margin: 0 } },
+      preview.decisionOnly ? '仅待你裁决：协作开启后，仅向主会话提供裁决工具。其他协作功能暂停，原配置保留。' : '完整协作可分别选择模型工具、功能与显示位置。如只需处理裁决，可切换为「仅待你裁决」。',
+      skillsReopening ? diagnostic('请先保存以重新开启 Skills；之后可单独开启协作管理。') : !preview.skillsEnabled ? diagnostic('停用 Skills 时协作不会生效。') : !verified ? diagnostic('工作区未核验；协作不会生效。') : !draft.extensionEnabled ? diagnostic('全局总闸已关闭。可先配置，开启总闸和工作区协作后才生效。') : null))
+  const featureField = (name: typeof FEATURE_NAMES[number]): ReactElement => booleanField((name + '.enabled') as PolicyField, FEATURE_LABELS[name], policyFeatureText(preview.features[name]))
+  const interactionField = 'pendingDecisions.interactionMode' as const
   const interactionMode = preview.pendingDecisions.interactionMode
   // No public Select export on the supported baseline: use native semantic HTML.
   const interaction = h('label', { style: settingsField }, h('span', { style: { fontWeight: 600, flex: '1 1 170px' } }, '裁决交互偏好'),
@@ -2785,50 +2900,69 @@ export function SettingsPage(props: PluginConfigViewProps & RecommendationPolicy
       onChange: (event: ChangeEvent<HTMLSelectElement>) => change(interactionField, event.target.value === '__unset__' ? undefined : event.target.value as 'native-question' | 'async-decision') },
       h('option', { value: '__unset__' }, inheritLabel), h('option', { value: 'native-question' }, '原生提问优先'), h('option', { value: 'async-decision' }, '异步裁决优先')),
     h('small', { style: { flexBasis: '100%', color: settingsSecondary, fontSize: '12px' } }, '草稿有效值：' + policyImpactText(interactionMode) + ' · 来源：' + (SOURCE_LABELS[preview.sources[interactionField]] ?? '安全初始值') + ' · ' + policyFeatureText(preview.features.pendingDecisions)))
-  const dirty = JSON.stringify(draft) !== JSON.stringify(intentOf(saved))
+  const dirty = JSON.stringify(draft) !== JSON.stringify(savedIntent)
   const saveLabel = busy ? '正在保存…' : saved.extensionEnabled !== draft.extensionEnabled ? draft.extensionEnabled ? '保存并启用协作管理' : '保存并关闭协作管理' : '保存并应用配置'
+  const featureCount = FEATURE_NAMES.filter(name => preview.features[name].requested).length
+  const displayCount = DISPLAY_NAMES.filter(name => preview.display[name]).length
+  const otherScopes = [...new Set([null, ...Object.keys(savedIntent.workspaceOverrides), ...Object.keys(protectedDraft.workspaceOverrides)])].filter(id => id !== workspace && (id === null
+    ? JSON.stringify(savedIntent.defaults) !== JSON.stringify(protectedDraft.defaults)
+    : JSON.stringify(savedIntent.workspaceOverrides[id]) !== JSON.stringify(protectedDraft.workspaceOverrides[id])))
   return h('section', { 'aria-label': '插件配置', style: pageStyle },
-    h('header', null, h('p', { style: { ...settingsHint, margin: '0 0 4px', color: settingsAccent, fontWeight: 600 } }, 'Matt Pocock Skills · 插件设置'),
-      h('h2', { style: { margin: 0, fontSize: '26px', lineHeight: 1.4, fontWeight: 650 } }, '协作与提醒'),
-      h('p', { style: { ...settingsHint, marginBottom: 0 } }, '服务器策略控制协作行为；个人提醒只保存在本浏览器。两者分别保存。')),
-    h('section', { 'aria-label': '工作区协作管理', style: { minWidth: 0 } },
-      settingsHeading('协作管理', '服务器策略 · 配置修订 ' + saved.revision + ' · ' + (dirty ? '有未保存更改' : '与已保存配置一致')),
+    h('header', null, h('h2', { style: { margin: 0, fontSize: '22px', lineHeight: 1.4, fontWeight: 650 } }, '协作与提醒'),
+      h('p', { style: { ...settingsHint, margin: '4px 0' } }, '切换范围保留草稿，保存会提交全部策略更改。下方独立设置分别保存。')),
+    !scopeReady ? h('section', { 'aria-label': '工作区协作管理', style: settingsGroup },
+      navigation === 'failed' ? diagnostic('无法读取工作区列表。请重试，或明确选择只编辑全局默认。') : diagnostic('正在读取工作区和配置…'),
+      h('div', { style: settingsActions }, h(Button, { type: 'button', onClick: () => setReload(value => value + 1) }, '重新读取协作配置'),
+        navigation === 'failed' ? h(Button, { type: 'button', onClick: () => setNavigation('global-only') }, '只编辑全局默认') : null)) :
+    h('section', { 'aria-label': '工作区协作管理', style: settingsStack },
       gatePanel,
-      gateRow,
-      h('div', { style: settingsGrid },
-        h('fieldset', { disabled: busy, style: settingsGroup }, h('legend', { style: settingsLegend }, '协作功能'), h('p', { style: settingsHint }, '选择需要的协作能力；每个功能仅在本范围的协作管理生效时可用。'), FEATURE_NAMES.map(name => featureField(name)), interaction,
-          h('details', null, h('summary', null, '交互偏好说明'), h('p', null, '原生提问优先沿用可用的原生问答；异步裁决优先使用裁决仪器，由你通过下方原生会话消息答复，agent 可继续不依赖该裁决的工作。偏好不越过明确的等待确认或宿主权限，关闭功能时不激活该引导。'))),
-        h('div', { style: { display: 'grid', gap: '20px', minWidth: 0 } },
-        h('fieldset', { disabled: busy, style: settingsGroup }, h('legend', { style: settingsLegend }, '参考上限'), h('p', { style: settingsHint }, 'T/S 仅提供规模参考，不是硬名额；留空继承，不猜测默认数值。'),
-          (['ticketWindowSize', 'runningSubagentLimit'] as const).map(name => { const field = ('windows.' + name) as PolicyField; return h('label', { key: name, style: settingsField },
-            h('span', { style: { flex: '1 1 200px', fontWeight: 550, color: settingsAccent } }, CAPACITY_LABELS[name]), h(Input, { 'aria-label': CAPACITY_LABELS[name], type: 'number', min: 1, step: 1, style: { width: '100px', maxWidth: '100%' }, value: String(ownLeaf(draft, workspace, field) ?? ''),
-              onChange: (event: ChangeEvent<HTMLInputElement>) => change(field, event.target.value === '' ? undefined : Number(event.target.value)) }),
-            h('small', { style: { flexBasis: '100%', color: settingsSecondary, fontSize: '12px' } }, '草稿有效值：' + (preview.windows[name] ?? '未配置') + ' · 来源：' + SOURCE_LABELS[preview.sources[field]])) })),
-        h('fieldset', { disabled: busy, style: settingsGroup }, h('legend', { style: settingsLegend }, '界面显示位置'), h('p', { style: settingsHint }, '只控制入口显示；隐藏不关闭功能，不删除记录，也不免除现有义务。'), DISPLAY_NAMES.map(name => booleanField(('display.' + name) as PolicyField, DISPLAY_LABELS[name], preview.display[name] ? '显示' : '隐藏'))))),
-      !Object.values(preview.display).some(Boolean) ? diagnostic('全部显示入口已关闭；本浏览器个人提醒独立于这些显示设置。') : null,
-      h('section', { 'aria-label': '保存前预览', style: { ...settingsGroup, marginTop: '24px', borderLeft: '3px solid ' + (dirty ? settingsWarning : settingsAccent), background: 'var(--dsw-alias-bg-module-platform, Canvas)' } },
-        h('div', { style: { display: 'flex', flexWrap: 'wrap' as const, justifyContent: 'space-between', gap: '8px' } },
-          h('h4', { style: { margin: 0, fontSize: '15px' } }, '保存前预览'), settingsState(dirty ? '待保存草稿' : '与已保存配置一致', dirty ? 'warning' : 'muted')),
-        h('p', { style: settingsHint }, '配置修订 ' + saved.revision + ' · ' + (dirty ? '有未保存更改' : '与已保存配置一致') + '。预览仅代表配置意图，不代表执行结果。'),
-        impact.changes.length === 0 ? h('p', null, dirty ? '保存将更新稀疏覆盖；当前编辑范围的有效值未改变。' : '没有待保存的更改。') : h('ul', null, impact.changes.map(row => h('li', { key: row.field }, (POLICY_FIELD_LABELS[row.field as keyof typeof POLICY_FIELD_LABELS] ?? '未知配置项') + '：' + policyImpactText(row.before) + ' → ' + policyImpactText(row.after)))),
-        h('p', { style: settingsHint }, '缩小参考上限不会释放正在执行的子代理；已有事实和义务保留，实际执行状态以会话观测为准。'),
+      preview.decisionOnly ? null : h(ModelToolsSettings, { preview, draft, workspace, busy, update }),
+      h('details', { key: 'features', 'aria-label': preview.decisionOnly ? '裁决偏好' : '功能与上限', style: settingsPane },
+        settingsSummary(preview.decisionOnly ? '裁决偏好' : '功能与上限', preview.decisionOnly ? policyImpactText(interactionMode) : '已选 ' + featureCount + ' / ' + FEATURE_NAMES.length + ' 项功能'),
+        h('div', { style: { ...settingsGrid, paddingBottom: '16px' } },
+          h('fieldset', { disabled: busy, style: settingsGroup }, h('legend', { style: settingsLegend }, preview.decisionOnly ? '待你裁决' : '协作功能'),
+            preview.decisionOnly ? null : h('p', { style: settingsHint }, '控制哪些协作功能可用，不会自动勾选对应的模型工具。'),
+            preview.decisionOnly ? null : FEATURE_NAMES.map(featureField), interaction,
+            h('p', { style: settingsHint }, '原生提问优先等待回复。异步裁决可在右栏或会话中答复，不需要等待该答复的工作可继续。')),
+          preview.decisionOnly ? null : h('fieldset', { disabled: busy, style: settingsGroup }, h('legend', { style: settingsLegend }, '参考上限'),
+            h('p', { style: settingsHint }, '留空继承。调整上限不会中止正在运行的子代理。'),
+            (['ticketWindowSize', 'runningSubagentLimit'] as const).map(name => { const field = ('windows.' + name) as PolicyField; return h('label', { key: name, style: settingsField },
+              h('span', { style: { flex: '1 1 200px', fontWeight: 550, color: settingsAccent } }, CAPACITY_LABELS[name]), h(Input, { 'aria-label': CAPACITY_LABELS[name], type: 'number', min: 1, step: 1, style: { width: '100px', maxWidth: '100%' }, value: String(ownLeaf(draft, workspace, field) ?? ''),
+                onChange: (event: ChangeEvent<HTMLInputElement>) => change(field, event.target.value === '' ? undefined : Number(event.target.value)) }),
+              h('small', { style: { flexBasis: '100%', color: settingsSecondary, fontSize: '12px' } }, '草稿有效值：' + (preview.windows[name] ?? '未配置') + ' · 来源：' + SOURCE_LABELS[preview.sources[field]])) })))),
+      h('details', { 'aria-label': '界面显示', style: settingsPane },
+        settingsSummary('界面显示', '已选 ' + displayCount + ' / ' + DISPLAY_NAMES.length + ' 个位置'),
+        h('fieldset', { disabled: busy, style: { ...settingsGroup, border: 0, padding: '0 0 12px' } },
+          h('legend', { style: settingsLegend }, '界面显示位置'),
+          h('p', { style: settingsHint }, '隐藏入口不关闭功能，不删除已有记录。个人提醒独立设置。'),
+          h('div', { style: { ...settingsGrid, gap: '0 24px' } }, DISPLAY_NAMES.map(name => booleanField(('display.' + name) as PolicyField, DISPLAY_LABELS[name], preview.display[name] ? '显示' : '隐藏')))),
+        unsupportedSeatsDetails()),
+      h('section', { 'aria-label': '保存前预览', style: { ...settingsGroup, borderLeft: '3px solid ' + (dirty ? settingsWarning : settingsAccent) } },
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', gap: '6px' } },
+          h('h4', { style: { margin: 0, fontSize: '15px' } }, '保存前预览'),
+          h('span', { style: settingsCaption }, '修订 ' + saved.revision + ' · ', settingsState(dirty ? '有未保存更改' : '与已保存配置一致', dirty ? 'warning' : 'muted'))),
+        changes.length === 0 ? null : h('details', null, settingsSummary('本范围的变更', changes.length + ' 项'),
+          h('ul', { style: { ...settingsHint, margin: 0, paddingLeft: '20px' } }, changes.map(row => h('li', { key: row.field }, (POLICY_FIELD_LABELS[row.field as keyof typeof POLICY_FIELD_LABELS] ?? '未知配置项') + '：' + policyImpactText(row.before, row.field) + ' → ' + policyImpactText(row.after, row.field))))),
+        otherScopes.length ? diagnostic('另有 ' + otherScopes.length + ' 个范围的更改将一并保存，可切换范围检查。') : null,
+        hiddenChanges ? diagnostic('还有隐藏的完整协作设置将一并保存，可切回「完整协作」检查。') : null,
         h('div', { style: settingsActions }, h(Button, { type: 'button', variant: 'primary', disabled: busy || !dirty, onClick: () => { void save() } }, saveLabel),
-          h(Button, { type: 'button', disabled: busy || !dirty, onClick: () => { setDraft(intentOf(saved)); setMessage(null) } }, '放弃未保存更改'),
+          h(Button, { type: 'button', disabled: busy || !dirty, onClick: () => { setDraft(savedIntent); setMessage(null) } }, '放弃未保存更改'),
           h(Button, { type: 'button', disabled: busy, onClick: () => setReload(value => value + 1) }, '重新读取协作配置（丢弃草稿）')),
-        message === null ? null : diagnostic(message)),
-      h('details', { style: { marginTop: '16px' } }, h('summary', null, '技术详情（原始有效策略与变更）'), pretty(preview), pretty(impact)),
-      unsupportedSeatsDetails()),
+        message === null ? null : diagnostic(message),
+        preview.decisionOnly ? null : h('details', { style: { ...settingsHint, marginBottom: 0 } }, h('summary', { style: { cursor: 'pointer' } }, '技术详情'), pretty(preview), pretty(impact)))),
+    h('h3', { style: { fontSize: '16px', margin: '12px 0 0', fontWeight: 650 } }, '独立设置与查看'),
     recommendationSettings,
-    h(BrowserNotificationPreferencesPanel),
-    h('details', { key: 'supervision-settings', 'aria-label': '进阶交付监督', style: settingsCard }, h('summary', { tabIndex: 0, style: { cursor: 'pointer', fontSize: '16px', fontWeight: 600 } }, '进阶交付监督（独立保存）'),
-      h(SupervisionSettingsPanel, { remote: props.remote, workspace })),
-    h('details', { 'aria-label': '会话状态查看', style: settingsCard },
-      h('summary', { tabIndex: 0, style: { cursor: 'pointer', fontSize: '16px', fontWeight: 600 } }, '会话状态查看'), h('p', { style: settingsHint }, '仅查看已存在会话，不修改草稿、不授予权限、不唤醒模型，也不自动打开侧栏。'),
+    h('details', { 'aria-label': '个人提醒', style: settingsPane }, settingsSummary('个人提醒', '仅本浏览器 · 单独保存'), h(BrowserNotificationPreferencesPanel)),
+    h('details', { key: 'supervision-settings', hidden: hideSupervision, 'aria-label': hideSupervision ? undefined : '进阶交付监督', style: settingsPane },
+      hideSupervision ? null : settingsSummary('交付监督', (selected?.label ?? '全局默认') + ' · 单独保存'),
+      h(SupervisionSettingsPanel, { remote: props.remote, workspace, hidden: hideSupervision })),
+    !scopeReady || preview.decisionOnly ? null : h('details', { 'aria-label': '会话状态查看', style: settingsPane },
+      settingsSummary('会话状态查看', '仅查询已选会话 · 不影响策略草稿'),
       h('label', { style: settingsField }, '选择会话', h('select', { 'aria-label': '选择查看会话', value: selectedInspection ?? '', style: settingsSelect, onChange: (event: ChangeEvent<HTMLSelectElement>) => setInspection(event.target.value || null) },
         h('option', { value: '' }, '选择会话查看'), ...sessionChoices.ids.map(id => h('option', { key: id, value: id }, id)))),
-      sessionChoices.unknown ? diagnostic('会话导航未知或不完整；不能据此断言没有会话。') : sessionChoices.ids.length === 0 ? h('p', null, '当前导航没有列出的会话（不是实例或权限结论）。') : null,
+      sessionChoices.unknown ? diagnostic('会话列表暂不完整。') : sessionChoices.ids.length === 0 ? h('p', null, '当前范围未列出会话。') : null,
       selectedInspection === null ? null : h(SettingsInspection, { key: selectedInspection, sessionId: selectedInspection, observer: props.observe(selectedInspection), remote: props.remote }),
-      h(SupervisionHistory, { remote: props.remote, sessionId: selectedInspection })))
+      selectedInspection === null ? h(SupervisionHistory, { remote: props.remote, sessionId: null }) : null))
 }
 
 type SourceState = 'preparing' | 'running' | 'ok' | 'error' | 'stopped'
@@ -3027,6 +3161,7 @@ export function SourceCard(props: ToolCallViewProps & SummaryFace): ReactElement
   const disclosure = props.useDisclosure()
   const view = useMemo(() => sourceView(props), [props.phase, props.block, props.toolName])
   const annotate = observation.status === 'ready' && observation.value.policy.collaborationEnabled === true && observation.value.policy.display.timeline
+    && (!observation.value.policy.decisionOnly || props.toolName === 'mattpocock_decision')
   const canOpenDetails = annotate && observation.status === 'ready' && observation.value.policy.display.rightPanel
   const open = disclosure.expanded && view.expandable
   const body = useMemo(() => open ? sourceBody(props, props.openDetails, annotate, canOpenDetails) : null,

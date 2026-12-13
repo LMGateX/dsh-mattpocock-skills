@@ -415,9 +415,9 @@ test('sourceView keeps English wire action and target values without a translate
 test('timeline registration claims exactly this package tools and retains historical result blocks', async () => {
   const fixture = contextFixture(); await client.apply(fixture.ctx)
   const keys = fixture.entries.filter(row => row.options?.name === 'tool.call.toolview').map(row => row.options.key)
-  assert.deepEqual(keys, ['mattpocock_record', 'mattpocock_window', 'mattpocock_resource', 'mattpocock_controls', 'mattpocock_assign', 'mattpocock_history', 'mattpocock_worktree', 'mattpocock_delegate', 'mattpocock_audit'])
+  assert.deepEqual(keys, ['mattpocock_record', 'mattpocock_window', 'mattpocock_resource', 'mattpocock_controls', 'mattpocock_assign', 'mattpocock_history', 'mattpocock_worktree', 'mattpocock_delegate', 'mattpocock_audit', 'mattpocock_decision', 'mattpocock_team'])
   assert.equal(keys.includes('mattpocock_execute'), false)
-  assert.equal(client.OWN_TOOL_NAMES.length, 9, 'eight fixed instruments plus the conditional audit card')
+  assert.equal(client.OWN_TOOL_NAMES.length, 11, 'full-mode instruments, audit, decision-only and Team cards')
   assert.equal(client.OWN_TOOL_NAMES.includes('mattpocock_execute'), false)
   assert.equal(client.OWN_TOOL_NAMES.includes('mattpocock_audit'), true)
   assert(!keys.includes('bash')); assert(!keys.includes('ask_user_question'))
@@ -538,6 +538,13 @@ test('default header persistently shows custom ticket status, T, unknown-safe S 
   assert.deepEqual([...client.windowSummary(healthyS)], ['T 2/4 · 超出 未知 · 差额 未知', 'S 1/3 · 超出 未知 · 差额 未知'])
   assert.deepEqual([...client.windowSummary(null)], ['T 未知', 'S 未知'])
   release(); observer.dispose()
+})
+
+test('decision-only header has one label, and an unknown count is never zero', () => {
+  const view = snapshot('A'); view.policy.decisionOnly = true
+  assert.deepEqual(clone(client.compactInstrumentSummary(view)), { parts: ['待你裁决 未知'], detail: '待你裁决 未知' })
+  view.records = { summary: { pendingUserDecisionCount: 4, awaitingImplementationCount: 3, totalTickets: 70 } }
+  assert.deepEqual(clone(client.compactInstrumentSummary(view)), { parts: ['待你裁决 4'], detail: '待你裁决 4' })
 })
 
 test('window summary carries the depth structure and hides it when it is unmeasurable', () => {

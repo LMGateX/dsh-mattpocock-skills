@@ -16,9 +16,15 @@ export interface DisplayPatch {
   readonly sessionList?: boolean
   readonly timeline?: boolean
 }
+/** Model tool selection is independent of record creation, UI and native host permissions. */
+export const TOOL_NAMES = ['record', 'window', 'assign', 'delegate', 'worktree', 'resource', 'history', 'controls', 'audit', 'team'] as const
+export type ToolName = typeof TOOL_NAMES[number]
+export type ToolSelection = Readonly<Record<Exclude<ToolName, 'record'>, boolean> & { record: boolean | 'decisions' }>
+
 export interface WorkspacePolicyPatch {
+  readonly tools?: Partial<ToolSelection>
   /** Per-workspace master gate; the safe initial is closed. */
-  readonly workspace?: FeaturePatch
+  readonly workspace?: FeaturePatch & { readonly decisionOnly?: boolean }
   /** Per-workspace Skill distribution; the safe initial is open. */
   readonly skills?: FeaturePatch
   readonly binding?: FeaturePatch
@@ -40,7 +46,8 @@ export const DISPLAY_NAMES = ['header', 'inputSummary', 'rightPanel', 'sessionLi
 export type FeatureName = typeof FEATURE_NAMES[number]
 export type PolicySource = 'workspace' | 'global' | 'safe-initial'
 export type PolicyField =
-  | 'workspace.enabled' | 'skills.enabled'
+  | `tools.${ToolName}`
+  | 'workspace.enabled' | 'workspace.decisionOnly' | 'skills.enabled'
   | 'binding.enabled' | 'lifecycle.enabled' | 'windows.enabled'
   | 'ticketProgress.enabled' | 'pendingDecisions.enabled' | 'pendingDecisions.interactionMode'
   | 'windows.ticketWindowSize' | 'windows.runningSubagentLimit'
@@ -53,6 +60,8 @@ export interface EffectivePolicy {
   readonly extensionEnabled: boolean
   /** Per-workspace gate, resolved; the safe initial is closed. */
   readonly workspaceEnabled: boolean
+  readonly decisionOnly: boolean
+  readonly tools: ToolSelection
   /** Skill distribution preference for this workspace, resolved; the safe initial is open. */
   readonly skillsEnabled: boolean
   /** Positive, verified eligibility for collaboration; raw gate preferences are not sufficient. */
@@ -61,12 +70,34 @@ export interface EffectivePolicy {
     readonly requested: boolean
     /** configured is policy intent, NOT a claim of installed/enforced host capability. */
     readonly status: 'disabled' | 'configured' | 'unsupported'
-    readonly reason: 'extension-disabled' | 'workspace-disabled' | 'skills-disabled' | 'feature-disabled' | 'workspace-unverified' | 'window-capacity-unset' | null
+    readonly reason: 'extension-disabled' | 'workspace-disabled' | 'skills-disabled' | 'feature-disabled' | 'workspace-unverified' | 'window-capacity-unset' | 'decision-only' | null
   }>>
   readonly windows: { readonly ticketWindowSize: number | null; readonly runningSubagentLimit: number | null }
   readonly pendingDecisions: { readonly interactionMode: DecisionInteractionMode }
   readonly display: Required<DisplayPatch>
   readonly sources: Readonly<Record<PolicyField, PolicySource>>
+}
+
+export function fullCollaboration(policy: EffectivePolicy | undefined): policy is EffectivePolicy & { decisionOnly: false } {
+  return policy?.collaborationEnabled === true && !policy.decisionOnly
+}
+
+export function recordTool(policy: EffectivePolicy): ToolSelection['record'] {
+  return policy.decisionOnly ? 'decisions' : policy.tools.record
+}
+
+/** Select names, not authority. Actual registration and caller authorization are still mandatory. */
+export function selectedTools(policy: EffectivePolicy, owner: boolean): string[] {
+  if (!policy.collaborationEnabled) return []
+  const result: string[] = []
+  for (const key of TOOL_NAMES) {
+    if (key === 'record') {
+      const mode = recordTool(policy)
+      if (mode === true) result.push('mattpocock_record')
+      else if (mode === 'decisions' && owner) result.push('mattpocock_decision')
+    } else if (!policy.decisionOnly && policy.tools[key]) result.push('mattpocock_' + key)
+  }
+  return result
 }
 
 /** No new-work automation and no guessed numeric capacities. */
@@ -81,7 +112,7 @@ function parseInteractionMode(value: unknown, where: string): DecisionInteractio
 }
 
 function parsePatch(value: unknown, where: string): WorkspacePolicyPatch {
-  const raw = record(value, where, [...FEATURE_NAMES, 'workspace', 'skills', 'display'])
+  const raw = record(value, where, [...FEATURE_NAMES, 'workspace', 'skills', 'tools', 'display'])
   const result: Record<string, unknown> = {}
   for (const feature of FEATURE_NAMES) {
     if (!Object.hasOwn(raw, feature)) continue
@@ -99,8 +130,20 @@ function parsePatch(value: unknown, where: string): WorkspacePolicyPatch {
   }
   for (const gate of ['workspace', 'skills'] as const) {
     if (!Object.hasOwn(raw, gate)) continue
-    const group = record(raw[gate], where + '.' + gate, ['enabled'])
-    if (Object.hasOwn(group, 'enabled')) result[gate] = { enabled: boolean(group.enabled, where + '.' + gate + '.enabled') }
+    const keys = gate === 'workspace' ? ['enabled', 'decisionOnly'] : ['enabled']
+    const group = record(raw[gate], where + '.' + gate, keys)
+    const parsed: Record<string, boolean> = {}
+    for (const key of keys) if (Object.hasOwn(group, key)) parsed[key] = boolean(group[key], where + '.' + gate + '.' + key)
+    if (Object.keys(parsed).length) result[gate] = parsed
+  }
+  if (Object.hasOwn(raw, 'tools')) {
+    const group = record(raw.tools, where + '.tools', TOOL_NAMES)
+    const parsed: Partial<Record<ToolName, boolean | 'decisions'>> = {}
+    for (const key of TOOL_NAMES) {
+      if (!Object.hasOwn(group, key)) continue
+      parsed[key] = key === 'record' && group[key] === 'decisions' ? 'decisions' : boolean(group[key], where + '.tools.' + key)
+    }
+    if (Object.keys(parsed).length) result.tools = parsed
   }
   if (Object.hasOwn(raw, 'display')) {
     const group = record(raw.display, where + '.display', DISPLAY_NAMES)
@@ -139,7 +182,7 @@ export function protectSkillsTransition(previous: PolicyIntent, draft: PolicyInt
   const workspace = (patch: WorkspacePolicyPatch, defaults: WorkspacePolicyPatch) => patch.workspace?.enabled ?? defaults.workspace?.enabled ?? false
   const toggleDefaults = skills({}, previous.defaults) !== skills({}, draft.defaults)
   const resetDefaults = toggleDefaults && workspace({}, draft.defaults)
-  const defaults = resetDefaults ? { ...draft.defaults, workspace: { enabled: false } } : draft.defaults
+  const defaults = resetDefaults ? { ...draft.defaults, workspace: { ...draft.defaults.workspace, enabled: false } } : draft.defaults
   const overrides = new Map(Object.entries(draft.workspaceOverrides))
   const find = (intent: PolicyIntent, key: string) => Object.hasOwn(intent.workspaceOverrides, key) ? intent.workspaceOverrides[key]! : {}
   for (const key of new Set([...Object.keys(previous.workspaceOverrides), ...overrides.keys()])) {
@@ -148,10 +191,10 @@ export function protectSkillsTransition(previous: PolicyIntent, draft: PolicyInt
     const newSkills = skills(patch, draft.defaults)
     if (oldSkills !== newSkills && workspace(patch, defaults)) {
       // Includes an inherited ON or a simultaneous explicit attempt to turn both gates on.
-      overrides.set(key, { ...patch, workspace: { enabled: false } })
+      overrides.set(key, { ...patch, workspace: { ...patch.workspace, enabled: false } })
     } else if (oldSkills && newSkills && workspace(patch, draft.defaults) && !workspace(patch, defaults)) {
       // A pinned Skills-on exception should not be turned off by a synthesized default reset.
-      overrides.set(key, { ...patch, workspace: { enabled: true } })
+      overrides.set(key, { ...patch, workspace: { ...patch.workspace, enabled: true } })
     }
   }
   return parsePolicyIntent({ ...draft, defaults, workspaceOverrides: Object.fromEntries(overrides) })
@@ -164,12 +207,13 @@ export function resolvePolicy(policy: PolicySnapshot, controlWorkspaceId: string
   boolean(workspaceVerified, 'workspaceVerified')
   const override = Object.hasOwn(parsed.workspaceOverrides, workspaceId) ? parsed.workspaceOverrides[workspaceId]! : {}
   const sources = {} as Record<PolicyField, PolicySource>
-  const choose = (group: keyof WorkspacePolicyPatch, key: string, initial: boolean | number | DecisionInteractionMode | null): boolean | number | DecisionInteractionMode | null => {
+  type Leaf = boolean | number | DecisionInteractionMode | 'decisions' | null
+  const choose = (group: keyof WorkspacePolicyPatch, key: string, initial: Leaf): Leaf => {
     const workspace = override[group] as Record<string, unknown> | undefined
     const global = parsed.defaults[group] as Record<string, unknown> | undefined
     const field = (group + '.' + key) as PolicyField
-    if (workspace && Object.hasOwn(workspace, key)) { sources[field] = 'workspace'; return workspace[key] as boolean | number | DecisionInteractionMode }
-    if (global && Object.hasOwn(global, key)) { sources[field] = 'global'; return global[key] as boolean | number | DecisionInteractionMode }
+    if (workspace && Object.hasOwn(workspace, key)) { sources[field] = 'workspace'; return workspace[key] as Leaf }
+    if (global && Object.hasOwn(global, key)) { sources[field] = 'global'; return global[key] as Leaf }
     sources[field] = 'safe-initial'
     return initial
   }
@@ -177,20 +221,23 @@ export function resolvePolicy(policy: PolicySnapshot, controlWorkspaceId: string
     ticketWindowSize: choose('windows', 'ticketWindowSize', null) as number | null,
     runningSubagentLimit: choose('windows', 'runningSubagentLimit', null) as number | null,
   }
-  const pendingDecisions = { interactionMode: choose('pendingDecisions', 'interactionMode', 'native-question') as DecisionInteractionMode }
+  const tools = Object.fromEntries(TOOL_NAMES.map(key => [key, choose('tools', key, true)])) as ToolSelection
+  const decisionOnly = choose('workspace', 'decisionOnly', false) as boolean
+  const pendingDecisions = { interactionMode: choose('pendingDecisions', 'interactionMode', decisionOnly ? 'async-decision' : 'native-question') as DecisionInteractionMode }
   const workspaceEnabled = choose('workspace', 'enabled', false) as boolean
   const skillsEnabled = choose('skills', 'enabled', true) as boolean
   const collaborationEnabled = parsed.extensionEnabled && workspaceEnabled && skillsEnabled && workspaceVerified
   const features = {} as Record<FeatureName, EffectivePolicy['features'][FeatureName]>
   for (const feature of FEATURE_NAMES) {
-    const requested = choose(feature, 'enabled', false) as boolean
-    const reason = !skillsEnabled ? 'skills-disabled' : !parsed.extensionEnabled ? 'extension-disabled' : !workspaceEnabled ? 'workspace-disabled' : !requested ? 'feature-disabled'
+    const configured = choose(feature, 'enabled', false) as boolean
+    const requested = decisionOnly ? feature === 'pendingDecisions' : configured
+    const reason = !skillsEnabled ? 'skills-disabled' : !parsed.extensionEnabled ? 'extension-disabled' : !workspaceEnabled ? 'workspace-disabled' : decisionOnly && !requested ? 'decision-only' : !requested ? 'feature-disabled'
       : !workspaceVerified ? 'workspace-unverified'
       : feature === 'windows' && (windows.ticketWindowSize === null || windows.runningSubagentLimit === null) ? 'window-capacity-unset' : null
     features[feature] = { requested, status: reason === null ? 'configured'
       : reason === 'workspace-unverified' || reason === 'window-capacity-unset' ? 'unsupported' : 'disabled', reason }
   }
-  const display = Object.fromEntries(DISPLAY_NAMES.map(key => [key, choose('display', key, DISPLAY_INITIAL[key])])) as Required<DisplayPatch>
+  const display = Object.fromEntries(DISPLAY_NAMES.map(key => [key, choose('display', key, decisionOnly && key === 'inputSummary' || DISPLAY_INITIAL[key])])) as Required<DisplayPatch>
   return freeze({ configurationRevision: parsed.revision, controlWorkspaceId: workspaceId, workspaceVerified,
-    extensionEnabled: parsed.extensionEnabled, workspaceEnabled, skillsEnabled, collaborationEnabled, features, windows, pendingDecisions, display, sources })
+    extensionEnabled: parsed.extensionEnabled, workspaceEnabled, decisionOnly, tools, skillsEnabled, collaborationEnabled, features, windows, pendingDecisions, display, sources })
 }

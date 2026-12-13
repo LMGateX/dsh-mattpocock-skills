@@ -9,6 +9,8 @@ export interface ModelBinding {
   callerSessionId: string
   principal: string
   scopeFingerprint: string
+  /** The authenticated binding prevents reuse between distinct body readers. */
+  detailTool?: 'mattpocock_decision' | 'mattpocock_controls' | 'mattpocock_history' | 'mattpocock_worktree' | 'mattpocock_resource' | 'mattpocock_audit'
 }
 export type ModelSourceDomain = 'records' | 'windows' | 'assignment' | 'worktree-binding' | 'observation' | 'policy' | 'resource' | 'audit' | 'history'
 export interface ModelSource {
@@ -399,7 +401,9 @@ export function createModelOutput(options: { secret?: Uint8Array; mountEpoch?: s
       const bytes = 'bytes' in body ? body.bytes.subarray(offset, windowEnd) : await canonicalWindow(value, body.index, offset, windowEnd, signal)
       signal?.throwIfAborted()
       if (offset < totalBytes && (bytes[0]! & 0xc0) === 0x80) throw invalidOffset()
-      const envelope = (end: number) => ({ ...binding, schemaVersion: 2 as const, representationVersion: representation, kind: 'content' as const, contentType: 'application/json' as const, encoding: 'utf-8' as const, next: end === totalBytes ? null : { tool: 'mattpocock_record', request: { action: 'detail', locator: request.locator, offset: end } }, locator: request.locator, sourceVersion: source.sourceVersion, contentHash, totalBytes, offset, nextOffset: end, done: end === totalBytes, data: bytes.toString('utf8', 0, end - offset), ...(source.coverage === undefined ? {} : { coverage: source.coverage }) })
+      const { detailTool = 'mattpocock_record', ...identity } = binding
+      const action = detailTool === 'mattpocock_record' || detailTool === 'mattpocock_decision' ? 'detail' : 'content'
+      const envelope = (end: number) => ({ ...identity, schemaVersion: 2 as const, representationVersion: representation, kind: 'content' as const, contentType: 'application/json' as const, encoding: 'utf-8' as const, next: end === totalBytes ? null : { tool: detailTool, request: { action, locator: request.locator, offset: end } }, locator: request.locator, sourceVersion: source.sourceVersion, contentHash, totalBytes, offset, nextOffset: end, done: end === totalBytes, data: bytes.toString('utf8', 0, end - offset), ...(source.coverage === undefined ? {} : { coverage: source.coverage }) })
       // Upper bound by raw bytes first, then account for all JSON string escaping and metadata.
       let low = offset
       let high = Math.min(totalBytes, offset + MODEL_READ_LIMIT)

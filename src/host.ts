@@ -31,11 +31,12 @@ import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { TypertContribution } from '@deepseek-ai/dsh-typert-registry'
 import { z } from 'zod'
-import { createModelTools, modelAdapterError, sourceKey } from './model-tools.js'
+import { createModelTools, isContentTool, modelAdapterError, sourceKey } from './model-tools.js'
 import type { ModelIdentity } from './model-tools.js'
 import { isWorktreeCreationTool } from './runtime.js'
-import { modelToolDescription, parseRecordReadQuery, parseTeamRequest, recordCommandShape, RecordRequestError, recordToolParameters, type TeamRequest } from './model-tool-contract.js'
+import { decisionToolParameters, parseDecisionReadQuery, modelToolDescription, parseRecordReadQuery, parseTeamRequest, recordCommandShape, RecordRequestError, recordToolParameters, type TeamRequest } from './model-tool-contract.js'
 import { hasCollaborationToolHistory, isOwnedCollaborationReplayMessage, stripOwnedCollaborationReplay, TEAM_ROLE_SECTION } from './silent-replay.js'
+import type { ReplayScope } from './silent-ptc-sdk.js'
 import { projectSilentCompactionInput } from './silent-compaction.js'
 import { previewText } from './controls/model-output.js'
 import { createDomainControlsStorage } from './controls/storage.js'
@@ -46,7 +47,7 @@ import { createDomainInstrumentStorage } from './controls/instrument-storage.js'
 import type { InstrumentStorage } from './controls/instrument-storage.js'
 import { parseInstrumentCommand, parseInstrumentDocument } from './controls/instrument-state.js'
 import type { InstrumentCommand } from './controls/instrument-state.js'
-import { INITIAL_POLICY, parsePolicyIntent, parsePolicySnapshot, resolvePolicy } from './controls/policy.js'
+import { fullCollaboration, INITIAL_POLICY, parsePolicyIntent, parsePolicySnapshot, resolvePolicy, selectedTools } from './controls/policy.js'
 import type { EffectivePolicy, PolicyIntent, PolicySnapshot } from './controls/policy.js'
 import { INITIAL_SUPERVISION_CONFIG, parseSupervisionConfigDocument, parseSupervisionConfigIntent, parseSupervisionConfigSnapshot, resolveSupervisionSettings } from './controls/supervision-config.js'
 import type { SupervisionConfigIntent, SupervisionConfigSnapshot } from './controls/supervision-config.js'
@@ -80,9 +81,9 @@ function snapshotContent(value: unknown): string {
     .map(([key, entry]) => JSON.stringify(key) + ':' + snapshotContent(entry)).join(',') + '}'
 }
 const immutableSnapshots = new WeakSet<UserMessage>()
-export function makeSnapshotMessage(text: string): UserMessage {
+export function makeSnapshotMessage(text: string, decisionOnly = false): UserMessage {
   if (typeof text !== 'string' || text.length > 262144 || text.includes('\0')) throw new ControlsError('invalid-input', 'snapshot must be bounded text')
-  const message = freeze(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: 'collaboration-instrument', text }] } }))
+  const message = freeze(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'mattpocock-controls', form: 'snapshot', sections: [{ name: decisionOnly ? 'decision-instrument' : 'collaboration-instrument', text }] } }))
   immutableSnapshots.add(message)
   return message
 }
@@ -91,7 +92,7 @@ function isOwnedSnapshot(message: UserMessage): boolean {
   const { source, content } = message
   return source?.kind === 'mattpocock-controls' && source.form === 'snapshot'
     && Array.isArray(source.sections) && source.sections.length === 1
-    && source.sections[0]?.name === 'collaboration-instrument'
+    && (source.sections[0]?.name === 'collaboration-instrument' || source.sections[0]?.name === 'decision-instrument')
     && content.length === 1 && content[0]?.type === 'text' && source.sections[0].text === content[0].text
 }
 export function makeSupervisionNotice(episode: SupervisionEpisode): UserMessage {
@@ -506,7 +507,7 @@ class NativeRunningCounter {
     if (this.#committedPolicy?.revision === policy.revision) return
     this.#committedPolicy = policy
     for (const [owner, permit] of this.#permits) {
-      if (!resolvePolicy(policy, permit.workspaceId, true).collaborationEnabled) this.#forgetOwner(owner, permit)
+      if (!fullCollaboration(resolvePolicy(policy, permit.workspaceId, true))) this.#forgetOwner(owner, permit)
     }
   }
   policyUnavailable(): void {
@@ -545,7 +546,7 @@ class NativeRunningCounter {
     const current = this.#active(owner)
     if (prior !== undefined && prior !== current) return undefined
     const committed = this.#committedPolicy
-    if (policy?.collaborationEnabled !== true || committed !== undefined && !resolvePolicy(committed, policy.controlWorkspaceId, true).collaborationEnabled) {
+    if (!fullCollaboration(policy) || committed !== undefined && !fullCollaboration(resolvePolicy(committed, policy.controlWorkspaceId, true))) {
       if (current !== undefined) this.#forgetOwner(owner, current)
       return undefined
     }
@@ -566,7 +567,7 @@ class NativeRunningCounter {
       const policy = await this.#readPolicy(owner, permit.lifetime.signal)
       if (this.#active(owner) !== permit) return false
       if (this.#liveAgent(owner) !== live) continue
-      if (policy?.collaborationEnabled === true && policy.controlWorkspaceId === permit.workspaceId) {
+      if (fullCollaboration(policy) && policy.controlWorkspaceId === permit.workspaceId) {
         permit.liveOwner = live === undefined ? undefined : new WeakRef(live)
         return true
       }
@@ -1458,7 +1459,7 @@ export interface RuntimeFacade {
   readInputProgress?(caller: HostCaller, sessionId: string, signal: AbortSignal): Promise<InputProgress>
   /** Operator-only audited owner read; callback must only read the audit source. */
   withSupervisionOwner?<T>(caller: HostCaller, sessionId: string, signal: AbortSignal, read: (ownerSessionId: string) => Promise<T>): Promise<T>
-  applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal): Promise<unknown>
+  applyInstrument(caller: HostCaller, sessionId: string, command: InstrumentCommand, signal: AbortSignal, decisionTool?: boolean): Promise<unknown>
   applyTicketWindow(caller: HostCaller, sessionId: string, command: TicketWindowCommand, signal: AbortSignal): Promise<unknown>
   teamAction?(caller: HostCaller, request: TeamRequest, signal: AbortSignal): Promise<HostJson>
   admitTeamMember?(caller: HostCaller, signal: AbortSignal): Promise<void>
@@ -1513,7 +1514,7 @@ export interface HostPorts {
   /** @internal Open a needed automatic source before sampling its proof. No-op for an opened handle. */
   prepareConsumptionStorage?(source: ConsumptionStorage): Promise<unknown> | undefined
   /** @internal Previously opened, synchronous source-health and row-identity proof. */
-  consumptionStorageProof?(instanceId: string, coordinator: boolean, workspaceId: string): readonly (number | null | undefined)[]
+  consumptionStorageProof?(instanceId: string, coordinator: boolean, workspaceId: string, decisionOnly?: boolean): readonly (number | null | undefined)[]
   readonly authority: ControlsAuthority
   /** Resolve the trusted root policy without opening or creating an instrument instance. */
   readSessionPolicy?(sessionId: string, signal?: AbortSignal): Promise<EffectivePolicy | undefined>
@@ -1530,7 +1531,7 @@ export interface HostPorts {
   /** Background startup notification retries await registration; factories must not await their flush. */
   readonly notificationObserverReady?: Promise<void>
   gitRunnerForSession(sessionId: string, signal: AbortSignal): AuthorizedGitRunner
-  makeSnapshotMessage(text: string): UserMessage
+  makeSnapshotMessage(text: string, decisionOnly?: boolean): UserMessage
   /** Program-only proof on the exact live model surface; preparation/log existence is not visibility. */
   snapshotVisible?(caller: HostCaller, actualAgent: Agent, message: UserMessage): boolean
   /** Process-local mechanical measurements; no sessions, paths or payloads. */
@@ -2543,10 +2544,11 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       if (session instanceof NativeSession && session.header.origin !== 'subagent') stepWorkspaceHints.set(agent, { session: new WeakRef(session), workspaceId: policy.controlWorkspaceId })
       return { policy, ownerSessionId: fallback.ownerSessionId, proofCurrent }
     }
+    const decisionTool = 'mattpocock_decision'
     const collaborationForAgent = async (agent: Agent | undefined, signal?: AbortSignal): Promise<boolean> => {
       if (liveScope(agent) === undefined || agent === undefined) return false
       const policy = await readSessionPolicy(agent.id, signal)
-      return liveScope(agent) !== undefined && policy?.collaborationEnabled === true
+      return liveScope(agent) !== undefined && fullCollaboration(policy)
     }
     const modelCollaborationForAgent = async (agent: Agent | undefined, signal?: AbortSignal): Promise<boolean> => {
       if (agent === undefined || liveScope(agent) !== agent) return false
@@ -2558,11 +2560,29 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     // a cached admission is never authority for an actual plugin effect.
     const collaborationTools = new AgentToolRegistry()
     const toolNames = new Set<string>()
-    const toolWorkspace = new WeakMap<Agent, string>()
     const toolOwner = new WeakMap<Agent, string>()
+    type ToolSurface = { readonly workspace?: string; readonly key: string; readonly names: readonly string[]; readonly standard: boolean }
+    const noTools: ToolSurface = { key: 'off', names: [], standard: false }
+    const surfaces = new WeakMap<Agent, ToolSurface>()
+    const surfaceFor = (agent: Agent, policy?: EffectivePolicy): ToolSurface => {
+      if (!policy?.collaborationEnabled || policy.decisionOnly && agent.session.header.origin === 'subagent') return noTools
+      const names = selectedTools(policy, agent.session.header.origin !== 'subagent')
+      const standard = !policy.decisionOnly && Object.values(policy.tools).every(value => value === true)
+      return { workspace: policy.controlWorkspaceId, key: JSON.stringify([policy.controlWorkspaceId, policy.decisionOnly, names]), names, standard }
+    }
+    const requireTool = async (agent: Agent | undefined, name: string, signal: AbortSignal) => {
+      if (!agent || liveScope(agent) !== agent) deny('collaboration is unavailable for this session')
+      const cut = await readSessionPolicyCut(agent.id, signal)
+      if (!cut || liveScope(agent) !== agent || !surfaceFor(agent, cut.policy).names.includes(name)) deny('collaboration is unavailable for this session')
+      if (name === 'mattpocock_team') {
+        const role = teamRole(agent.id, cut.ownerSessionId)
+        if (role !== 'lead' && role !== 'direct') deny('Team delivery is unavailable for this session')
+      } else if (!mayUseInstruments(agent, cut.ownerSessionId)) deny('collaboration is unavailable for this session')
+      return cut.policy.tools
+    }
     const hasVerifiedToolScope = (scope: object): boolean => {
       const agent = liveScope(scope)
-      const workspace = agent === undefined ? undefined : toolWorkspace.get(agent)
+      const workspace = agent === undefined ? undefined : surfaces.get(agent)?.workspace
       const owner = agent === undefined ? undefined : toolOwner.get(agent)
       try { return agent !== undefined && owner !== undefined && workspace !== undefined && ctx.workspaceRegistry.get(WorkspaceId(workspace)) !== undefined && mayUseInstruments(agent, owner) }
       catch { return false }
@@ -2574,23 +2594,25 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const refreshTokens = new WeakMap<Agent, object>()
     let toolPolicyRevision: number | undefined
     let toolPolicyEpoch = 0
-    const applyToolVisibility = (agent: Agent, enabled: boolean) => collaborationTools.set(agent, enabled ? [...toolNames] : [])
+    const applyToolVisibility = (agent: Agent, surface: ToolSurface) => {
+      surfaces.set(agent, surface)
+      collaborationTools.set(agent, surface.names.filter(name => toolNames.has(name)))
+    }
     const refreshToolVisibility = async (agent: Agent, signal?: AbortSignal, read?: typeof readPreStepPolicy): Promise<boolean> => {
       const epoch = toolPolicyEpoch, token = {}
       refreshTokens.set(agent, token)
       if (liveScope(agent) === undefined) return false
       const cut = read === undefined ? await readSessionPolicyCut(agent.id, signal) : await read(agent, signal)
       if (toolPolicyEpoch !== epoch || refreshTokens.get(agent) !== token || liveScope(agent) === undefined || signal?.aborted) return false
-      const enabled = cut?.policy.collaborationEnabled === true
-      if (cut === undefined) { toolWorkspace.delete(agent); toolOwner.delete(agent) }
-      else { toolWorkspace.set(agent, cut.policy.controlWorkspaceId); toolOwner.set(agent, cut.ownerSessionId) }
-      applyToolVisibility(agent, enabled)
-      return enabled && mayUseInstruments(agent, cut.ownerSessionId)
+      if (cut === undefined) toolOwner.delete(agent); else toolOwner.set(agent, cut.ownerSessionId)
+      const surface = surfaceFor(agent, cut?.policy)
+      applyToolVisibility(agent, surface)
+      return surface !== noTools && cut !== undefined && mayUseInstruments(agent, cut.ownerSessionId)
     }
     withdrawToolPolicy = () => {
       toolPolicyEpoch += 1
       toolPolicyRevision = undefined
-      for (const agent of ctx.agents.list()) { toolWorkspace.delete(agent); applyToolVisibility(agent, false) }
+      for (const agent of ctx.agents.list()) applyToolVisibility(agent, noTools)
     }
     publishToolPolicy = async policy => {
       if (closing || (toolPolicyRevision !== undefined && policy.revision <= toolPolicyRevision)) return
@@ -2601,8 +2623,10 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       // asynchronous workspace reads below can yield. Different workspaces keep
       // their independent permission; an unverified binding never grants one.
       for (const agent of agents) {
-        const workspace = toolWorkspace.get(agent)
-        if (workspace === undefined || !resolvePolicy(policy, workspace, true).collaborationEnabled) applyToolVisibility(agent, false)
+        const current = surfaces.get(agent)
+        if (!current?.workspace || current.key !== surfaceFor(agent, resolvePolicy(policy, current.workspace, true)).key) {
+          applyToolVisibility(agent, noTools)
+        }
       }
       await Promise.all(agents.map(agent => refreshToolVisibility(agent)))
     }
@@ -2668,7 +2692,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         if (source === 'windows') return windowOpened === undefined ? openWindows() : undefined
         return resourceOpened === undefined ? openResources() : undefined
       },
-      consumptionStorageProof: (instance, coordinator, workspace) => {
+      consumptionStorageProof: (instance, coordinator, workspace, decisionOnly) => {
+        if (decisionOnly) return [proveInstruments?.(instance)]
         // Grants change authority to write configuration, not effective workspace
         // policy or any fact in the automatic body. Still fence pending/unknown health.
         const grantHealth = versionedStorageProof(grants)
@@ -2728,9 +2753,13 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         const notice: OwnerNotificationInput = freeze({ notificationId: id(raw.notificationId, 'notificationId'), ownerSessionId: id(raw.ownerSessionId, 'ownerSessionId'), instrumentInstanceId: id(raw.instrumentInstanceId, 'instrumentInstanceId'), businessRevision: revision(raw.businessRevision, 'businessRevision'), authorPrincipalId: id(raw.authorPrincipalId, 'authorPrincipalId') })
         const owner = ctx.agents.get(SessionId(notice.ownerSessionId))
         if (!owner) return { status: 'offline', messageId: null }
-        if (owner.session.header.id !== owner.id || owner.session.header.origin === 'subagent' || typeof owner.steer !== 'function'
-          || !await collaborationForAgent(owner, control)) return { status: 'unavailable', messageId: null }
-        const summary = ('Collaboration instruments updated at revision ' + notice.businessRevision + '. Review the saved snapshot; no task outcome is inferred.').slice(0, 120)
+        const surface = surfaceFor(owner, await readSessionPolicy(owner.id, control))
+        if (liveScope(owner) !== owner || owner.session.header.id !== owner.id || owner.session.header.origin === 'subagent' || typeof owner.steer !== 'function'
+          || !(surface.names.includes('mattpocock_record') || surface.names.includes(decisionTool) && notice.notificationId.startsWith('decision:'))) {
+          return { status: 'unavailable', messageId: null }
+        }
+        const summary = notice.notificationId.startsWith('decision:') ? 'A user decision changed. Review the current answer.'
+          : ('Collaboration instruments updated at revision ' + notice.businessRevision + '. Review the saved snapshot; no task outcome is inferred.').slice(0, 120)
         const message = createUserMessage({ content: [{ type: 'text', text: summary }], source: { kind: 'mattpocock-controls-notification', form: 'notice', summary, ...notice } })
         noticeAttempts.set(message.id, { input: notice, actualAgent: owner, message })
         try { control.throwIfAborted(); owner.steer(message) }
@@ -2771,7 +2800,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         if (cwd !== undefined && !hasNativeInitialChildCwd(ctx)) throw new ResourceError('unsupported', 'nativeInitialChildCwd unsupported; no child was requested')
         const control = AbortSignal.any([exec.signal, lifetime.signal])
         const verifyCwd = cwd === undefined ? undefined : await authorizeInitialChildCwd(ctx, exec.agent!, cwd, control)
-        if (!await modelCollaborationForAgent(exec.agent, control)) deny('collaboration is unavailable for this session')
+        await requireTool(exec.agent, 'mattpocock_delegate', control)
         const maxDepth = native.resolveMaxDepth()
         lifetime.signal.throwIfAborted(); exec.signal.throwIfAborted(); agentCaller(ctx, exec.agent)
         verifyCwd?.()
@@ -2870,7 +2899,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       return undefined
     }
     let syncAuditTool: (snapshot: SupervisionConfigSnapshot) => void = () => {}
-    const assembledAdmission = new WeakMap<Agent, { readonly signal: AbortSignal; readonly allowed: boolean; readonly pointer: boolean }>()
+    const assembledAdmission = new WeakMap<Agent, { readonly signal: AbortSignal; readonly surface: ToolSurface; readonly pointer: boolean }>()
     const pointerAdmission = new WeakMap<Agent, AbortSignal>()
     const onPolicyChanged = () => options.onPolicyChanged?.()
     const service = new MattPocockControlsService(ctx, active, ports, grants, supervisionStorage, { signal: lifetime.signal, track, onPolicyChanged, onSupervisionChanged: snapshot => syncAuditTool(snapshot) })
@@ -2896,6 +2925,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           const signal = AbortSignal.any([exec.signal, lifetime.signal])
           try {
             const caller = agentCaller(ctx, exec.agent), { request } = toolRecord(args, 'tool arguments', ['request'])
+            await requireTool(exec.agent, 'mattpocock_team', signal)
             return await track(() => active.teamAction!(caller, parseTeamRequest(request), signal))
           } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
         },
@@ -2903,8 +2933,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const visible = (scope?: object) => {
         if (scope === undefined) return true
         const agent = liveScope(scope), owner = agent === undefined ? undefined : toolOwner.get(agent)
-        if (agent === undefined || owner === undefined || !collaborationTools.get('mattpocock_controls', agent)) return false
-        const workspace = toolWorkspace.get(agent)
+        if (agent === undefined || owner === undefined || !surfaces.get(agent)?.names.includes('mattpocock_team')) return false
+        const workspace = surfaces.get(agent)?.workspace
         if (workspace === undefined || ctx.workspaceRegistry.get(WorkspaceId(workspace)) === undefined) return false
         const role = teamRole(agent.id, owner)
         return role === 'lead' || role === 'direct'
@@ -2932,30 +2962,43 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         default: throw new RequestError('request.action is required and must be read, detail, or apply.')
       }
     }
-    const recordCommand = (raw: Record<string, unknown>) => toolInput(() => parseInstrumentCommand(raw.command), () => recordCommandShape(raw.command))
+    const recordCommand = (raw: Record<string, unknown>, decisionOnly = false) => {
+      const command = toolInput(() => parseInstrumentCommand(raw.command), () => recordCommandShape(raw.command, decisionOnly))
+      if (decisionOnly && !(command.action === 'put-decision' && command.value.ticketIds === undefined && command.value.awaitingImplementation === undefined || command.action === 'set-decision-view' || command.action === 'adopt-decision-recommendation'))
+        throw new RequestError('Only put-decision, set-decision-view and adopt-decision-recommendation are supported with the published fields.')
+      return command
+    }
     type MountedAction = (raw: Record<string, unknown>, caller: HostCaller, exec: ToolRunContext, who: ModelIdentity) => Promise<unknown>
     const tool = (name: string, description: string, action: MountedAction) => {
-      const structured = name === 'mattpocock_record'
+      const decisionOnly = name === decisionTool
+      const structured = decisionOnly || name === 'mattpocock_record'
       const run = async (args: unknown, exec: ToolRunContext, act: MountedAction) => {
         const signal = AbortSignal.any([exec.signal, lifetime.signal])
         try {
           signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request')
           const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
           return parseHostJson(JSON.parse(JSON.stringify(await track(async () => {
-            if (!await modelCollaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-            const who = await model.identity(caller, controlled.signal)
-            if (!await modelCollaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-            const result = await act(raw, caller, controlled, who)
-            if (!mayUseInstruments(controlled.agent!, who.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
-            let projected
-            try { projected = await model.project(name, who, raw, result, controlled.signal) }
-            catch (error) { controlled.signal.throwIfAborted(); projected = model.projectionFailure(name, who, raw, result, error) }
-            if (!mayUseInstruments(controlled.agent!, who.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
-            return model.finish(projected, name, raw)
+            await requireTool(controlled.agent, name, signal)
+            const who = await model.identity(caller, signal)
+            const selection = await requireTool(controlled.agent, name, signal)
+            return model.withTools(selection, async () => {
+              if (isContentTool(name) && raw.action === 'content') {
+                const body = await model.content(name, caller, raw, signal)
+                if (!mayUseInstruments(controlled.agent!, who.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
+                return body
+              }
+              const result = await act(raw, caller, controlled, who)
+              if (!mayUseInstruments(controlled.agent!, who.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
+              let projected
+              try { projected = await model.project(name, who, raw, result, controlled.signal) }
+              catch (error) { controlled.signal.throwIfAborted(); projected = model.projectionFailure(name, who, raw, result, error) }
+              if (!mayUseInstruments(controlled.agent!, who.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
+              return model.finish(projected, name, raw)
+            })
           }))))
         } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
       }
-      const definition = defineTool({ name, description: modelToolDescription(name, description), parameters: structured ? recordToolParameters : { request: { type: 'json', required: true } },
+      const definition = defineTool({ name, description: modelToolDescription(name, description), parameters: decisionOnly ? decisionToolParameters : structured ? recordToolParameters : { request: { type: 'json', required: true } },
         output: { schema: { type: 'json' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
         execute: (args, exec) => run(args, exec, action),
       })
@@ -2970,14 +3013,21 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
             return run(args, exec, async (raw, caller) => {
               await ports.authorizeCaller(caller, caller.sessionId!)
               const action = recordAction(raw)
-              if (action === 'read') parseRecordReadQuery(raw.query)
-              if (action === 'apply') recordCommand(raw)
+              if (action === 'read') (decisionOnly ? parseDecisionReadQuery : parseRecordReadQuery)(raw.query)
+              if (action === 'apply') recordCommand(raw, decisionOnly)
               throw new RequestError('request must match one of the published record action shapes: read, detail, or apply.')
             })
           }
         },
       }))
     }
+    tool(decisionTool, 'Manage genuine user decisions for this session. Read before writing. For new unresolved questions use workflowId=decisions, pending=true and addressee.kind=user. Record actual replies and sources on the same decision. Silence is not consent. Never self-authorize recommendation adoption.', async (raw, caller, exec, who) => {
+      await ports.authorizeCaller(caller, caller.sessionId!)
+      const action = recordAction(raw)
+      if (action === 'read') return model.decisions(caller, raw.query, exec.signal, who)
+      if (action === 'detail') return model.detail(caller, raw, exec.signal, true)
+      return active.applyInstrument(caller, caller.sessionId!, recordCommand(raw, true), exec.signal, true)
+    })
     tool('mattpocock_controls', 'Read saved workspace controls or save an explicitly delegated policy change. Extra keys are rejected and the error lists the accepted keys.', async (raw, caller, exec, who) => {
       if (raw.action === 'read') {
         toolRecord(raw, 'policy read', ['action', 'query']); await ports.authority.authorizePolicy(caller.principalId, 'read')
@@ -3023,13 +3073,13 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       else throw new RequestError('worktree action required at request.action; expected one of {"action":"read"} | {"action":"update","command":{...}} | {"action":"update-observation","command":{...}} | {"action":"reconcile","operationId":"existing-delegation-operation-id"}')
       await ports.authorizeCaller(caller, caller.sessionId!); return active.worktreeAction!(caller, caller.sessionId!, parseHostJson(raw), exec.signal)
     })
-    tool('mattpocock_resource', "Read one recorded resource: Git identity, retention and retirement facts. Use host worktree tools or Git for checkouts/branches and mattpocock_worktree for lane relationships.", async (raw, caller, exec) => {
+    tool('mattpocock_resource', "Read one recorded resource: Git identity, retention and retirement facts. Use host worktree tools or Git for checkouts/branches and mattpocock_worktree (if enabled) for lane relationships.", async (raw, caller, exec) => {
       await ports.authorizeCaller(caller, caller.sessionId!)
       const parsed = toolInput(() => parseResourceAction(raw), 'request for this tool must be {action:"read", resourceId: string} using a recorded resource ID.')
       if (parsed.action !== 'read') throw new ControlsError('feature-disabled', 'this tool only reads recorded resources; pass {action:"read", resourceId}. Creating, borrowing and retiring trees is Git work you do with the host tools.')
       return active.resourceAction(caller, caller.sessionId!, parsed, exec.signal)
     })
-    if (options.delegate === true && active.delegate) tool('mattpocock_delegate', 'Opt-in creation of a continuable spawn/fork child with durable intent, idempotency and a pre-creation scope check. Ordinary lanes should use native subagent/subagent_fork and mattpocock_assign instead. On DSH 0.2.3 the explicit worktree argument is unsupported: the header records the original project, not the effective checkout. Use native enter_worktree (when available), subagent/subagent_fork and mattpocock_assign; no strong binding is inferred. Native acceptance of the creation is not a completed binding or assignment; report those effects separately. Omitting worktree records only the inherited intent, not a claim that the lane owns a dedicated tree. Retrying the same operationId never creates a second child; use a new operationId when you want another one. When workflowId is given, ticketIds must name at least one ticket already recorded in this instrument; omit workflowId entirely for a ticketless research lane. If creation was accepted or its metadata is uncertain, use that existing child and verify the binding; never create it again. If assignment was not granted, grant it explicitly to the same child with mattpocock_assign. If recording is reported unknown or failed, read the binding with mattpocock_worktree before retrying.', async (raw, caller, exec) => {
+    if (options.delegate === true && active.delegate) tool('mattpocock_delegate', 'Opt-in creation of a continuable spawn/fork child with durable intent, idempotency and a pre-creation scope check. Ordinary lanes should use native subagent/subagent_fork and mattpocock_assign (if enabled) instead. On DSH 0.2.3 the explicit worktree argument is unsupported: the header records the original project, not the effective checkout. Use native enter_worktree (when available), subagent/subagent_fork and mattpocock_assign (if enabled); no strong binding is inferred. Native acceptance of the creation is not a completed binding or assignment; report those effects separately. Omitting worktree records only the inherited intent, not a claim that the lane owns a dedicated tree. Retrying the same operationId never creates a second child; use a new operationId when you want another one. When workflowId is given, ticketIds must name at least one ticket already recorded in this instrument; omit workflowId entirely for a ticketless research lane. If creation was accepted or its metadata is uncertain, use that existing child and verify the binding; never create it again. If assignment was not granted, grant it explicitly to the same child with mattpocock_assign if available. If recording is reported unknown or failed, read the binding with mattpocock_worktree if available before retrying.', async (raw, caller, exec) => {
       toolRecord(raw, 'delegation request', ['description', 'prompt', 'provider', 'worktree', 'operationId', 'workflowId', 'ticketIds'])
       await ports.authorizeCaller(caller, caller.sessionId!); return active.delegate!(caller, parseHostJson(raw), exec)
     })
@@ -3068,7 +3118,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       if (selected.source === null) throw new ControlsError('invalid-state', 'effective supervision policy unavailable')
       const view = { instance: selected.identity.instance, policy: selected.source.value as RuntimeSnapshot['policy'] }
       if (view.instance.ownerSessionId !== caller.sessionId) throw new ControlsError('access-denied', 'delivery supervision audit is owner-session only')
-      if (!view.policy.extensionEnabled || !view.policy.workspaceEnabled) throw new ControlsError('feature-disabled', 'collaboration controls are disabled for this workspace')
+      if (!view.policy.extensionEnabled || !view.policy.workspaceEnabled || view.policy.decisionOnly) throw new ControlsError('feature-disabled', 'collaboration controls are disabled for this workspace')
       const settings = resolveSupervisionSettings(supervisionSnapshot, view.instance.controlWorkspaceId)
       if (!settings.enabled) throw new ControlsError('feature-disabled', 'delivery supervision is disabled for this workspace')
       return { identity: selected.identity, settings }
@@ -3108,22 +3158,28 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           async execute(args, exec) {
             const signal = AbortSignal.any([exec.signal, lifetime.signal])
             try {
-              signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request', ['action', 'query'])
-              if (raw.action !== 'read') throw new RequestError('audit action required: {action:"read"}')
-              const controlled: ToolRunContext = { ...exec, signal, concludeTurn: exec.concludeTurn.bind(exec), deferContext: exec.deferContext.bind(exec) }
+              signal.throwIfAborted(); const caller = agentCaller(ctx, exec.agent), envelope = toolRecord(args, 'tool arguments', ['request']), raw = toolRecord(envelope.request, 'request')
+              const name = 'mattpocock_audit'
               await ports.authorizeCaller(caller, caller.sessionId!)
-               if (!await modelCollaborationForAgent(controlled.agent, controlled.signal)) deny('collaboration is unavailable for this session')
-              return parseHostJson(JSON.parse(JSON.stringify(await track(async () => {
-                 const authorized = await authorizeAudit(caller, controlled.signal)
-                 if (!mayUseInstruments(controlled.agent!, authorized.identity.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
-                 const result = await model.audit(authorized.identity, raw.query, controlled.signal, () => audit(authorized))
-                 if (!mayUseInstruments(controlled.agent!, authorized.identity.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
-                 return model.finish(result, 'mattpocock_audit', raw)
-              }))))
+              const selection = await requireTool(exec.agent, name, signal)
+              return parseHostJson(JSON.parse(JSON.stringify(await track(() => model.withTools(selection, async () => {
+                if (raw.action === 'content') {
+                 const body = await model.content(name, caller, raw, signal)
+                 if (!await modelCollaborationForAgent(exec.agent, signal)) deny('collaboration is unavailable for this session')
+                 return body
+                }
+                toolRecord(raw, 'request', ['action', 'query'])
+                if (raw.action !== 'read') throw new RequestError('audit action required: {action:"read"}')
+                const authorized = await authorizeAudit(caller, signal)
+                if (!mayUseInstruments(exec.agent!, authorized.identity.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
+                const result = await model.audit(authorized.identity, raw.query, signal, () => audit(authorized))
+                if (!mayUseInstruments(exec.agent!, authorized.identity.instance.ownerSessionId)) deny('collaboration is unavailable for this session')
+                return model.finish(result, 'mattpocock_audit', raw)
+              })))))
             } catch (error) { signal.throwIfAborted(); throw boundedError(error) }
           } }))
         for (const agent of ctx.agents.list()) {
-          if (collaborationTools.get('mattpocock_controls', agent) !== undefined) applyToolVisibility(agent, true)
+          applyToolVisibility(agent, surfaces.get(agent) ?? noTools)
         }
       } catch (error) {
         auditToolDispose = undefined
@@ -3186,7 +3242,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       let view: SupervisionFacts
       try {
         view = await readSupervisionFacts(agent, checkDue, signal)
-        if (view.instance.ownerSessionId !== ownerSessionId || view.instance.controlWorkspaceId !== identity.controlWorkspaceId || !view.policy.extensionEnabled || !view.policy.workspaceEnabled || !await canSupervise(agent)) return
+        if (view.instance.ownerSessionId !== ownerSessionId || view.instance.controlWorkspaceId !== identity.controlWorkspaceId || !view.policy.extensionEnabled || !view.policy.workspaceEnabled || view.policy.decisionOnly || !await canSupervise(agent)) return
         if (assignmentCache !== cacheAtRead) return
         rememberAssignment(agent, view.assignment)
       } finally { assignmentAttempts.delete(agent) }
@@ -3245,7 +3301,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     disposers.push(ctx.on('llm/stream', async function* (request, next) {
       if (!closing && String(request.purpose) === 'compaction' && request.sessionId !== undefined && !Object.isFrozen(request)) {
         const agent = liveScope(ctx.agents.get(SessionId(request.sessionId)))
-        if (agent !== undefined && !await modelCollaborationForAgent(agent, request.signal) && !closing) {
+        const cut = agent === undefined ? undefined : await readSessionPolicyCut(agent.id, request.signal)
+        if (agent !== undefined && !closing && (!cut || !surfaceFor(agent, cut.policy).standard || !mayUseInstruments(agent, cut.ownerSessionId))) {
           request.signal?.throwIfAborted()
           const projection = projectSilentCompactionInput(request)
           if (projection !== null) Object.assign(request, projection)
@@ -3317,7 +3374,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       const owner = toolOwner.get(agent)
       if (agent.session.header.origin !== 'subagent' || (owner !== undefined && teamState(agent.id, owner)?.summary.role !== 'member')) return
       const cut = await readPreStepPolicy(agent, signal)
-      if (!cut?.policy.collaborationEnabled || teamState(agent.id, cut.ownerSessionId)?.summary.role !== 'member') return
+      if (!cut || !fullCollaboration(cut.policy) || !cut.policy.tools.team || teamState(agent.id, cut.ownerSessionId)?.summary.role !== 'member') return
       let member: Awaited<ReturnType<NonNullable<RuntimeFacade['teamMemberContext']>>>
       let needsRegistration = false
       if (active.teamMemberContext && cut.policy.features.windows.status === 'configured' && teamRole(agent.id, cut.ownerSessionId) === 'direct') {
@@ -3326,7 +3383,7 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       }
       teamRoleProofs.set(agent, { signal, cut, needsRegistration, ...(member === undefined ? {} : { member }) })
     }
-    const clearedTeamReplay = new WeakSet<Session>()
+    const replayModes = new WeakMap<Session, string>()
     const helperRule = 'Before ending your subtask, use send_message to return results, evidence and gaps to your direct delegator. A board update does not notify them. Do not close the whole ticket.'
     const directMemberRule = [
       'Team direct member: if explicitly entrusted with a whole ticket, verify ownership. Claim it at the current revision if ready and unowned; if already yours, start now. Check worktree, baseline and write scope. Flag conflicting limits to the Lead; never exceed them.',
@@ -3360,12 +3417,17 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         if (!closing) pending.run()
       })
     }))
-    const scheduleReplay = (agent: Agent, signal: AbortSignal, turn: number, step: number, former: boolean): boolean => {
+    const scheduleReplay = (agent: Agent, signal: AbortSignal, turn: number, step: number, surface?: ToolSurface): boolean => {
       const session = agent.session
       if (!(session instanceof NativeSession)) return false
-      if (!former) clearedTeamReplay.delete(session)
-      const scope = (): 'direct' | 'former' | 'silent' => {
-        if (former) return 'former'
+      if (!surface) replayModes.delete(session)
+      const prior = surface && new Set<number>(session.surface.nodes)
+      const scope = (): ReplayScope => {
+        if (surface && prior) {
+          const owner = toolOwner.get(agent)
+          const lead = owner !== undefined && surface.names.includes('mattpocock_team') && teamRole(agent.id, owner) === 'lead'
+          return { names: lead ? surface.names : surface.names.filter(name => name !== 'mattpocock_team'), prior }
+        }
         const proof = teamRoleProofs.get(agent)
         return proof?.signal === signal && proof.cut.proofCurrent() && teamRole(agent.id, proof.cut.ownerSessionId) === 'direct'
           ? 'direct' : 'silent'
@@ -3378,9 +3440,9 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
       pendingReplay.set(session, { turn, step, run() {
         if (signal.aborted || agent.session !== session || liveScope(agent) !== agent) return
         try {
-          const result = stripOwnedCollaborationReplay(session, { turn, step }, former ? '' : teamRoleText(agent, signal), scope())
+          const result = stripOwnedCollaborationReplay(session, { turn, step }, surface ? '' : teamRoleText(agent, signal), scope())
           for (const gap of result.unsupported) warn(gap)
-          if (former && !result.unsupported.length) clearedTeamReplay.add(session)
+          if (surface && !result.unsupported.length) replayModes.set(session, surface.key)
         } catch { warn('surface-reconciliation-failed') }
       } })
       // Replacements bump contentGeneration. Only a native tool history change
@@ -3400,19 +3462,25 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         const owner = toolOwner.get(agent)
         return owner !== undefined && mayUseInstruments(agent, owner)
       }
-      const allowedAtAssembly = (assembled?.allowed ?? allowedNow) && modelRoleAllowed()
+      const surface = assembled?.surface ?? (allowedNow ? surfaces.get(agent) ?? noTools : noTools)
+      const decisionOnly = surface.names.includes(decisionTool)
+      const records = surface.names.includes('mattpocock_record')
       pendingReplay.delete(session)
       const handedToNative = performance.now()
-      const decision = await next()
-      const returned = performance.now()
-      if (decision.kind === 'reject') return decision
       const admittedStep = turn + ':' + step
+      const downstream = await next()
+      const returned = performance.now()
+      if (downstream.kind === 'reject') return downstream
+      const retainedInput = records || surface === noTools ? downstream.messages : downstream.messages.filter(message =>
+        !isOwnedCollaborationReplayMessage(message) || isOwnedSnapshot(message)
+        || decisionOnly && message.source.kind === 'mattpocock-controls-notification' && message.source.notificationId.startsWith('decision:'))
+      const decision = retainedInput.length === downstream.messages.length ? downstream : { ...downstream, messages: retainedInput }
       admittedSteps.set(agent, admittedStep)
       pendingSnapshotAppends.delete(session)
       const silentDecision = (): PreStepDecision => {
         signal.throwIfAborted()
         pointerAdmission.delete(agent)
-        const rebased = scheduleReplay(agent, signal, turn, step, false)
+        const rebased = scheduleReplay(agent, signal, turn, step)
         const messages = decision.messages.filter(message => !isOwnedCollaborationReplayMessage(message))
         return !rebased && messages.length === decision.messages.length ? decision
           : { ...decision, messages, ...(rebased ? { startsRequestSeries: true as const } : {}) }
@@ -3428,8 +3496,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
           await refreshTeamProof(agent, signal)
         } catch { signal.throwIfAborted() }
       }
-      if (!allowedAtAssembly || !modelRoleAllowed()) return silentDecision()
-      const startsSeries = session.header.origin === 'subagent' && !clearedTeamReplay.has(session) && scheduleReplay(agent, signal, turn, step, true)
+      if (surface === noTools || !modelRoleAllowed()) return silentDecision()
+      const startsSeries = replayModes.get(session) !== surface.key && scheduleReplay(agent, signal, turn, step, surface)
       try {
         const withoutOwned = () => {
           const messages = decision.messages.filter(message => !isOwnedSnapshot(message))
@@ -3444,15 +3512,16 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
         const readBegan = performance.now()
         recordStepTiming('readAuthorization', readBegan - returned + handedToNative - began)
         if (!modelRoleAllowed()) return silentDecision()
-        if (preReadPolicy?.policy.collaborationEnabled !== true || agent.session !== session) return noNewEffects()
+        if (preReadPolicy === undefined || surfaceFor(agent, preReadPolicy.policy).key !== surface.key || agent.session !== session) return noNewEffects()
         const messages = await track(() => active.preStep(agentCaller(ctx, agent), signal, decision.messages, admittedStep))
         const publishBegan = performance.now()
         recordStepTiming('runtime', publishBegan - readBegan)
         signal.throwIfAborted()
+        if (!records && !decisionOnly) return startsSeries ? { ...withoutOwned(), startsRequestSeries: true } : withoutOwned()
         const publication = await readPreStepPolicy(agent, signal)
         recordStepTiming('publication', performance.now() - publishBegan)
         if (!modelRoleAllowed()) return silentDecision()
-        if (publication?.policy.collaborationEnabled !== true || agent.session !== session || !publication.proofCurrent()) return noNewEffects()
+        if (!publication || surfaceFor(agent, publication.policy).key !== surface.key || agent.session !== session || !publication.proofCurrent()) return noNewEffects()
         signal.throwIfAborted()
         // Drop only unproved plugin candidates still queued by an old version. Preserve a
         // freshly revalidated exact candidate, its identity and order relative to peer input.
@@ -3550,8 +3619,9 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     const toolAdmission = (agent: Agent, toolStep: NonNullable<ToolExecution['toolStep']>) => {
       // Native exposes exact step declarations; a PTC root exposes only run_code.
       // Its bindings use our per-Agent admission instead of a direct root lookup.
-      const definition = hasVerifiedToolScope(agent) ? collaborationTools.get('mattpocock_controls', agent) : undefined
-      return { allowed: definition !== undefined,
+      const surface = hasVerifiedToolScope(agent) ? surfaces.get(agent) ?? noTools : noTools
+      const definition = surface.names.includes('mattpocock_record') ? collaborationTools.get('mattpocock_record', agent) : undefined
+      return { surface,
         pointer: definition !== undefined && (toolStep.declares(definition) || toolStep.declarations.some(tool => tool.name === 'run_code')) }
     }
     disposers.push(ctx.on('system-prompt/assemble', async (_assembly, { agent, modelSelection, signal, toolStep }, next) => {
@@ -3590,8 +3660,8 @@ export async function mountHost(ctx: Context, options: HostOptions): Promise<Hos
     disposers.push(ctx.on('agent/disposed', ({ agent }) => {
       nativeCounter.disposed(agent)
       teamBoards.delete(agent.session)
-      toolOwner.delete(agent); toolWorkspace.delete(agent)
-      applyToolVisibility(agent, false)
+      toolOwner.delete(agent)
+      applyToolVisibility(agent, noTools)
       for (const [key, attempt] of noticeAttempts) if (attempt.actualAgent === agent) noticeAttempts.delete(key)
       return observe({ kind: 'agent-disposed', sessionId: agent.id, actualAgent: agent })
     }))

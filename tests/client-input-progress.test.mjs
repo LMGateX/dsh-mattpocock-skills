@@ -17,6 +17,41 @@ function progress(view) {
     windows: null, health: [{ scope: 'windows', status: 'unknown', reason: 'fixture-windows-unavailable' }] }
 }
 
+test('decision-only compact and full projections hide task, Team and legacy controls across mode changes', { skip: !hostRoot }, async t => {
+  const view = snapshot('native-owner')
+  view.policy.decisionOnly = true
+  const narrow = progress(view)
+  narrow.policy.decisionOnly = true; narrow.health = []
+  narrow.ownerDecisionPolicy = { status: 'active', expiresAt: null }
+  narrow.records.workflows = []
+  narrow.records.needsRecordCheck = true
+  const f = await mount(t, { view, components: [0], summaryMode: 'pending', readInputProgress: async () => ok(narrow) })
+  const authorize = async (token, decisionOnly) => {
+    const value = summary(view)
+    if (decisionOnly) value.policy.decisionOnly = true
+    await React.act(async () => f.initial.pendingSummaries.at(-1).resolve(ok({ rows: [{ sessionId: view.sessionId, status: 'current', version: token.repeat(64), summary: value }] })))
+  }
+  const noManagement = () => {
+    assert.doesNotMatch(f.container.textContent, /任务引用|旧票|Fixture flow|待落实|记录核对|团队成员|整票负责人|在跑/)
+    assert.equal(f.container.querySelector('[data-input-entrance="T"], [data-input-entrance="S"], [data-input-entrance="M"], [aria-label="工作流进度"], [aria-label="协作详情导航"]'), null)
+  }
+  await authorize('a', true)
+  assert.match(f.container.textContent, /待你裁决 1.*推荐支持 启用/); noManagement()
+  assert.equal(f.initial.fullCalls.length, 0)
+  await React.act(async () => f.container.querySelector('[data-input-entrance="pending"]').click())
+  assert.match(f.container.textContent, /Native fixture decision/); noManagement()
+  await React.act(async () => f.container.querySelector('[aria-label="关闭详情"]').click())
+  narrow.records.summary.pendingUserDecisionCount = 0; view.records.summary.pendingUserDecisionCount = 0
+  await f.refreshSummary(); await authorize('b', true)
+  assert.match(f.container.textContent, /裁决设置/); noManagement()
+  delete view.policy.decisionOnly; delete narrow.policy.decisionOnly
+  narrow.health = progress(view).health
+  narrow.records.workflows = progress(view).records.workflows
+  await f.refreshSummary(); await authorize('c', false)
+  assert.match(f.container.textContent, /Fixture flow/)
+  assert.ok(f.container.querySelector('[data-input-entrance="T"]'))
+})
+
 test('Team v2 compact and expanded views agree, then return to S without stale delivery details', { skip: !hostRoot }, async t => {
   const view = snapshot('native-owner')
   const usage = (used, capacity) => ({ used, capacity, available: capacity - used, overcommitted: false, overage: 0, gap: capacity - used })

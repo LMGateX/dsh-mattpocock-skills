@@ -16,9 +16,18 @@ export interface DisplayPatch {
     readonly sessionList?: boolean;
     readonly timeline?: boolean;
 }
+/** Model tool selection is independent of record creation, UI and native host permissions. */
+export declare const TOOL_NAMES: readonly ["record", "window", "assign", "delegate", "worktree", "resource", "history", "controls", "audit", "team"];
+export type ToolName = typeof TOOL_NAMES[number];
+export type ToolSelection = Readonly<Record<Exclude<ToolName, 'record'>, boolean> & {
+    record: boolean | 'decisions';
+}>;
 export interface WorkspacePolicyPatch {
+    readonly tools?: Partial<ToolSelection>;
     /** Per-workspace master gate; the safe initial is closed. */
-    readonly workspace?: FeaturePatch;
+    readonly workspace?: FeaturePatch & {
+        readonly decisionOnly?: boolean;
+    };
     /** Per-workspace Skill distribution; the safe initial is open. */
     readonly skills?: FeaturePatch;
     readonly binding?: FeaturePatch;
@@ -40,7 +49,7 @@ export declare const FEATURE_NAMES: readonly ["binding", "lifecycle", "windows",
 export declare const DISPLAY_NAMES: readonly ["header", "inputSummary", "rightPanel", "sessionList", "timeline"];
 export type FeatureName = typeof FEATURE_NAMES[number];
 export type PolicySource = 'workspace' | 'global' | 'safe-initial';
-export type PolicyField = 'workspace.enabled' | 'skills.enabled' | 'binding.enabled' | 'lifecycle.enabled' | 'windows.enabled' | 'ticketProgress.enabled' | 'pendingDecisions.enabled' | 'pendingDecisions.interactionMode' | 'windows.ticketWindowSize' | 'windows.runningSubagentLimit' | 'display.header' | 'display.inputSummary' | 'display.rightPanel' | 'display.sessionList' | 'display.timeline';
+export type PolicyField = `tools.${ToolName}` | 'workspace.enabled' | 'workspace.decisionOnly' | 'skills.enabled' | 'binding.enabled' | 'lifecycle.enabled' | 'windows.enabled' | 'ticketProgress.enabled' | 'pendingDecisions.enabled' | 'pendingDecisions.interactionMode' | 'windows.ticketWindowSize' | 'windows.runningSubagentLimit' | 'display.header' | 'display.inputSummary' | 'display.rightPanel' | 'display.sessionList' | 'display.timeline';
 export interface EffectivePolicy {
     readonly configurationRevision: number;
     readonly controlWorkspaceId: string;
@@ -48,6 +57,8 @@ export interface EffectivePolicy {
     readonly extensionEnabled: boolean;
     /** Per-workspace gate, resolved; the safe initial is closed. */
     readonly workspaceEnabled: boolean;
+    readonly decisionOnly: boolean;
+    readonly tools: ToolSelection;
     /** Skill distribution preference for this workspace, resolved; the safe initial is open. */
     readonly skillsEnabled: boolean;
     /** Positive, verified eligibility for collaboration; raw gate preferences are not sufficient. */
@@ -56,7 +67,7 @@ export interface EffectivePolicy {
         readonly requested: boolean;
         /** configured is policy intent, NOT a claim of installed/enforced host capability. */
         readonly status: 'disabled' | 'configured' | 'unsupported';
-        readonly reason: 'extension-disabled' | 'workspace-disabled' | 'skills-disabled' | 'feature-disabled' | 'workspace-unverified' | 'window-capacity-unset' | null;
+        readonly reason: 'extension-disabled' | 'workspace-disabled' | 'skills-disabled' | 'feature-disabled' | 'workspace-unverified' | 'window-capacity-unset' | 'decision-only' | null;
     }>>;
     readonly windows: {
         readonly ticketWindowSize: number | null;
@@ -68,6 +79,12 @@ export interface EffectivePolicy {
     readonly display: Required<DisplayPatch>;
     readonly sources: Readonly<Record<PolicyField, PolicySource>>;
 }
+export declare function fullCollaboration(policy: EffectivePolicy | undefined): policy is EffectivePolicy & {
+    decisionOnly: false;
+};
+export declare function recordTool(policy: EffectivePolicy): ToolSelection['record'];
+/** Select names, not authority. Actual registration and caller authorization are still mandatory. */
+export declare function selectedTools(policy: EffectivePolicy, owner: boolean): string[];
 /** No new-work automation and no guessed numeric capacities. */
 export declare const INITIAL_POLICY: PolicySnapshot;
 /** A save replaces a complete sparse intent; removing a field restores inheritance. */

@@ -26,6 +26,8 @@ export interface ConsumptionIdentity {
   readonly scopeFingerprint?: string
   /** Source revision/effective expiry bucket; never a permission credential. */
   readonly sourceToken?: string
+  /** Host-verified presentation mode, also available when the snapshot read fails. */
+  readonly decisionOnly?: boolean
 }
 export interface ConsumptionSnapshot {
   readonly team?: import('./remote-contract.js').TeamSummary
@@ -95,7 +97,7 @@ export interface ConsumptionOptions {
   readonly bindProgram?: (program: ConsumptionProgramPort) => void
 }
 export interface ConsumptionResult {
-  /** null means unchanged successful facts; diagnostics are always explicit text. */
+  /** null means unchanged facts or no eligible recipient. */
   readonly text: string | null
   /** Program-only equality for recipient actions, never an authorization or delivery receipt. */
   readonly actionKey?: string
@@ -104,7 +106,7 @@ export interface ConsumptionResult {
   readonly reason?: string
 }
 interface Commit { done: Promise<void>; failed: boolean }
-interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean; reason?: string; actionKey?: string }
+interface Cached { text: string; valid: boolean; failed: boolean; captured: boolean; decisionOnly: boolean; reason?: string; actionKey?: string }
 class ConsumptionFailure extends Error {
   constructor(readonly reason: string) { super(reason) }
 }
@@ -121,11 +123,13 @@ function checkedIdentity(identity: ConsumptionIdentity): ConsumptionIdentity {
   if (scope !== undefined && (typeof scope !== 'string' || !scope.trim() || scope.length > 1024 || scope.includes('\0'))) throw new TypeError('trusted identity requires scopeFingerprint of 1..1024 characters without NUL')
   return Object.freeze({ principalId: identity.principalId, sessionId: identity.sessionId,
     instrumentInstanceId: identity.instrumentInstanceId, ownerSessionId: identity.ownerSessionId,
+    ...(identity.decisionOnly === undefined ? {} : { decisionOnly: identity.decisionOnly }),
     ...(scope === undefined ? {} : { scopeFingerprint: scope }),
     ...(identity.sourceToken === undefined ? {} : { sourceToken: identity.sourceToken }) })
 }
 function cacheKey(identity: ConsumptionIdentity): string {
-  return JSON.stringify([identity.principalId, identity.sessionId, identity.instrumentInstanceId, identity.ownerSessionId, identity.scopeFingerprint ?? null, identity.sourceToken ?? null])
+  return JSON.stringify([identity.principalId, identity.sessionId, identity.instrumentInstanceId, identity.ownerSessionId,
+    identity.scopeFingerprint ?? null, identity.sourceToken ?? null, identity.decisionOnly ?? null])
 }
 function sameInstance(a: InstrumentInstance, b: InstrumentInstance): boolean {
   return a.instrumentInstanceId === b.instrumentInstanceId && a.ownerSessionId === b.ownerSessionId && a.controlWorkspaceId === b.controlWorkspaceId
@@ -170,6 +174,8 @@ const CURRENT_KINDS: Readonly<Record<string, string>> = { workflows: 'workflow',
   resources: 'resource', worktree: 'worktree-binding', 'worktree-observations': 'worktree-observation', 'native-stops': 'native-stop',
   nativeExecutions: 'native-execution', 'pending-release': 'pending-release', capabilities: 'capability', health: 'health' }
 function currentLocator(kind: string, row?: Record<string, unknown>): QueryLocator | undefined {
+  if (kind === 'decision-only') return { tool: 'mattpocock_decision', request: { action: 'read',
+    ...(row === undefined ? {} : { query: { kind: 'decision', target: { workflowId: row.workflowId, decisionId: row.decisionId } } }) } }
   const name = CURRENT_KINDS[kind]
   if (name === undefined) return undefined
   let recordId: string | undefined
@@ -249,7 +255,8 @@ function category(rows: readonly unknown[], location: QueryLocator, counts: unkn
   // Keep the prior review allowance: shrinking it can hide a third short legacy
   // obligation even though its compatibility count is still shown. Other categories
   // retain the smaller allocation that reserves space for task references.
-  const textBudget = kind === 'decisions' ? 1850 : CATEGORY_TEXT_BUDGET
+  const decision = kind === 'decisions' || kind === 'decision-only'
+  const textBudget = decision ? 1850 : CATEGORY_TEXT_BUDGET
   const query = currentLocator(kind)
   const shown: unknown[] = []
   const currentFactsSignature = currentSignature(rows)
@@ -264,7 +271,7 @@ function category(rows: readonly unknown[], location: QueryLocator, counts: unkn
       if (canonical(envelope()).length > textBudget) shown.pop()
       continue
     }
-    if (kind === 'decisions') {
+    if (decision) {
       shown.push(decisionRow(raw, locator))
       if (canonical(envelope()).length <= textBudget) continue
       shown.pop()
@@ -343,18 +350,28 @@ function actionableExecutions(snapshot: ConsumptionSnapshot): NativeExecutionVie
     && row.outcome === 'completed' && !executionHasObligation(snapshot, row)
   return sorted(rows.filter(row => !ordinary(row)), row => canonical([row.activity === 'running' ? 0 : row.outcome === null ? 2 : 1, row.sessionId]))
 }
-function nativeExecutionFacts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[]): unknown {
+/** Only entries used by owner guidance affect its action key. A selected delegate
+ * still needs a real Host registration. Missing selections retain the legacy defaults. */
+function guidanceTools(snapshot: ConsumptionSnapshot) {
+  const { tools } = snapshot.policy
+  return { window: tools?.window !== false, assign: tools?.assign !== false, worktree: tools?.worktree !== false,
+    team: snapshot.team?.role === 'lead' && snapshot.team.delivery !== undefined && tools?.team !== false,
+    history: tools?.history !== false, delegate: tools?.delegate !== false && snapshot.delegateRegistered === true }
+}
+type GuidanceTools = ReturnType<typeof guidanceTools>
+
+function nativeExecutionFacts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tools: GuidanceTools): unknown {
   const rows = snapshot.nativeExecutions ?? []
   const projected = category(important, { kind: 'nativeExecutions' }, undefined, coverage(snapshot, 'native-executions', snapshot.nativeExecutions !== undefined)) as { rows?: unknown[] }
   if (rows.length === 0) return projected
   return { ...projected, rows: projected.rows ?? [], shown: projected.rows?.length ?? 0, total: rows.length,
     more: (projected.rows?.length ?? 0) < rows.length, ordinaryEnded: rows.length - important.length,
     query: currentLocator('nativeExecutions'), detailsCoverage: 'live-current-only; recorded history is separate',
-    ...(snapshot.sessionId === snapshot.instance.ownerSessionId && snapshot.records?.scope.kind === 'coordinator'
+    ...(tools.history && snapshot.sessionId === snapshot.instance.ownerSessionId && snapshot.records?.scope.kind === 'coordinator'
       ? { historyQuery: { tool: 'mattpocock_history', action: 'query', query: { kind: 'native-execution', limit: 20 } } } : {}),
     currentFactsSignature: currentSignature(sorted(rows, row => row.sessionId)) }
 }
-function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tickets: TicketClaimRows, closeout: readonly TicketCloseoutRow[] | undefined) {
+function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutionView[], tickets: TicketClaimRows, closeout: readonly TicketCloseoutRow[] | undefined, tools: GuidanceTools) {
   const records = snapshot.records
   const windows = snapshot.windows
   const taskReferencesAvailable = records?.capabilities?.taskReferences === true && Array.isArray(records.taskReferences)
@@ -364,7 +381,7 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
     sessionId: snapshot.sessionId,
     ...(snapshot.team?.role === 'lead' ? { team: { role: 'lead', used: snapshot.team.used, delivery: snapshot.team.delivery } } : {}),
     ...(closeout === undefined ? {} : { ticketCloseout: { ...category(closeout, { kind: 'ticket-closeout' }) as object, nativePendingCoverage: 'unknown' } }),
-    instance: snapshot.instance, delegateRegistered: snapshot.delegateRegistered === true,
+    instance: snapshot.instance, delegateRegistered: tools.delegate,
     ownerDecisionPolicy: snapshot.ownerDecisionPolicy ?? null,
     policy: brief({ configRevision: snapshot.policy.configurationRevision, extensionEnabled: snapshot.policy.extensionEnabled, workspaceEnabled: snapshot.policy.workspaceEnabled,
       workspaceVerified: snapshot.policy.workspaceVerified, features: snapshot.policy.features,
@@ -413,7 +430,7 @@ function facts(snapshot: ConsumptionSnapshot, important: readonly NativeExecutio
     nativeStops: category(sorted(snapshot.nativeStops ?? [], row => row.sessionId), { kind: 'native-stops' }, undefined,
       snapshot.sessionId !== snapshot.instance.ownerSessionId || records?.scope.kind === 'assigned' || windows?.scope.kind === 'assigned' ? 'restricted'
         : derivedCoverage(snapshot, 'native-stops', [['windows', windows !== null]], snapshot.nativeStops !== undefined)),
-    nativeExecutions: nativeExecutionFacts(snapshot, important),
+    nativeExecutions: nativeExecutionFacts(snapshot, important, tools),
     pendingRelease: category(sorted(snapshot.pendingRelease ?? [], row => canonical([row.workflowId, row.localTicketId])), { kind: 'pending-release' }, undefined,
       derivedCoverage(snapshot, 'pending-release', [['records', records !== null], ['windows', windows !== null]], snapshot.pendingRelease !== undefined)),
     capabilities: category(sorted(snapshot.capabilities, row => row.key), { kind: 'capabilities' }),
@@ -508,7 +525,7 @@ function conclusionActions(rows: readonly ContextConclusion[] | undefined, relev
 
 /** Compare recipient actions, never claims that historic messages are ours or still visible. */
 function ownerActionKey(snapshot: ConsumptionSnapshot, resources: unknown, important: readonly NativeExecutionView[], tickets: TicketClaimRows,
-  closeout: readonly TicketCloseoutRow[] | undefined): string {
+  closeout: readonly TicketCloseoutRow[] | undefined, tools: GuidanceTools): string {
   const { records, windows } = snapshot
   const { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions, windows: effectiveLimits } = snapshot.policy
   const decisionPolicy = snapshot.ownerDecisionPolicy
@@ -526,7 +543,7 @@ function ownerActionKey(snapshot: ConsumptionSnapshot, resources: unknown, impor
     policy: { extensionEnabled, workspaceEnabled, workspaceVerified, features, pendingDecisions,
       limits: !features.windows.requested ? null : isLead ? effectiveLimits.ticketWindowSize : effectiveLimits },
     decisionPolicy: decisionPolicy?.status === 'active' ? decisionPolicy : decisionPolicy?.status,
-    delegateRegistered: snapshot.delegateRegistered === true,
+    tools,
     records: records === null ? null : { capabilities: records.capabilities,
       workflows: sorted<ActionRecords['workflows'][number]>(records.workflows, row => row.workflowId).map(row => [row.workflowId, claim(row)]),
       ...recordActions(records, () => true, () => true, tickets) },
@@ -571,29 +588,53 @@ function decisionGuidance(snapshot: ConsumptionSnapshot): string {
   const child = snapshot.sessionId !== snapshot.instance.ownerSessionId
   const team = snapshot.team?.role === 'lead'
   const channel = mode === 'async-decision'
-    ? 'prefer the decision instrument; user replies through DSH native session messages'
+    ? 'prefer the decision instrument; user replies through DSH native session messages' + (p.decisionOnly ? ' or the decision panel' : '')
     : child ? 'hand the user question back to the main agent under host restrictions; do not call a user-question tool forbidden to an owned child'
     : 'prefer an available native user-question tool'
   const waiting = mode === 'async-decision'
     ? 'continue independent work without calling a blocking question tool to wait for the reply'
     : child ? 'let the main agent receive the answer through its permitted native question flow'
     : 'receive the answer through the native question flow'
-  return 'Decision interaction preference: ' + mode + ' (active). New decisions: genuine unresolved user questions only, pending=true/addressee.kind=user. Implementation/research/completion: existing spec/ADR/tasks, no self-question/answer ledger; '
+  return 'Decision interaction preference: ' + mode + ' (active). New decisions: genuine unresolved user questions only, pending=true/addressee.kind=user. '
+    + (p.decisionOnly ? '' : 'Implementation/research/completion: existing spec/ADR/tasks, no self-question/answer ledger; ')
     + (snapshot.ownerDecisionPolicy?.status === 'active' ? 'Without an adoptable exact-key candidate, ordinary flow applies: ' : '') + channel + '; ' + waiting + '. '
-    + 'Skip/cancel/silence is not approval. Block only actions that actually depend on the decision. With no independent work, end the current turn normally; do not claim overall completion. Native failure/cancel: keep unresolved, explain fallback; no retry loop. ' + (team ? 'Only the Lead uses the decision instrument in Team mode. ' : snapshot.ownerDecisionPolicy?.status === 'active' ? 'Owned children hand questions with neither an adoptable candidate nor an adopted selection to the main agent. ' : 'Owned children hand questions to the main agent. ') + 'Never claim registration after a failed write or silently enable a feature. Higher-priority/confirmation/host/task restrictions prevail.'
+    + 'Skip/cancel/silence is not approval. Block only actions that actually depend on the decision. With no independent work, end the current turn normally; do not claim overall completion. Native failure/cancel: keep unresolved, explain fallback; no retry loop. '
+    + (p.decisionOnly ? '' : team ? 'Only the Lead uses the decision instrument in Team mode. ' : snapshot.ownerDecisionPolicy?.status === 'active' ? 'Owned children hand questions with neither an adoptable candidate nor an adopted selection to the main agent. ' : 'Owned children hand questions to the main agent. ')
+    + 'Never claim registration after a failed write or silently enable a feature. Higher-priority/confirmation/host/task restrictions prevail.'
 }
 
-function referenceGuidance(snapshot: ConsumptionSnapshot): string {
+function recommendationGuidance(snapshot: ConsumptionSnapshot): string {
+  const p = snapshot.policy, ownerPolicy = snapshot.ownerDecisionPolicy
+  if (ownerPolicy === undefined) return 'Recommendation support: unsupported. Missing owner policy capability is not active authorization; continue the ordinary user-question flow.'
+  if (ownerPolicy.status !== 'active' || !p.extensionEnabled || p.workspaceEnabled === false || p.features.pendingDecisions.status !== 'configured') return 'Recommendation support: ' + (ownerPolicy.status === 'active' ? 'feature-disabled' : ownerPolicy.status) + '. No new adoption authorization; continue the ordinary user-question flow. Historical adoption remains an agent-authored source, not a new permission.'
+  if (p.decisionOnly) return 'Recommendation support: active for new decisions only. Give a recommendation exactly equal to one unique options key. A candidate is not adoption. Explicitly adopt a valid candidate with action=adopt-decision-recommendation on the SAME decisionId; value contains only the returned optionKey, decisionRevision, policyEpochId and policyRevision. Only an adopted receipt records a selection, not a fresh user reply. Do not ask again for the same preauthorized choice. Required personal confirmation, other permissions and missing external input still apply. On recovery, conflict, expiry, revocation or a user reply, reread before acting; never replay stale authorization.'
+  return 'Recommendation support: active for this owner instance' + (snapshot.team?.role === 'lead' ? ' (Lead only)' : ' and currently authorized descendants') + ', new decisions only. First put-decision must state a genuine pending user question with recommendation exactly equal to one unique options key. A candidate is not adoption: use mattpocock_record apply action=adopt-decision-recommendation on the SAME decisionId with the returned exact optionKey/decisionRevision/policyEpochId/policyRevision and current business CAS. Only an adopted receipt records selection; preserve result, references, awaitingImplementation and task constraints. Do not request repeated human confirmation for the same preauthorized path choice: explicitly adopt a valid candidate. Path selection does not supply missing external input, expand execution permissions or prove task completion; wait for required input without asking for the same choice again. Higher-priority or task requirements for personal item-by-item confirmation still prevail. On recovery, read the current decision via mattpocock_record read before adoption to obtain current support and businessRevision CAS; sourceRevision is not business CAS. Conflict, expiry, revocation or a prior human reply: reread current state; no retry loop or stale authorization replay. It is prior operator authorization, not a fresh human reply or additional operation permission; do not self-enable, extend or replay it as new authorization.'
+}
+
+function decisionOnlyProtocol(snapshot: ConsumptionSnapshot): string {
+  return ['This decision summary supersedes earlier record instructions. ' + observationBoundary,
+    decisionGuidance(snapshot),
+    'Read current decisions with mattpocock_decision({request:{action:"read"}}); use returned locators with mattpocock_decision({request:{action:"detail",locator}}). [] means known empty.',
+    snapshot.policy.features.pendingDecisions.status === 'configured'
+      ? 'New question: mattpocock_decision({request:{action:"apply",command:{action:"put-decision",workflowId:"decisions",decisionId,operationId,expectedRevision,value:{question,status,pending:true,addressee:{kind:"user"}}}}}). Use a new operationId per change and current revisions.business for expectedRevision, not sourceRevision.'
+      : 'For existing decisions only, use mattpocock_decision({request:{action:"apply",command}}) with action put-decision, a new operationId per change and current revisions.business for expectedRevision.',
+    'Replies: update the SAME decisionId and workflowId with the question, status and source. Keep partial replies pending; pending=false only for explicit resolution. Use result.answer, result.source, result.included and result.excluded for structured replies. Agent reports are not user authorizations.',
+    recommendationGuidance(snapshot),
+  ].join('\n')
+}
+
+function referenceGuidance(snapshot: ConsumptionSnapshot, tools: GuidanceTools): string {
   const records = snapshot.records, p = snapshot.policy
   const sourceLimits = 'Task references are authored source/navigation reports; source state remains unknown without an authorized source observation. local-current is not source-current. totalTaskReferences differs from totalTickets/statusCounts; neither proves external totals/completion. '
   if (records?.capabilities?.taskReferences !== true || !Array.isArray(records.taskReferences)) return sourceLimits
     + 'Task-reference capability is unknown or unsupported here. Use an authorized current record read to check support; do not create mirrored business tickets as a fallback. Continue permitted native work and legitimate old-record closeout; missing reference coverage is not a known zero.'
   const enabled = p.extensionEnabled && p.workspaceEnabled !== false && ['windows', 'ticketProgress', 'pendingDecisions'].some(key => p.features[key as 'windows' | 'ticketProgress' | 'pendingDecisions'].status === 'configured')
   if (!enabled) return sourceLimits + 'New task-reference registration is inactive; old references/closeout remain.'
-  return sourceLimits + 'When association/T/instrument access is needed, register with mattpocock_record put-task-reference using source+locator (empty workflow axes allowed). Tracker/spec owns task body/acceptance/completion. Unreferenced native research needs no reference/T.'
+  const purpose = (tools.assign || tools.delegate ? 'association/' : '') + (tools.window ? 'T/' : '') + 'instrument access'
+  return sourceLimits + 'When ' + purpose + ' is needed, register with mattpocock_record put-task-reference using source+locator (empty workflow axes allowed). Tracker/spec owns task body/acceptance/completion. Unreferenced native research needs no reference/T.'
 }
 
-function protocol(snapshot: ConsumptionSnapshot, closeout: boolean): string {
+function protocol(snapshot: ConsumptionSnapshot, closeout: boolean, tools: GuidanceTools): string {
   const p = snapshot.policy
   const managementOn = p.extensionEnabled && p.workspaceEnabled !== false
   const team = snapshot.team?.role === 'lead'
@@ -609,37 +650,50 @@ function protocol(snapshot: ConsumptionSnapshot, closeout: boolean): string {
     'Team Lead: manage the plan, hard dependencies, cross-ticket exceptions and final acceptance. Check accepted work first; dispatch one direct owner per independent ready ticket in parallel. In both the shared task and the first message, delegate the whole ticket through a verified candidate, not a preflight or one slice. Give task ID, source ticket, target, worktree, baseline, write scope, acceptance checks and verification budget.',
     'Before dispatch: could delivery proceed without your next instruction? Budget helper slots in addition to the owner. Have the owner use subagent for independent implementation, tests or review. Respect shared capacity, depth and permissions; stagger starts if needed. Do not default to read-only, solo or stop-after-report orders. State real limits and what lifts them; a limited probe is not a whole-ticket assignment.',
     'The initial assignment starts work: members verify ownership or claim ready unowned tasks at the current revision. For mistaken limits, correct the task within authority and use send_message to resume the same owner. Board edits do not wake agents. If messaging fails, reconcile ownership and accepted work before any handover. Leave routine fixes and retests to the owner.',
-    'Candidate handoff is not completion: require commit, baseline, acceptance evidence and open issues. Keep the original member responsible for follow-up; reassign only when responsibility actually changes. Only after integration into the authorized target and acceptance checks, mark the shared task completed and explicitly release T under project rules. Then dispatch ready successors. Unknown or low activity alone is not a reason to duplicate accepted work.',
+    'Candidate handoff is not completion: require commit, baseline, acceptance evidence and open issues. Keep the original member responsible for follow-up; reassign only when responsibility actually changes. Only after integration into the authorized target and acceptance checks, mark the shared task completed'
+      + (tools.window ? ' and explicitly release T under project rules.' : '. This does not release T.')
+      + ' Then dispatch ready successors. Unknown or low activity alone is not a reason to duplicate accepted work.',
     'Members message the Lead with the question, options, recommendation and impact. Deduplicate before asking or registering a genuine pending decision; preserve the original issue and actual source. After a user reply, verify the current responsible member and explicitly relay the answer; a notification is not the answer, and awaiting implementation is not delivery. Silence is not approval. Pause only dependent work. Only the Lead handles the plugin records; members use native Team, messages, worktrees and Skills.')
   else if (closeout) lines.splice(1, 0,
     'Root closeout: finish held tickets before filling slots. This turn, natively dispatch/resume an independent, verifiable slice or take it yourself. Pause only dependent work. Unknown is not idle; check accepted or pending work before duplicating it (pendingDispatches covers only managed leases, not native inboxes). Whole-ticket stop needs a project-permitted, verified external blocker with no independent slice (name the owner and resume condition), or explicit maintainer instruction; do not release T to open a new ticket. A child result is not delivery.')
   lines.push(decisionGuidance(snapshot))
   if (team && snapshot.team?.role === 'lead' && snapshot.team.delivery !== undefined) lines.push(
-    'For tracked whole tickets use mattpocock_team link with the live T generation and native task ID/revision. Team delivery reports are authored separately from live run evidence. Review unlinked or unconfirmed tickets and owners stopped without any known follow-up; check accepted work first. Do not duplicate or infer completion, blocking, lost contact or free capacity from quiet or unknown activity.')
-  const ownerPolicy = snapshot.ownerDecisionPolicy
-  if (ownerPolicy === undefined) lines.push('Recommendation support: unsupported. Missing owner policy capability is not active authorization; continue the ordinary user-question flow.')
-  else if (ownerPolicy.status !== 'active' || !p.extensionEnabled || p.workspaceEnabled === false || p.features.pendingDecisions.status !== 'configured') lines.push('Recommendation support: ' + (ownerPolicy.status === 'active' ? 'feature-disabled' : ownerPolicy.status) + '. No new adoption authorization; continue the ordinary user-question flow. Historical adoption remains an agent-authored source, not a new permission.')
-  else lines.push('Recommendation support: active for this owner instance' + (team ? ' (Lead only)' : ' and currently authorized descendants') + ', new decisions only. First put-decision must state a genuine pending user question with recommendation exactly equal to one unique options key. A candidate is not adoption: use mattpocock_record apply action=adopt-decision-recommendation on the SAME decisionId with the returned exact optionKey/decisionRevision/policyEpochId/policyRevision and current business CAS. Only an adopted receipt records selection; preserve result, references, awaitingImplementation and task constraints. Do not request repeated human confirmation for the same preauthorized path choice: explicitly adopt a valid candidate. Path selection does not supply missing external input, expand execution permissions or prove task completion; wait for required input without asking for the same choice again. Higher-priority or task requirements for personal item-by-item confirmation still prevail. On recovery, read the current decision via mattpocock_record read before adoption to obtain current support and businessRevision CAS; sourceRevision is not business CAS. Conflict, expiry, revocation or a prior human reply: reread current state; no retry loop or stale authorization replay. It is prior operator authorization, not a fresh human reply or additional operation permission; do not self-enable, extend or replay it as new authorization.')
-  lines.push(referenceGuidance(snapshot))
+    (tools.team ? 'For tracked whole tickets use mattpocock_team link with the live T generation and native task ID/revision. ' : '')
+      + 'Team delivery reports are authored separately from live run evidence. Review unlinked or unconfirmed tickets and owners stopped without any known follow-up; check accepted work first. Do not duplicate or infer completion, blocking, lost contact or free capacity from quiet or unknown activity.')
+  lines.push(recommendationGuidance(snapshot))
+  lines.push(referenceGuidance(snapshot, tools))
   if (snapshot.records !== null && hasReferenceProgress(snapshot.records) && managementOn) lines.push(referenceProgressGuidance)
   if (managementOn || (snapshot.records?.decisions.length ?? 0) + (snapshot.contextConclusions?.length ?? 0) > 0) {
     lines.push('Replies: SAME decisionId + source; agent author stays agent. pending=false only for explicit resolution; partial replies stay pending; refusal/withdrawal is not approval. Answers preserve awaitingImplementation=true; no default new await. awaitingImplementationCount: raw compatibility markers, not unfinished tasks; review task evidence. Handoff is not completion. Clear explicitly only under effective commitments/constraints/source pointers. Preserve result/included/excluded/contextConclusions. Structured replies use result.answer/result.source/result.included/result.excluded (not top-level); legacy text/null remain valid. Applicability/exclusions must be reviewed in context, not treated as authenticated approval or operation permission. Old agent/unspecified/no-addressee updates legal; OFF no new records.')
   } else lines.push('Legacy decisions: preserve pending/awaiting/result applicability and exclusions; no inferred clearance or new records.')
   if (managementOn && !team) {
-    lines.push('Use native enter_worktree/exit_worktree when available for write isolation; read-only work may share a stable checkout. Native subagent/subagent_fork inherit the current checkout; use mattpocock_assign for scope. This instrument neither creates nor deletes trees; an observation never becomes a strong binding. Mark cleaned via mattpocock_worktree update-observation only when the tree needs no further attention.')
-    if (snapshot.delegateRegistered === true) lines.push('Opt-in mattpocock_delegate is not the default dispatch path. DSH 0.2.3 does not support its explicit worktree binding. If a delegate operation was accepted or its result is uncertain, do not create another child: keep the existing child, re-read its effects and use an explicit mattpocock_assign when assignment is needed; reconcile only rechecks binding. A native tree observation never becomes a strong binding.')
+    lines.push('Use native enter_worktree/exit_worktree when available for write isolation; read-only work may share a stable checkout. Native subagent/subagent_fork inherit the current checkout'
+      + (tools.assign ? '; use mattpocock_assign for scope' : '')
+      + '. This instrument neither creates nor deletes trees; an observation never becomes a strong binding.'
+      + (tools.worktree ? ' Mark cleaned via mattpocock_worktree update-observation only when the tree needs no further attention.' : ''))
+    if (tools.delegate) lines.push('Opt-in mattpocock_delegate is not the default dispatch path. DSH 0.2.3 does not support its explicit worktree binding. If a delegate operation was accepted or its result is uncertain, do not create another child: keep the existing child, re-read its effects'
+      + (tools.assign ? ' and use an explicit mattpocock_assign when assignment is needed' : '')
+      + (tools.worktree ? '; reconcile only rechecks binding' : '')
+      + '. A native tree observation never becomes a strong binding.')
   }
-  lines.push('[] means known empty (shown=total=0, more=false); null/coverage are not zero. Authorized row queries; native rows live-only, history coordinator-only. OFF: keep obligations/closeout; no new records/self-enabling.',
+  lines.push('[] means known empty (shown=total=0, more=false); null/coverage are not zero. Authorized row queries; native rows live-only'
+    + (tools.history ? ', history coordinator-only' : '') + '. OFF: keep obligations/closeout; no new records/self-enabling.',
     `${overviewCall} (no query): windows gives the T/S summary (null if unavailable); top-level scope applies to records and windows. For window rows, set request.query.kind to "window-ticket" or "window-execution".`,
     `Policy sources: use the returned policy.detail.locator, if present, in ${detailCall}. policy.detail is a response field, not a query kind.`)
   if (snapshot.records?.scope.kind === 'assigned' || snapshot.windows?.scope.kind === 'assigned') lines.push(assignedScopeRecovery)
   if (!p.extensionEnabled) lines.push('Management feature is OFF: existing records and execution facts remain.')
   else if (p.workspaceEnabled === false) lines.push('Management feature is OFF for this workspace: existing records and execution facts remain.')
   else if (p.features.windows.status === 'configured') {
-    lines.push('Windows explicitly enabled: mattpocock_window records explicit T reserve/release/reacquire; S is separate. Only trusted program receipts release S, not business labels.')
-    lines.push('Reference discipline: every handle used for T reserve/reacquire or instrument assignment must already exist in this instrument as an authorized task reference or retained legacy ticket. mattpocock_window reserve rejects an unregistered handle'
-      + (!team && snapshot.delegateRegistered === true ? ', and an opted-in mattpocock_delegate does too' : '')
-      + '; the rejection names it. Do not mirror tickets for this.')
+    if (tools.window) {
+      lines.push('Windows explicitly enabled: mattpocock_window records explicit T reserve/release/reacquire; S is separate. Only trusted program receipts release S, not business labels.')
+      lines.push('Reference discipline: every handle used for T reserve/reacquire' + (tools.assign ? ' or instrument assignment' : '')
+        + ' must already exist in this instrument as an authorized task reference or retained legacy ticket. mattpocock_window reserve rejects an unregistered handle'
+        + (!team && tools.delegate ? ', and an opted-in mattpocock_delegate does too' : '')
+        + '; the rejection names it. Do not mirror tickets for this.')
+    } else {
+      lines.push('Windows are configured. Missing observations are unknown. Only trusted program receipts release S, not business labels.')
+      if (tools.assign || tools.delegate) lines.push('Reference discipline: instrument assignment requires registered task references or retained legacy tickets. Do not mirror tickets for this.')
+    }
     lines.push('Work-in-progress discipline: the T window counts selected local task handles, not external status or S. Source completion/child end never releases T/S or clears pending; T release is explicit, not business proof.')
   }
   else if (p.features.windows.status === 'disabled') lines.push('Windows are OFF: preserve existing execution facts and records.')
@@ -647,12 +701,14 @@ function protocol(snapshot: ConsumptionSnapshot, closeout: boolean): string {
   return lines.join('\n')
 }
 /** Current notices are deliberately after all policy guidance, inside the same owned snapshot. */
-function currentNotices(snapshot: ConsumptionSnapshot): string {
+function currentNotices(snapshot: ConsumptionSnapshot, tools: GuidanceTools): string {
   const lines: string[] = []
   // Counts and identities live once in facts; notices carry only the required disposition.
-  if ((snapshot.pendingRelease ?? []).length > 0) lines.push('T pending release: review pendingRelease; use mattpocock_window release with exact workflowId/localTicketId/generation. Held until explicit release; no business completion inferred.',
+  if ((snapshot.pendingRelease ?? []).length > 0) lines.push('T pending release: review pendingRelease'
+    + (tools.window ? '; use mattpocock_window release with exact workflowId/localTicketId/generation' : '')
+    + '. Held until explicit release; no business completion inferred.',
     ...(snapshot.team?.role === 'lead' ? ['A Team candidate or a historical marker does not qualify: verify integration and acceptance first.'] : []))
- if ((snapshot.nativeStops ?? []).length > 0) lines.push('Native child outcomes to handle: review nativeStops; unknown/unobservable is not a cause. Items clear only on a new run or published end, not a business report.')
+  if ((snapshot.nativeStops ?? []).length > 0) lines.push('Native child outcomes to handle: review nativeStops; unknown/unobservable is not a cause. Items clear only on a new run or published end, not a business report.')
   if (snapshot.team?.role === 'lead' && snapshot.team.delivery?.rows?.some(row =>
     row.activity === 'no-visible-run' && (row.report === null || row.report.value.state === 'progress'))) lines.push(
     'Team review: a linked owner has no visible run and no current wait or candidate. Check accepted work and any follow-up with the current owner before resuming; this is not a failure or automatic reassign.')
@@ -772,8 +828,67 @@ function workerText(snapshot: ConsumptionSnapshot, partition: WorkerPartition): 
   })
 }
 
-function diagnostic(reason: string, captured: boolean): string {
+const factsHeader = '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n'
+const unhealthyStatus = (status: string): boolean => ['stale', 'unknown', 'unavailable', 'error', 'failed'].includes(status)
+
+/** Select decision data before either paging or comparing actions. The full snapshot may
+ * contain historical links, other ledgers and viewer state even when they are disabled. */
+function decisionOnlyProjection(snapshot: ConsumptionSnapshot) {
+  const { ownerDecisionPolicy } = snapshot
+  const records = coverage(snapshot, 'records') === 'current' ? snapshot.records : null
+  const policy = { decisionOnly: true, pendingDecisions: snapshot.policy.pendingDecisions,
+    ...(snapshot.policy.features.pendingDecisions.status === 'configured' ? {} : { registrationEnabled: false }) }
+  const decisions = sorted((records?.decisions ?? []).filter(row => row.value.pending === true && row.value.addressee?.kind === 'user'),
+    row => canonical([row.recommendationSupport?.status === 'candidate' ? 0 : 1, row.workflowId, row.decisionId])).map(row => {
+    const { question, status, pending, addressee, options, recommendation, context, impact, result } = row.value
+    return { workflowId: row.workflowId, decisionId: row.decisionId, sourceRevision: row.revision,
+      value: { question, status, pending, addressee, options, recommendation, context, impact, result },
+      recommendationSupport: row.recommendationSupport, policySelection: row.policySelection, source: provenance(row) }
+  })
+  // A reply or an adopted selection remains meaningful in its own right. Never turn a
+  // follow-through flag into an answer, or let an old answer crowd out a new question.
+  const replies = new Map<string, ContextConclusion>()
+  for (const row of snapshot.contextConclusions ?? []) {
+    const { workflowId, decisionId, sourceRevision, result, source, references, policySelection } = row
+    replies.set(decisionKey(row), { workflowId, decisionId, sourceRevision, result, source,
+      ...(references && { references }), ...(policySelection && { policySelection }) })
+  }
+  for (const row of records?.decisions ?? []) {
+    if (row.value.pending === true || (row.value.result == null && row.policySelection === undefined)) {
+      replies.delete(decisionKey(row))
+      continue
+    }
+    replies.set(decisionKey(row), { workflowId: row.workflowId, decisionId: row.decisionId, sourceRevision: row.revision,
+      result: row.value.result ?? null, source: provenance(row), ...(row.policySelection && { policySelection: row.policySelection }) })
+  }
+  const answers = sorted([...replies.values()], decisionKey).sort((a, b) => b.sourceRevision - a.sourceRevision)
+  const summary = records === null ? null : { pendingUserDecisionCount: records.summary.pendingUserDecisionCount }
+  const facts = { policy, ownerDecisionPolicy: ownerDecisionPolicy ?? null, records: records === null ? null : { summary,
+    decisions: category(decisions, { kind: 'decision-only' }), answers: category(answers, { kind: 'decision-only' }) } }
+  const actionKey = canonical({ policy, summary, decisions,
+    answers: records === null ? null : conclusionActions(answers, () => true),
+    decisionPolicy: ownerDecisionPolicy?.status === 'active' ? ownerDecisionPolicy : ownerDecisionPolicy?.status })
+  const unhealthy = records === null || ownerDecisionPolicy?.status === 'unknown'
+  return { text: decisionOnlyProtocol(snapshot) + factsHeader + JSON.stringify(facts), actionKey, unhealthy }
+}
+
+function render(snapshot: ConsumptionSnapshot, owner: boolean) {
+  if (snapshot.policy.decisionOnly) return decisionOnlyProjection(snapshot)
+  const unhealthy = snapshot.health.some(row => unhealthyStatus(row.status))
+  if (!owner) {
+    const partition = workerPartition(snapshot)
+    return { text: workerText(snapshot, partition), actionKey: workerActionKey(snapshot, partition), unhealthy }
+  }
+  const important = actionableExecutions(snapshot), tickets = ticketClaimRows(snapshot.records?.tickets ?? [])
+  const closeout = closeoutRows(snapshot), tools = guidanceTools(snapshot)
+  const projection = facts(snapshot, important, tickets, closeout, tools)
+  const text = protocol(snapshot, closeout !== undefined, tools) + '\nCurrent runtime notices:\n' + currentNotices(snapshot, tools) + factsHeader + JSON.stringify(projection)
+  return { text, actionKey: ownerActionKey(snapshot, projection.resources, important, tickets, closeout, tools), unhealthy }
+}
+
+function diagnostic(reason: string, captured: boolean, decisionOnly: boolean): string {
   const code = /^[a-z][a-z0-9-]{0,63}$/.test(reason) ? reason : 'snapshot-read-failed'
+  if (decisionOnly) return `Decision state ${captured ? 'stale' : 'unknown'}: ${code}. No current decisions asserted. Read with mattpocock_decision({request:{action:"read"}}).`
   return `Instrument state ${captured ? 'stale' : 'unknown'}: ${code}. No current facts are asserted. Prior facts are not current capacity, completion or release proof. Accepted business input is retained; use mattpocock_record read for current authorized details.`
 }
 
@@ -831,7 +946,7 @@ export class InstrumentConsumption {
   /** A stale notice for this exact identity, or null when no snapshot was captured. */
   degraded(identity: ConsumptionIdentity, reason: string): string | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
-    return cached?.captured === true ? diagnostic(reason, true) : null
+    return cached?.captured === true ? diagnostic(reason, true, cached.decisionOnly) : null
   }
   cachedText(identity: ConsumptionIdentity): string | null {
     const cached = this.#cache.get(cacheKey(checkedIdentity(identity)))
@@ -841,6 +956,8 @@ export class InstrumentConsumption {
     signal?.throwIfAborted()
     const identity = checkedIdentity(input)
     const key = cacheKey(identity)
+    const owner = identity.sessionId === identity.ownerSessionId
+    if (identity.decisionOnly && !owner) return { text: null, freshness: 'unavailable' }
     const sequence = ++this.#sequence
     const flight = this.#flights.get(key) ?? { latest: sequence, active: 0 }
     flight.latest = sequence; flight.active++
@@ -897,40 +1014,36 @@ export class InstrumentConsumption {
       const previous = this.#cache.get(key)
       if (sequence !== flight.latest) throw new ConsumptionFailure('superseded-read')
       stage = 'render'
-      // The projection is built here with fixed key order and deterministic row sorting, so a plain
-      // stringify is a stable fingerprint; the previous canonical (recursively sorted) walk cost
-      // several milliseconds per assembly pass for the same bytes.
-      // Verified non-owner sessions never render coordinator text, even if both ledgers are absent.
-      const owner = identity.sessionId === identity.ownerSessionId
-      const important = owner ? actionableExecutions(snapshot) : []
-      const tickets = owner ? ticketClaimRows(snapshot.records?.tickets ?? []) : []
-      const closeout = owner ? closeoutRows(snapshot) : undefined
-      const projection = owner ? facts(snapshot, important, tickets, closeout) : null
-      const partition = owner ? null : workerPartition(snapshot)
-      const text = projection === null ? workerText(snapshot, partition)
-        : protocol(snapshot, closeout !== undefined) + '\nCurrent runtime notices:\n' + currentNotices(snapshot)
-          + '\nCurrent runtime facts (null means unavailable/unknown, not zero):\n' + JSON.stringify(projection)
-      const actionKey = projection === null ? workerActionKey(snapshot, partition) : ownerActionKey(snapshot, projection.resources, important, tickets, closeout)
+      const decisionOnly = snapshot.policy.decisionOnly === true
+      if ((snapshot.team !== undefined && (snapshot.team.role !== 'lead' || !owner))
+        || (identity.decisionOnly !== undefined && identity.decisionOnly !== decisionOnly) || (decisionOnly &&
+          (!owner || !snapshot.policy.collaborationEnabled
+            || snapshot.authorizationScope?.kind === 'assigned' || snapshot.records?.scope.kind === 'assigned'))) {
+        this.#cache.delete(key)
+        return { text: null, freshness: 'unavailable' }
+      }
+      const { text, actionKey, unhealthy } = render(snapshot, owner)
       // Notices such as pending release can change without changing the facts JSON. Compare
       // the complete representation so adding or clearing an obligation is never consumed.
       const changed = !previous?.valid || previous.text !== text
-      const unhealthy = snapshot.health.some(row => ['stale', 'unknown', 'unavailable', 'error', 'failed'].includes(row.status))
       // A late older read cannot regress a newer projection/cache. Unknown details are
       // still returned, but a degraded snapshot cannot be replayed as fresh context.
-      this.#store(key, { text, actionKey, captured: true, valid: !unhealthy, failed: false })
+      this.#store(key, { text, actionKey, decisionOnly, captured: true, valid: !unhealthy, failed: false })
       outcome = unhealthy ? 'degraded' : 'current'
       return { text: changed ? text : null, actionKey, snapshot, freshness: unhealthy ? 'stale' : 'current', ...(unhealthy ? { reason: 'snapshot-health-degraded' } : {}) }
     } catch (error) {
       if (signal?.aborted) outcome = 'cancelled'
       signal?.throwIfAborted() // exact caller reason; never convert cancellation into a diagnostic
-      if (sequence !== flight.latest) { outcome = 'superseded'; return { text: diagnostic('superseded-read', false), freshness: 'unavailable', reason: 'superseded-read' } }
+      const cached = this.#cache.get(key)
+      const decisionOnly = identity.decisionOnly ?? cached?.decisionOnly ?? false
+      if (sequence !== flight.latest) { outcome = 'superseded'; return { text: diagnostic('superseded-read', false, decisionOnly), freshness: 'unavailable', reason: 'superseded-read' } }
       const reason = error instanceof ConsumptionFailure ? error.reason : 'snapshot-read-failed'
       if (reason === 'consumption-timeout') outcome = 'timeout'
-      const captured = this.#cache.get(key)?.captured === true
+      const captured = cached?.captured === true
       // A short diagnostic replaces the prior body. Never duplicate old facts, and invalidate
       // the entry so a successful retry can re-establish the current baseline.
-      const text = diagnostic(reason, captured)
-      this.#store(key, { text, captured, valid: false, failed: true, reason })
+      const text = diagnostic(reason, captured, decisionOnly)
+      this.#store(key, { text, captured, decisionOnly, valid: false, failed: true, reason })
       if (reason === 'durability-commit-failed') {
         const commits = this.#commits.get(identity.instrumentInstanceId)
         for (const commit of frontier) if (commit.failed) commits?.delete(commit)
