@@ -1,5 +1,9 @@
 # DSH Matt Pocock Skills — Accepted Design
 
+## 0.24.0-alpha.21：DSH 0.3.0-rc.1 兼容发版（2026-12-13）
+
+以 alpha.20 为基线，核对[官方标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)，只支持精确宿主 `0.3.0-rc.1`。保留 Node 门槛、Skills 内容、渠道、provider 优先级、协作行为和持久格式。本次仅授权隔离适配和验证、非强制推送及 GitHub 预发布，不替换稳定版，不发布 npm，不安装或激活到本机 DSH/Profile，不重启或迁移数据。
+
 ## 0.24.0-alpha.20：工作区协作工具选择（2026-12-13）
 
 在 alpha.19 的 Team v2 和原生 V4 冷续接修复上增加「仅待你裁决」和完整协作的十项工具选择，遵循[工作区策略契约](<WORKSPACE_SILENT_MODE.md>)。保留 Skills 分发、已有功能和数据、原生 Team 角色限制及逐票语义。撤下历史提示仍只能在真实步骤开始后执行。用户授权通过完整验证后非强制推送、GitHub 预发布，并用回验过的同一归档更新本机 Web Profile；不启用工作区协作、不迁移数据、不重启服务、不发布 npm。

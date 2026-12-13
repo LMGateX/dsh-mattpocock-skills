@@ -4,6 +4,10 @@
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
 
+## alpha.21：DSH 0.3.0-rc.1 兼容验收
+
+对照两个官方标签及升级指南，校验精确版本准入和旧版拒绝、Host/Client 类型、生成物及锁定 vendor。冻结源码，分别跑源码和绑定归档的完整回归、严格验包和隔离 Headless 双渠道对照。通过后原子推送主线与新 annotated tag，发布 GitHub 预发布，下载五件资产回验。跳过本机安装。
+
 ## alpha.20：工作区协作工具选择
 
 验证配置继承、裁决专用与完整工具组合、紧凑及展开摘要、旧调用撤权、原生 Team 和 Native/PTC 切换后的冷续接。沿用 alpha.19 的精确宿主、原件与下载归档、双渠道隔离及本机安装核验门禁。

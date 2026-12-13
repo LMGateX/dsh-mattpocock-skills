@@ -1,5 +1,13 @@
 # DSH 宿主版本兼容性核对
 
+## 0.24.0-alpha.21：精确适配 DSH 0.3.0-rc.1
+
+对照[上游两个标签](https://github.com/deepseek-ai/deepseek-harness/compare/dsh-v0.3.0-alpha.1...dsh-v0.3.0-rc.1)，本版仅支持 [`0.3.0-rc.1`（`bb6cdc3`）](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)。Node 要求不变。`0.3.0-alpha.1` 用户保留插件 alpha.20。
+
+- 本次唯一[升级项](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.1/docs/upgrade-guide/v0.3.0-alpha.1/client-ui-rewind-removed/guide.zh.md)移除实验性消息撤回。插件未接入该服务、Remote 或按钮，不需要迁移。新增的会话面板活动行操作插槽也不是本插件的挂载点。
+- RC.1 使用 Cordis `4.2.0`、Loader `1.2.0` 和 Schemastery `3.20.0` 正式版。同步构建依赖、宿主 peer、锁文件和验包策略。因为 `engines.dsh` 会优先于 peer 判定，原生版本测试另行核对 CLI 解析的每个 `@deepseek-ai` peer。
+- 不改运行时、协作权限、记录格式、Skills 内容、渠道或 provider 优先级。隔离验证不代表生产 Web 已安装或生效。
+
 ## 0.24.0-alpha.16：原生 Team 首版
 
 延续 alpha.15 的精确 DSH `0.3.0-alpha.1` 与 Node 声明，不新增宿主依赖或版本豁免。Team 服务为可选能力：未接入的组合仍走原路径，已接入但暂无法核实角色时不把成员当作普通会话放权。见[Team 使用规则](<../CONTROLS.md#team-project-rules>)。

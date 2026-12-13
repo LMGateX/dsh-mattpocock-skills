@@ -1,5 +1,9 @@
 # Migrating an existing repository across Skills v1.3
 
+## Plugin 0.24.0-alpha.21 — DSH 0.3.0-rc.1
+
+Use alpha.21 with DSH `0.3.0-rc.1` and alpha.20 with `0.3.0-alpha.1`. Match the bundle to the host rather than adding a version exemption. No plugin record, setting or channel changes are required between these versions.
+
 ## Plugin 0.24.0-alpha.15 — DSH 0.3.0-alpha.1
 
 Use this bundle only on DSH `0.3.0-alpha.1`; keep alpha.14 on `0.2.3-alpha.4`. No plugin data migration or channel change is needed. The V6 downgrade constraint below still applies.
