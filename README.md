@@ -1,8 +1,8 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.21 · DSH 0.3.0-rc.1 only**
+**0.24.0-alpha.22 · DSH 0.3.0-rc.1 only**
 
-This compatibility release keeps the alpha.20 tools and settings. No data migration is needed. On DSH `0.3.0-alpha.1`, keep [alpha.20](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.20).
+**Pending decisions:** The collapsed input shows the authorized count even while progress is loading. Ordinary updates share the in-flight progress read and queue one refresh. Refresh an open Web page after upgrading. On DSH `0.3.0-alpha.1`, keep [alpha.20](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.20).
 
 **Choose tools per workspace:** In full collaboration, expand “模型工具” to customize the ten tool entries. Choose full records, decision-only records or no record tool independently from the other tools, feature policies and display settings.
 

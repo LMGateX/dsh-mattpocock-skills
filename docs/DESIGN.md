@@ -1,5 +1,9 @@
 # DSH Matt Pocock Skills — Accepted Design
 
+## 0.24.0-alpha.22：输入区待裁决独立显示（2026-12-13）
+
+已认可：以[轻量裁决提醒契约](CLIENT_INTEGRATION.md#independent-decision-count)为准。只解耦输入区计数，不变更业务记录、权限、Team 职责、Skills、渠道或 provider 优先级。不得读取、重放或操作生产会话来验证。隔离开发测试，通过后非强制推送、GitHub 预发布并向本机 Web Profile 安装同一下载回验归档；不替换稳定版、不发布 npm、不自动重启或迁移数据。
+
 ## 0.24.0-alpha.21：DSH 0.3.0-rc.1 兼容发版（2026-12-13）
 
 以 alpha.20 为基线，核对[官方标签](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1)，只支持精确宿主 `0.3.0-rc.1`。保留 Node 门槛、Skills 内容、渠道、provider 优先级、协作行为和持久格式。本次仅授权隔离适配和验证、非强制推送及 GitHub 预发布，不替换稳定版，不发布 npm，不安装或激活到本机 DSH/Profile，不重启或迁移数据。

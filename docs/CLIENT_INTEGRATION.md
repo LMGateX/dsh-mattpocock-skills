@@ -1,6 +1,22 @@
 # Native client integration
 
-> 最新本地修复授权见 [CLIENT_RECOVERY_STABILITY.md](<CLIENT_RECOVERY_STABILITY.md>)：语义身份忽略对象字段顺序；同一观察器域／Session 的 slot 重注入不应仅因 callback／handle 引用变化而中断有效订阅。真实撤权、错误、最后卸载与旧结果围栏不变。本轮先文档，再隔离 subagents 开发测试；不 push／发版／本机安装／重启，不宣称当前 GUI 已修复。本地实现与验收已完成（代码／包冻结 `80804ff`），准确结果见 [本地验收摘要](<CLIENT_RECOVERY_VALIDATION.md>)。
+<a id="independent-decision-count"></a>
+
+## 独立待裁决计数（alpha.22）
+
+- 折叠输入区的待裁决计数以当前仍有效的 `readSummaries` 为独立来源。Host 在同一次授权读取中显式声明 `inputDecisionVisible`，仅限已获准的输入区、可读记录和允许展示的角色；Team 成员、角色未知均不准提前显示。旧宿主缺少声明时保留原进度读取路径，不从计数猜权限。
+- 新摘要生效即使用新计数，不能依赖 `readInputProgress` 完成或让其旧结果覆盖。只在有待裁决时追加独立加载提示；进度未就绪可显式转完整读取。不得凭计数打开旧正文或授权操作。交互仍由实时授权的进度或完整读取决定。
+- 权限、会话、范围和摘要有效期仍由既有调度器校验。丢失证明不保留旧计数，未知不是零。保留物理并发、取消、超时和重试约束；本改动不保证轻量摘要本身断线时可见，不改变详情阅读固定语义。
+
+### 保留热缓存与抗饥饿
+
+沿用[摘要读取](SUMMARY_READS.md)和[阅读性能](SUMMARY_READING_PERFORMANCE.md)的条件续期、64 项空闲缓存、两批物理上限、前台优先与列表公平。只为已授权、当前实例范围的折叠进度增加不含业务版本的 `inputProgressScope`：绑定宿主、会话、读者、实例、关联、策略、权限纪元及 Team 角色。分配范围及旧宿主仍逐版本隔离，详情权限不使用这个键。
+
+同范围业务变化保留及时在途窄读和已确认进度，合并为一次尾随刷新；新计数立即覆盖进度计数。失权、切换、超时、失败不回放旧数据。一个输入席位最多一个未结算窄读和一个可替换的等待者；取消不是物理完成，超时仍提供显式完整读取，不自动拉取历史。
+
+用合成会话验证可达的阻塞路径，不推断历史浏览器状态或声称已证明生产事件的唯一原因。
+
+> 历史本地修复授权见 [CLIENT_RECOVERY_STABILITY.md](<CLIENT_RECOVERY_STABILITY.md>)：语义身份忽略对象字段顺序；同一观察器域／Session 的 slot 重注入不应仅因 callback／handle 引用变化而中断有效订阅。真实撤权、错误、最后卸载与旧结果围栏不变。本轮先文档，再隔离 subagents 开发测试；不 push／发版／本机安装／重启，不宣称当前 GUI 已修复。本地实现与验收已完成（代码／包冻结 `80804ff`），准确结果见 [本地验收摘要](<CLIENT_RECOVERY_VALIDATION.md>)。
 
 > 0.18.0 当前增量以 [协作信息区契约](<COLLABORATION_UI_REFRESH.md>) 为准：暂时 unknown 只保留已许可的中性外壳，不保留旧正文/计数；详情主切换统一为裁决、T、S，记录核对降为裁决标题同行次级入口。S 标题/parent 只读公开 useSessions/catalog，点击窄适配公开 subagentAddress→sidebarRight.openResource；不增加agent标题字段。裁决模板使用 session slot公开 inputActions.captureInsertion/insertText，不替换全文、不覆盖非空选择、不发送或写业务记录。通知音频从本包固定CC0字节解码，无runtime fetch；新client-*.ts模块只在闭合browser图中，不生成standalone宿主lib。源码/制品门禁结果另见[验证摘要](<VERIFICATION.md>)，本轮不安装本机。
 

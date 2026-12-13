@@ -17,6 +17,110 @@ function progress(view) {
     windows: null, health: [{ scope: 'windows', status: 'unknown', reason: 'fixture-windows-unavailable' }] }
 }
 
+test('a cancelled old scope cannot trap the next reader in loading or release a physical slot early', { skip: !hostRoot }, async t => {
+  const view = snapshot('native-owner'), calls = []
+  const f = await mount(t, { view, components: [0], summaryMode: 'pending',
+    readInputProgress: (_, signal) => new Promise(resolve => calls.push({ resolve, signal })) })
+  const answer = async key => React.act(async () => f.initial.pendingSummaries.at(-1).resolve(ok({ rows: [{
+    sessionId: view.sessionId, status: 'current', version: key.repeat(64),
+    summary: { ...summary(view), inputDecisionVisible: true, inputProgressScope: key.repeat(64) },
+  }] })))
+  await answer('a')
+  await f.refreshSummary()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  await answer('b')
+  assert.equal(calls[0].signal.aborted, true)
+  await React.act(async () => { t.mock.timers.tick(10001) })
+  assert.equal(calls.length, 1)
+  assert.match(f.container.textContent, /待你裁决 1.*暂不可用/)
+  assert.equal(f.initial.fullCalls.length, 0)
+  await React.act(async () => calls[0].resolve(ok(progress(view))))
+  assert.equal(calls.length, 2)
+  assert.doesNotMatch(f.container.textContent, /Fixture flow/)
+  await React.act(async () => calls[1].resolve(ok(progress(view))))
+  assert.match(f.container.textContent, /Fixture flow/)
+})
+
+test('same-scope churn keeps one narrow read, coalesces catch-up and retains warm progress until authority changes', { skip: !hostRoot }, async t => {
+  const view = snapshot('native-owner'), calls = []
+  const f = await mount(t, { view, components: [0], summaryMode: 'pending',
+    readInputProgress: (_, signal) => new Promise(resolve => calls.push({ resolve, signal })) })
+  let seq = 0
+  const push = async (scope, n) => {
+    if (seq) await f.refreshSummary()
+    view.records.summary.pendingUserDecisionCount = n
+    const value = { ...summary(view), inputDecisionVisible: true, inputProgressScope: scope.repeat(64) }
+    const version = String(++seq).padStart(64, '0')
+    await React.act(async () => f.initial.pendingSummaries.at(-1).resolve(ok({ rows: [{ sessionId: view.sessionId, status: 'current', version, summary: value }] })))
+  }
+  await push('a', 0); await push('a', 1); await push('a', 2)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].signal.aborted, false)
+  await React.act(async () => calls[0].resolve(ok(progress(view))))
+  assert.equal(calls.length, 2, 'one trailing read for two changes')
+  assert.match(f.container.textContent, /待你裁决 2.*Fixture flow/)
+  await push('a', 0)
+  assert.match(f.container.textContent, /裁决设置.*Fixture flow/)
+  await push('b', 1)
+  assert.equal(calls[1].signal.aborted, true)
+  assert.doesNotMatch(f.container.textContent, /Fixture flow/)
+  assert.match(f.container.textContent, /待你裁决 1/)
+  await React.act(async () => calls[1].resolve(ok(progress(view))))
+  assert.equal(calls.length, 3)
+  assert.doesNotMatch(f.container.textContent, /Fixture flow/)
+  await React.act(async () => calls[2].resolve(ok(progress(view))))
+  assert.match(f.container.textContent, /Fixture flow/)
+  assert.equal(f.initial.fullCalls.length, 0)
+})
+
+test('failed progress leaves the authorized decision visible without automatically reading history', { skip: !hostRoot }, async t => {
+  const view = snapshot('native-owner')
+  const f = await mount(t, { view, components: [0], summaryMode: 'pending', readInputProgress: async () => { throw new Error('unavailable') } })
+  await React.act(async () => f.initial.pendingSummaries[0].resolve(ok({ rows: [{ sessionId: view.sessionId, status: 'current',
+    version: 'c'.repeat(64), summary: { ...summary(view), inputDecisionVisible: true } }] })))
+  assert.match(f.container.textContent, /待你裁决 1/)
+  assert.equal(f.initial.fullCalls.length, 0)
+  await React.act(async () => f.container.querySelector('[aria-label=查看完整协作摘要]').click())
+  assert.equal(f.initial.fullCalls.length, 1)
+  await f.render(f.initial, 'other-session')
+  assert.doesNotMatch(f.container.textContent, /待你裁决 1/)
+})
+
+test('independent decision count follows authorized summary while progress is blocked across versions', { skip: !hostRoot }, async t => {
+  const view = snapshot('native-owner'), requests = []
+  const f = await mount(t, { view, components: [0], summaryMode: 'pending',
+    readInputProgress: () => new Promise(resolve => requests.push(resolve)) })
+  const publish = async (n, visible = true, display = true) => {
+    if (f.initial.pendingSummaries.length > 0 && view.records.businessRevision > 1) await f.refreshSummary()
+    view.records.summary.pendingUserDecisionCount = n
+    const value = summary(view)
+    value.inputDecisionVisible = visible
+    value.policy.display = { ...value.policy.display, inputSummary: display }
+    const version = String(view.records.businessRevision++).padStart(64, '0')
+    await React.act(async () => f.initial.pendingSummaries.at(-1).resolve(ok({ rows: [{ sessionId: view.sessionId, status: 'current', version, summary: value }] })))
+  }
+  await publish(0)
+  assert.equal(requests.length, 1)
+  await publish(1)
+  assert.match(f.container.textContent, /待你裁决 1/)
+  await publish(2)
+  assert.match(f.container.textContent, /待你裁决 2/)
+  assert.equal(requests.length, 1, 'no extra physical request')
+  await publish(0)
+  assert.doesNotMatch(f.container.textContent, /待你裁决/)
+  await publish(1, false)
+  assert.doesNotMatch(f.container.textContent, /待你裁决/)
+  await publish(1)
+  await React.act(async () => requests[0](ok(progress(view))))
+  assert.equal(requests.length, 2)
+  const stale = progress(view); stale.records.summary.pendingUserDecisionCount = 0
+  await React.act(async () => requests[1](ok(stale)))
+  assert.match(f.container.textContent, /待你裁决 1/)
+  await publish(1, false, false)
+  assert.doesNotMatch(f.container.textContent, /待你裁决/)
+  assert.equal(f.initial.fullCalls.length, 0)
+})
+
 test('decision-only compact and full projections hide task, Team and legacy controls across mode changes', { skip: !hostRoot }, async t => {
   const view = snapshot('native-owner')
   view.policy.decisionOnly = true

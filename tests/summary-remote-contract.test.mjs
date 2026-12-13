@@ -28,6 +28,19 @@ const summary = () => ({ sessionId: 'root', caller: { kind: 'user', principalId:
   records: { businessRevision: 7, viewerRevision: 1, summary: { countingScope: 'instance', pendingUserDecisionCount: 3 } }, health: [] })
 const batch = (value = summary()) => ({ rows: [{ sessionId: 'root', status: 'current', version: 'a'.repeat(64), summary: value }] })
 
+test('independent input counts and scope keys require explicit compatible summary coverage', () => {
+  const s = summary(); s.inputDecisionVisible = true
+  assert.throws(() => contract.parseSessionSummaryBatch(batch(s)))
+  s.policy.display.inputSummary = true; s.inputProgressScope = 'x'
+  assert.throws(() => contract.parseSessionSummaryBatch(batch(s)))
+  s.inputProgressScope = 'b'.repeat(64)
+  assert.deepEqual(contract.parseSessionSummaryBatch(batch(s)), batch(s))
+  s.records.summary.countingScope = 'assignment'
+  assert.throws(() => contract.parseSessionSummaryBatch(batch(s)))
+  s.records.summary.countingScope = 'instance'; s.inputDecisionVisible = false
+  assert.throws(() => contract.parseSessionSummaryBatch(batch(s)))
+})
+
 test('summary results reject unbounded, foreign or full-detail fields and contradictory health', () => {
   const valid = batch(), parsed = contract.parseSessionSummaryBatch(valid)
   assert.deepEqual(parsed, valid)

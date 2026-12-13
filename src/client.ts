@@ -1125,7 +1125,7 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
   const displayKey = eligible ? fullInputDisplayKey(observation.value, progressProof ?? undefined) : null
   const explicitFull = explicitFullKey !== null && explicitFullKey === displayKey
   const compact = props.readProgress !== undefined && reading === null && opening === null && !explicitFull
-  const progress = useInputProgress(props.readProgress, sessionId, progressProof, compact)
+  const progress = useInputProgress(props.readProgress, sessionId, progressProof, compact, eligible ? observation.value.inputProgressScope : undefined)
   // Subscribe to the gate itself: an explicit invalidation followed quickly by
   // ready can be batched out of React rendering but must still discard intent.
   useLayoutEffect(() => summary.subscribe(() => {
@@ -1161,7 +1161,11 @@ function InputReadingSeat(props: PropsRuntime<'conversation.input.dock'> & Summa
         && summaryReadingIdentity(value) === identity && value.policy.configurationRevision === latest.value.policy.configurationRevision
         && (latest.value.records === null || latest.value.records.summary.countingScope === (value.scope.kind === 'assigned' ? 'assignment' : 'instance'))
     }
-    return h(CompactInputProgress, { status: progress, authorized, labels: INPUT_DISCLOSURES, style: inputSummaryStyle,
+    // An absent flag is a legacy Host; a negative proof must not fall back to stale counts.
+    const visible = observation.value.inputDecisionVisible
+    const decisionCount = visible === undefined ? undefined : visible && stillPermits()
+      ? observation.value.records?.summary.pendingUserDecisionCount ?? null : null
+    return h(CompactInputProgress, { status: progress, decisionCount, authorized, labels: INPUT_DISCLOSURES, style: inputSummaryStyle,
       buttonStyle: inputTextButtonStyle, regionId, openDetails: props.openDetails,
       rightPanel: observation.value.policy.display.rightPanel && progress.state === 'ready' && progress.value.policy.display.rightPanel,
       showFull: () => { if (stillPermits()) setExplicitFullKey(displayKey) },

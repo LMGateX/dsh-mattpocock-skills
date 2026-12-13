@@ -1,8 +1,8 @@
 # DSH Matt Pocock Skills
 
-**0.24.0-alpha.21 · 仅适用于 DSH 0.3.0-rc.1**
+**0.24.0-alpha.22 · 仅适用于 DSH 0.3.0-rc.1**
 
-本次兼容更新保留 alpha.20 的工具和设置，无需迁移数据。仍在使用 DSH `0.3.0-alpha.1` 的用户请保留 [alpha.20](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.20)。
+**待你裁决：** 折叠输入区有有效授权时，不再等待工作流和窗口进度就能显示待裁决数。同权限范围的业务更新复用在途进度请求，合并补读。升级后请刷新已打开的 Web 页面。仍在使用 DSH `0.3.0-alpha.1` 的用户请保留 [alpha.20](https://github.com/LMGateX/dsh-mattpocock-skills/releases/tag/v0.24.0-alpha.20)。
 
 **自选协作工具：** 在「完整协作」下展开「模型工具」，可按工作区选择十项工具。协作记录支持完整记录、裁决专用或禁用；业务功能和界面显示分别配置。
 

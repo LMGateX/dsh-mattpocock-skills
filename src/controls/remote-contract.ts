@@ -151,6 +151,10 @@ export interface SessionSummaryRequest {
   readonly sessions: readonly { readonly sessionId: string; readonly version?: string }[]
 }
 export interface SessionSummary {
+  /** Only a current Host proof may expose the input count before progress arrives. */
+  readonly inputDecisionVisible?: boolean
+  /** Opaque compact cache boundary; not a version for full detail or action authorization. */
+  readonly inputProgressScope?: string
   readonly sessionId: string
   readonly caller: HostCaller
   readonly instance: InstrumentInstance
@@ -202,7 +206,7 @@ function parseSummaryIdentity(raw: Record<string, unknown>): Pick<SessionSummary
   return { sessionId, caller, instance, policy }
 }
 function parseSessionSummary(value: unknown): SessionSummary {
-  const raw = record(value, 'session summary', ['sessionId', 'caller', 'instance', 'policy', 'records', 'health'])
+  const raw = record(value, 'session summary', ['sessionId', 'caller', 'instance', 'policy', 'records', 'health', 'inputDecisionVisible', 'inputProgressScope'])
   const { sessionId, caller, instance, policy } = parseSummaryIdentity(raw)
   let records: SessionSummary['records'] = null
   if (raw.records !== null) {
@@ -218,7 +222,12 @@ function parseSessionSummary(value: unknown): SessionSummary {
     return { scope: 'records' as const, status: 'unknown' as const, reason: id(h.reason, 'summary health reason') }
   })
   if (!policy.collaborationEnabled ? records !== null || health.length !== 0 : records === null ? health.length !== 1 : health.length !== 0) invalid('summary record coverage and health disagree')
-  return freeze({ sessionId, caller, instance, policy, records, health })
+  const visible = raw.inputDecisionVisible === undefined ? undefined : boolean(raw.inputDecisionVisible, 'input decision visibility')
+  if (visible && (!policy.display.inputSummary || records === null || (policy.decisionOnly && sessionId !== instance.ownerSessionId))) invalid('input decision visibility lacks coverage')
+  const scope = raw.inputProgressScope === undefined ? undefined : summaryVersion(raw.inputProgressScope)
+  if (scope !== undefined && (!visible || records?.summary.countingScope !== 'instance')) invalid('input progress scope lacks instance permission')
+  return freeze({ sessionId, caller, instance, policy, records, health, ...(visible === undefined ? {} : { inputDecisionVisible: visible }),
+    ...(scope === undefined ? {} : { inputProgressScope: scope }) })
 }
 export function parseSessionSummaryBatch(value: unknown): SessionSummaryBatch {
   const raw = record(value, 'session summary batch', ['rows'])

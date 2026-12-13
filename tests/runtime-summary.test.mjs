@@ -4,6 +4,33 @@ import { fixture, mountedFixture, caller, policy, signal, operator, actualAgent,
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
+test('input decision visibility follows policy and Team role even with an unchanged Team token', async t => {
+  const f = await fixture(t, { initialPolicy: policy(undefined, { display: { inputSummary: true } }) })
+  await pendingMatter(f)
+  const get = async version => (await f.runtime.readSummaries(operator, request('root', version), signal())).rows[0]
+  const solo = await get()
+  assert.equal(solo.summary.inputDecisionVisible, true)
+  assert.match(solo.summary.inputProgressScope, /^[a-f0-9]{64}$/)
+  await f.apply('put-decision', { decisionId: 'D2', value: { question: 'Second', status: 'pending', pending: true, addressee: { kind: 'user' } } })
+  const updated = await get(solo.version)
+  assert.equal(updated.status, 'current')
+  assert.equal(updated.summary.records.summary.pendingUserDecisionCount, 2)
+  assert.equal(updated.summary.inputProgressScope, solo.summary.inputProgressScope)
+  assert.equal((await get(updated.version)).status, 'unchanged')
+  let role = 'lead'
+  f.ports.teamState = () => ({ summary: { role }, token: 'same' })
+  const lead = await get()
+  assert.equal(lead.summary.inputDecisionVisible, true)
+  assert.notEqual(lead.summary.inputProgressScope, solo.summary.inputProgressScope)
+  role = 'member'
+  const member = await get(lead.version)
+  assert.equal(member.status, 'current')
+  assert.equal(member.summary.inputDecisionVisible, false)
+  assert.equal(member.summary.inputProgressScope, undefined)
+  role = 'unknown'
+  assert.equal((await get()).summary.inputDecisionVisible, false)
+})
+
 test('summary reads count authorized pending-user matters without building full runtime detail', async t => {
   const f = await fixture(t, { initialPolicy: policy() })
   await f.apply('put-workflow', { value: { title: 'Summary task', axes: [] } })

@@ -164,6 +164,10 @@ export interface SessionSummaryRequest {
     }[];
 }
 export interface SessionSummary {
+    /** Only a current Host proof may expose the input count before progress arrives. */
+    readonly inputDecisionVisible?: boolean;
+    /** Opaque compact cache boundary; not a version for full detail or action authorization. */
+    readonly inputProgressScope?: string;
     readonly sessionId: string;
     readonly caller: HostCaller;
     readonly instance: InstrumentInstance;

@@ -23,32 +23,38 @@ const LOADING: ProgressStatus = { state: 'loading' }
 const INTERVAL = 15_000
 const DEADLINE = 10_000
 
-/** Only the input seat owns this observer. A conditional proof change cannot
- * reuse bytes from a previous proof, and abort does not release the physical slot. */
-export function useInputProgress(read: ReadInputProgress | undefined, sessionId: string, proof: string | null, active: boolean): ProgressStatus {
-  const cut = useMemo(() => ({ sessionId, proof }), [sessionId, proof])
+/** Keep one physical read. Only a Host-proved instance scope can outlive a business version.
+ * A revoked cut may not publish; repeated invalidations replace, never append, the waiter. */
+export function useInputProgress(read: ReadInputProgress | undefined, sessionId: string, proof: string | null, active: boolean, scope?: string): ProgressStatus {
+  const key = !active || proof === null ? null : scope === undefined ? 'version:' + proof : 'instance:' + scope
+  const cut = useMemo(() => ({ sessionId, key, read }), [sessionId, key, read])
   const [sample, setSample] = useState<{ cut: typeof cut; status: ProgressStatus }>()
   const [unsupported, setUnsupported] = useState<{ read: ReadInputProgress }>()
-  const pending = useRef<Promise<void> | undefined>(undefined)
+  type Flight = { expires: number; next?: () => void }
+  const pending = useRef<Flight | undefined>(undefined)
+  const refresh = useRef<(() => void) | undefined>(undefined)
   useEffect(() => {
-    if (read === undefined || unsupported?.read === read || proof === null || !active) return
+    if (read === undefined || unsupported?.read === read || cut.key === null) return
     let live = true, timer: ReturnType<typeof setTimeout> | undefined, request: AbortController | undefined
     let deadline: ReturnType<typeof setTimeout> | undefined
-    const arm = (): void => {
-      if (!live) return
-      const delay = typeof document !== 'undefined' && document.visibilityState === 'hidden' ? INTERVAL * 2 : INTERVAL
-      timer = setTimeout(start, delay)
-    }
+    const fail = (): void => { if (live) setSample({ cut, status: { state: 'unavailable' } }) }
     function start(): void {
       if (!live) return
-      if (pending.current !== undefined) { void pending.current.then(start); return }
+      clearTimeout(timer)
+      const occupied = pending.current
+      if (occupied !== undefined) {
+        occupied.next = start
+        // A prior scope can ignore abort. Do not strand the new reader in loading.
+        if (!request) timer = setTimeout(fail, Math.max(0, occupied.expires - Date.now()))
+        return
+      }
       const current = new AbortController()
       request = current
       const expires = Date.now() + DEADLINE
-      const fail = (): void => { if (live) setSample({ cut, status: { state: 'unavailable' } }) }
+      const flight: Flight = { expires }
+      pending.current = flight
       deadline = setTimeout(() => { current.abort(); fail() }, DEADLINE)
-      let flight: Promise<void>
-      flight = Promise.resolve().then(() => {
+      void Promise.resolve().then(() => {
         current.signal.throwIfAborted()
         return read!(sessionId, current.signal)
       }).then(result => {
@@ -64,21 +70,28 @@ export function useInputProgress(read: ReadInputProgress | undefined, sessionId:
         setSample({ cut, status: { state: 'ready', value } })
       }).catch(fail).finally(() => {
         clearTimeout(deadline); deadline = undefined
-        if (pending.current === flight) pending.current = undefined
-        if (request === current) request = undefined
-        arm()
+        pending.current = undefined
+        request = undefined
+        if (flight.next !== undefined) flight.next()
+        else if (live) timer = setTimeout(start, typeof document !== 'undefined' && document.visibilityState === 'hidden' ? INTERVAL * 2 : INTERVAL)
       })
-      pending.current = flight
     }
-    start()
-    return () => { live = false; clearTimeout(timer); clearTimeout(deadline); request?.abort() }
-  }, [read, sessionId, proof, active, cut, unsupported])
+    refresh.current = start
+    return () => {
+      live = false; refresh.current = undefined
+      clearTimeout(timer); clearTimeout(deadline); request?.abort()
+      if (pending.current?.next === start) delete pending.current.next
+    }
+  }, [read, sessionId, cut, unsupported])
+  // A newer business version schedules one trailing refresh instead of aborting this one.
+  useEffect(() => { refresh.current?.() }, [proof, cut, unsupported])
   if (unsupported !== undefined && unsupported.read === read) return { state: 'unsupported' }
   return sample?.cut === cut ? sample.status : LOADING
 }
 
 type ChoiceLabels = Record<InputProgressChoice, { readonly entrance: string; readonly color: string }>
 interface CompactProps {
+  readonly decisionCount: number | null | undefined
   readonly status: ProgressStatus
   readonly authorized: (view: InputProgress) => boolean
   readonly select: (choice: InputProgressChoice, returnFocus: boolean) => void
@@ -96,9 +109,14 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
   const element = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => { if (element.current !== null) props.restoreFocus(element.current) })
   const section = (children: ReactElement): ReactElement => h('section', { ref: element, 'aria-label': '协作进度摘要', style: props.style }, children)
-  if (props.status.state !== 'ready' || !props.authorized(props.status.value)) return section(h('div', null,
-    h('p', { role: 'status' }, props.status.state === 'loading' ? '正在加载协作进度…' : '协作状态暂不可用，正在恢复；不显示旧正文或计数。'),
-    props.status.state === 'unavailable' ? h('button', { type: 'button', 'aria-label': '查看完整协作摘要', style: props.buttonStyle, onClick: props.showFull }, '查看完整协作摘要') : null))
+  if (props.status.state !== 'ready' || !props.authorized(props.status.value)) {
+    const count = props.decisionCount
+    const waiting = count != null && count > 0
+    return section(h('div', null,
+      waiting ? h('strong', { role: 'status', style: { color: props.labels.pending.color } }, '待你裁决 ' + count) : null,
+      h('p', { role: 'status' }, props.status.state === 'loading' ? '正在加载协作进度…' : '协作进度暂不可用，正在恢复。'),
+      waiting || props.status.state === 'unavailable' ? h('button', { type: 'button', style: props.buttonStyle, onClick: props.showFull, 'aria-label': '查看完整协作摘要' }, '查看完整协作摘要') : null))
+  }
   const { value } = props.status
   const hint = teamInputHint(value.team, value.policy.decisionOnly)
   if (hint !== null) return section(h('p', { role: 'status' }, hint))
@@ -122,13 +140,14 @@ export function CompactInputProgress(props: CompactProps): ReactElement {
       ' · 差额 ' + (usage.gap ?? '未知')))
   }
   const rows = data?.workflows ?? [], visible = props.rightPanel ? rows.slice(0, 2) : rows
-  const policy = value.ownerDecisionPolicy, pending = summary?.pendingUserDecisionCount
+  const policy = value.ownerDecisionPolicy
+  const pending = props.decisionCount === undefined ? summary?.pendingUserDecisionCount : props.decisionCount
   return section(h('div', { style: { width: '100%' } },
     h('div', { 'aria-label': '常驻协作提醒' },
       decisionOnly ? null : summary === undefined ? h('p', { role: 'status' }, '任务引用与旧票报告未知') :
         h('span', null, '任务引用 ' + summary.totalTaskReferences + ' · 旧票 ' + summary.totalTickets + '（业务报告） · ' + (summary.countingScope === 'assignment' ? '当前分配范围统计' : '当前实例统计')),
       h('div', { style: { display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '4px 12px' } },
-        pending === 0 ? pick('pending', '裁决设置', '裁决设置') : pick('pending', '待你裁决 ' + count(pending)),
+        pending === null ? null : pending === 0 ? pick('pending', '裁决设置', '裁决设置') : pick('pending', '待你裁决 ' + count(pending)),
         decisionOnly ? null : windowEntry('T'), decisionOnly ? null : value.team?.role === 'lead' ? pick('M', teamDeliveryText(value.team)) : windowEntry('S'),
         policy?.status === 'active' ? h('span', { 'data-recommendation-policy': 'active',
           title: '推荐支持预授权已启用' + (policy.expiresAt === null ? ' · 持续生效' : ''),

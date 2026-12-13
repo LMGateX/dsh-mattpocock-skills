@@ -1,5 +1,9 @@
 # Implementation Plan and Gates
 
+## alpha.22：输入区待裁决独立显示
+
+用合成数据和原生输入插槽断言：进度请求悬挂、失败、版本连续变化时，无需等待进度即可显示、更新、清除待裁决；授权丢失、角色受限、切换会话不沿用旧数。覆盖宿主轻量授权与协议校验。只在隔离工作树和临时 Profile 验证；禁止生产会话实验。严格构建、生成物和 vendor 核对、源码及绑定归档全量回归、双渠道 Headless 对照；原子推送、预发布、回验五件资产并安装下载原件。
+
 > 公开资料边界：带日期的原始研究、工具/测试日志和本机快照仅在本地保留，不随公开仓库分发，也不充当可公开复核的原始证明。当前状态及历史证据范围见 [公开验证说明](<VERIFICATION.md>)。SDK 包相对路径仅定位当时核验的安装产物，不保留本机路径或旧行号。
 
 This plan implements the accepted contract in [DESIGN.md](DESIGN.md). It is intentionally phased so provenance and package behavior are testable before the plugin is enabled in the owner's active Web profile.
